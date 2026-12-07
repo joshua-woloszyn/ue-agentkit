@@ -2,13 +2,13 @@
 
 Unreal Engine ready structure, rules, hooks and more for AI coding agents, and an agent overview window for task tracking.
 
-**Current version: 9.7**
+**Current version: 9.8**
 
 ## Install
 
 **Windows**
 
-1. Download [`UE_AgentKit_Setup_9.7.exe`](https://github.com/joshua-woloszyn/ue-agentkit-/raw/main/releases/UE_AgentKit_Setup_9.7.exe).
+1. Download [`UE_AgentKit_Setup_9.8.exe`](https://github.com/joshua-woloszyn/ue-agentkit-/raw/main/releases/UE_AgentKit_Setup_9.8.exe).
 2. Run it. If Windows says "Windows protected your PC", click **More info**, then **Run anyway**.
 3. Open **UE AgentKit**, pick your Unreal project, and click **Set up AgentKit**.
 
