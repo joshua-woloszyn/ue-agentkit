@@ -1,0 +1,224 @@
+"""Health checks: drift against the manifest, size budgets, config validity, editor reachability, agent quirks."""
+
+import json
+import os
+import re
+import subprocess
+
+from agentkit import CHECKED_ENGINE, detect, formats, newer_engine_text, roster as roster_mod, util
+
+SIZE_LIMITS = [
+    (re.compile(r"(^|/)AGENTS\.md$"), 32 * 1024, "Codex reads at most 32 KiB of AGENTS.md per directory chain"),
+    # antigravity.google/docs/rules: a rule file is cut at 24,000 bytes, and AGENTS.md counts as one
+    (re.compile(r"^\.agents/rules/|(^|/)AGENTS\.md$"), 24 * 1000,
+     "Antigravity reads only the first 24,000 bytes of a rule file (AGENTS.md included)"),
+    (re.compile(r"^\.devin/rules/|^\.windsurf/rules/"), 12000, "Devin/Windsurf rules are limited to 12,000 characters"),
+]
+
+
+class Report(object):
+    def __init__(self):
+        self.items = []     # (level, message)
+
+    def ok(self, msg):
+        self.items.append(("ok", msg))
+
+    def warn(self, msg):
+        self.items.append(("warn", msg))
+
+    def fail(self, msg):
+        self.items.append(("fail", msg))
+
+    @property
+    def failed(self):
+        return any(level == "fail" for level, _ in self.items)
+
+    def print(self, console):
+        marks = {"ok": "  ok  ", "warn": "  !!  ", "fail": " FAIL "}
+        for level, msg in self.items:
+            console.say("%s %s" % (marks[level], msg))
+
+
+def check_outputs(workspace, entries, report):
+    for e in entries:
+        full = os.path.join(workspace, *e["path"].split("/"))
+        if e["kind"] == "file":
+            text = util.read_text(full)
+            if text is None:
+                report.warn("missing generated file %s (re-run setup to restore)" % e["path"])
+            elif e.get("sha") and util.sha(text) != e["sha"]:
+                report.warn("you modified generated file %s (setup will keep it; changes go to .agentkit-new)" % e["path"])
+        elif e["kind"] == "block":
+            text = util.read_text(full)
+            if text is None or formats.find_block(text, e.get("style", "md"), e["id"]) is None:
+                report.warn("managed block '%s' missing from %s" % (e["id"], e["path"]))
+        elif e["kind"] in ("json", "jsonlist"):
+            text = util.read_text(full)
+            if text is None:
+                report.warn("missing %s" % e["path"])
+                continue
+            try:
+                formats.JsonDoc(text)
+            except ValueError as exc:
+                report.fail("%s is not valid JSON: %s" % (e["path"], exc))
+    for e in entries:
+        for rx, limit, why in SIZE_LIMITS:
+            if rx.search(e["path"]):
+                full = os.path.join(workspace, *e["path"].split("/"))
+                size = os.path.getsize(full) if os.path.isfile(full) else 0
+                if size > limit:
+                    report.warn("%s is %d bytes: %s" % (e["path"], size, why))
+    tomls = set(e["path"] for e in entries if e["path"].endswith(".toml"))
+    for path in sorted(tomls):
+        text = util.read_text(os.path.join(workspace, *path.split("/")))
+        if text is None:
+            continue
+        try:
+            import tomllib  # Python 3.11+
+            tomllib.loads(text)
+        except ImportError:
+            pass
+        except Exception as exc:  # tomllib.TOMLDecodeError
+            report.fail("%s is not valid TOML: %s" % (path, exc))
+
+
+def check_skills(roster, report):
+    for skill in roster.skills.values():
+        for problem in roster_mod.validate_skill(skill):
+            report.fail(problem)
+
+
+def check_editor(facts, report, timeout=2.0):
+    if not facts.get("editor_link"):
+        report.ok("live editor link: not configured")
+        return
+    url = facts["editor"]["url"]
+    try:
+        from urllib import request
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "agentkit-doctor", "version": "1"}}}).encode("utf-8")
+        req = request.Request(url, data=body, headers={"Content-Type": "application/json",
+                                                       "Accept": "application/json, text/event-stream"})
+        with request.urlopen(req, timeout=timeout) as resp:
+            resp.read(200)
+        report.ok("editor MCP server answers at %s" % url)
+    except Exception:
+        report.warn("editor MCP server not reachable at %s (fine if the editor is closed; start it with `uak editor`)" % url)
+
+
+def check_codex_trust(workspace, report):
+    cfg = os.path.join(util.home(), ".codex", "config.toml")
+    text = util.read_text(cfg, "") or ""
+    norm = workspace.replace("\\", "/").lower()
+    trusted = False
+    for m in re.finditer(r'\[projects\.(?:"([^"]+)"|\'([^\']+)\')\]([^\[]*)', text):
+        path = (m.group(1) or m.group(2) or "").replace("\\\\", "/").replace("\\", "/").lower()
+        if path.rstrip("/") == norm.rstrip("/") and re.search(r'trust_level\s*=\s*"trusted"', m.group(3)):
+            trusted = True
+    if trusted:
+        report.ok("Codex trusts this project (project .codex/ config will load)")
+    else:
+        report.warn("Codex does not trust %s yet, so .codex/config.toml and .codex/agents are ignored. Run `codex` "
+                    "in that folder and accept the trust prompt." % workspace)
+
+
+def check_versions(enabled, report):
+    for a in enabled.values():
+        cmds = (a.get("detect") or {}).get("commands", [])
+        found = next((c for c in cmds if util.which(c)), None)
+        if not found:
+            continue
+        try:
+            out = subprocess.run([util.which(found), "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 timeout=8).stdout.decode("utf-8", "replace").strip().splitlines()
+            ver = out[0] if out else "?"
+        except (OSError, subprocess.SubprocessError):
+            ver = "?"
+        report.ok("%s installed (%s); adapter verified against %s" % (a.name, ver[:60], a.get("verified_against", "?")))
+
+
+def engine_build(engine):
+    """What the engine line calls the build: "source build", "launcher build", or, for an installed build made with
+    server targets (engine.kind "source", but not a source build), the targets it has."""
+    if engine.is_installed_build and engine.kind == "source":
+        return "installed build with Server%s targets" % (" and Client" if engine.can_build("Client") else "")
+    return "%s build" % engine.kind
+
+
+def check_vcs(det, vcs, report):
+    """Version-control state agents depend on: a valid Perforce login (agents cannot log in themselves)."""
+    if det.vcs != "perforce" or vcs is None:
+        return
+    if vcs.offline:
+        report.warn("Perforce not checked: %s" % vcs.offline_reason)
+        return
+    state, text = vcs.login_state(cwd=det.project.dir)
+    if state == "ok":
+        report.ok("Perforce login valid (%s)" % (text or "p4 login -s"))
+    elif state == "expired":
+        report.warn("Perforce login invalid or expired (%s): agents cannot check files out until you run `p4 login`"
+                    % text)
+    else:
+        report.warn("Perforce login not checked: %s" % text)
+
+
+def run_without_texts(det, workspace, entries, console, problem, vcs=None, more_notes=()):
+    """7.1: the check when setup cannot build the texts (a mistake in a file of AgentKit/custom/, no Director
+    role): that is the first finding, and the checks that need no texts follow (the engine, the files against the
+    manifest, version control)."""
+    report = Report()
+    report.fail("%s Until then setup changes nothing, and the checks that read the texts (skills, hooks, editor "
+                "link) were left out." % problem)
+    e = det.engine
+    if e is None:
+        report.fail("Unreal Engine for this project was not found (EngineAssociation %r)" % det.project.association)
+    else:
+        report.ok("engine %s at %s (%s)" % (e.version, e.root, engine_build(e)))
+    if not entries:
+        report.warn("no manifest yet: run setup first")
+    check_outputs(workspace, entries, report)
+    check_vcs(det, vcs, report)
+    for text in more_notes:
+        report.warn(text)
+    report.print(console)
+    return report
+
+
+def run(det, facts, enabled, roster, workspace, entries, console, vcs=None, link_notes=(), fine_notes=(),
+        more_notes=()):
+    """link_notes: what a setup run would say about the agents' MCP config (editorlink.port_notes and
+    kept_connections: another port, Epic's proxy entry), shown here as warnings; the ones in fine_notes only say
+    what was found (Epic's proxy on the right port) and are shown as ok. more_notes: further things a setup run
+    would say that need the owner (hooks not installed or switched off, an agent that is not on this computer),
+    shown as warnings."""
+    report = Report()
+    e = det.engine
+    if e is None:
+        report.fail("Unreal Engine for this project was not found (EngineAssociation %r)" % det.project.association)
+    else:
+        report.ok("engine %s at %s (%s)" % (e.version, e.root, engine_build(e)))
+        if (e.major, e.minor) > CHECKED_ENGINE:
+            report.warn(newer_engine_text(e.major, e.minor, facts["editor"]["link"]))
+        if facts["editor"]["link"] == "bridge" and e.has_native_mcp:
+            report.warn("this engine ships native Unreal MCP: re-run setup and switch the editor link to 'native'")
+    if not entries:
+        report.warn("no manifest yet: run setup first")
+    check_outputs(workspace, entries, report)
+    for text in detect.nested_workspace_warnings(det, workspace):
+        report.warn(text)
+    check_skills(roster, report)
+    check_vcs(det, vcs, report)
+    check_editor(facts, report)
+    for text in link_notes:
+        if text in fine_notes:
+            report.ok(text)
+        else:
+            report.warn(text)
+    for text in more_notes:
+        report.warn(text)
+    if "codex" in enabled:
+        check_codex_trust(workspace, report)
+    check_versions(enabled, report)
+    report.print(console)
+    return report

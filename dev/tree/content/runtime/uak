@@ -1,0 +1,56 @@
+#!/bin/sh
+# UE AgentKit: launcher for the shared uak CLI (macOS, Linux, Git Bash on Windows).
+# Finds a working Python, then runs: "$py" -X utf8 "<this dir>/uak.py" "$@"
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 3
+script="$here/uak.py"
+
+works() {
+  [ -n "$1" ] && "$1" -c 'import sys' >/dev/null 2>&1
+}
+
+py=""
+# 1. AgentKit/.local/python.txt (one line, written by AgentKit setup; a Windows path under Git Bash is fine)
+if [ -f "$here/../.local/python.txt" ]; then
+  IFS= read -r py < "$here/../.local/python.txt" || true
+  py=$(printf '%s' "$py" | tr -d '\r')
+  works "$py" || py=""
+fi
+# 2. $UAK_PYTHON
+if [ -z "$py" ] && [ -n "${UAK_PYTHON:-}" ]; then
+  py=$UAK_PYTHON
+fi
+# 3. python3, 4. python (skips interpreters that do not run, e.g. the Windows Store stub)
+for cand in python3 python; do
+  [ -n "$py" ] && break
+  if command -v "$cand" >/dev/null 2>&1 && works "$cand"; then
+    py=$cand
+  fi
+done
+# 5. the Python bundled with an installed Unreal Engine (the last match wins)
+if [ -z "$py" ]; then
+  for cand in "/c/Program Files/Epic Games/"UE_*/Engine/Binaries/ThirdParty/Python3/Win64/python.exe \
+              "/Users/Shared/Epic Games/"UE_*/Engine/Binaries/ThirdParty/Python3/Mac/bin/python3; do
+    if [ -f "$cand" ] && works "$cand"; then
+      py=$cand
+    fi
+  done
+fi
+if [ -z "$py" ]; then
+  echo "uak: no working Python found. Re-run AgentKit setup, or set UAK_PYTHON (3.7 or newer)." >&2
+  exit 127
+fi
+
+case "$(uname -s 2>/dev/null)" in
+  MINGW*|MSYS*|CYGWIN*)
+    # Windows Python under Git Bash: pass a Windows path to the script and stop MSYS from
+    # rewriting arguments such as /Game/Maps/Foo into C:/Program Files/Git/Game/Maps/Foo.
+    if command -v cygpath >/dev/null 2>&1; then
+      script=$(cygpath -w "$script")
+      MSYS_NO_PATHCONV=1
+      MSYS2_ARG_CONV_EXCL='*'
+      export MSYS_NO_PATHCONV MSYS2_ARG_CONV_EXCL
+    fi
+    ;;
+esac
+
+exec "$py" -X utf8 "$script" "$@"

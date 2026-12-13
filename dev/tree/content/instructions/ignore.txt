@@ -1,0 +1,14 @@
+# Unreal build products and caches: huge and not useful to agents
+Binaries/
+Intermediate/
+DerivedDataCache/
+Saved/*
+!Saved/Logs/
+.vs/
+__pycache__/
+*.pdb
+*.ilk
+{% if exclude_platforms %}
+# Console platform folders (NDA content)
+Platforms/
+{% endif %}

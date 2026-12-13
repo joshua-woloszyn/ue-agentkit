@@ -1,0 +1,49 @@
+#!/bin/sh
+# Fake p4 for the suite. P4_FAKE_MODE=offline (default) fails like an unreachable server.
+# online: login -s (P4_FAKE_LOGIN=expired fails), change -o (a spec whose Files section lists a human's default
+# changelist file), change -i (stdin saved to $P4_FAKE_DIR/change_i.txt; prints "Change ${P4_FAKE_CL:-4321} created."),
+# -ztag fstat (prints $P4_FAKE_DIR/fstat.txt), -ztag -x - fstat (the same; the paths on stdin are read and dropped),
+# -ztag change -o N, -ztag opened -c X, change -d N, reopen -c N FILE... ; anything else (set -q included: prints
+# nothing, so P4IGNORE reads as unset) succeeds silently. Every call is logged to $P4_FAKE_LOG when it is set (the tests
+# point it into their scratch folder); without it nothing is logged.
+if [ -n "${P4_FAKE_LOG:-}" ]; then echo "$@" >> "$P4_FAKE_LOG"; fi
+if [ "${P4_FAKE_MODE:-offline}" = "offline" ]; then
+  echo "Perforce client error:" >&2
+  echo "	Connect to server failed; check \$P4PORT." >&2
+  echo "	TCP connect to perforce:1666 failed." >&2
+  exit 1
+fi
+case "$1 $2" in
+  "login -s")
+    if [ "${P4_FAKE_LOGIN:-ok}" = "expired" ]; then echo "Your session has expired, please login again." >&2; exit 1; fi
+    echo "User tester ticket expires in 11 hours 59 minutes."; exit 0 ;;
+  "change -o")
+    printf '# A Perforce Change Specification.\nChange:\tnew\n\nClient:\tws\n\nUser:\ttester\n\nStatus:\tnew\n\nDescription:\n\t<enter description here>\n\nFiles:\n\t//depot/MyGame/Source/HumanWork.h\t# edit\n'
+    exit 0 ;;
+  "change -i")
+    if [ -n "$P4_FAKE_DIR" ]; then cat > "$P4_FAKE_DIR/change_i.txt"; else cat > /dev/null; fi
+    echo "Change ${P4_FAKE_CL:-4321} created."; exit 0 ;;
+  "-ztag change")
+    # -ztag change -o N: the changelist's status (P4_FAKE_CL_STATUS=pending|submitted|unknown)
+    if [ "${P4_FAKE_CL_STATUS:-pending}" = "unknown" ]; then echo "Change $4 unknown." >&2; exit 1; fi
+    printf '... Change %s\n... Status %s\n' "$4" "${P4_FAKE_CL_STATUS:-pending}"; exit 0 ;;
+  "-ztag opened")
+    # -ztag opened -c default|N: prints $P4_FAKE_DIR/opened_<default|N>.txt
+    if [ -n "$P4_FAKE_DIR" ] && [ -f "$P4_FAKE_DIR/opened_$4.txt" ]; then cat "$P4_FAKE_DIR/opened_$4.txt"; fi
+    exit 0 ;;
+  "change -d")
+    echo "Change $3 deleted."; exit 0 ;;
+  "-ztag fstat")
+    if [ -n "$P4_FAKE_DIR" ] && [ -f "$P4_FAKE_DIR/fstat.txt" ]; then cat "$P4_FAKE_DIR/fstat.txt"; fi
+    exit 0 ;;
+  "-ztag -x")
+    # -ztag -x - fstat ...: setup's local-mode query (paths on stdin)
+    if [ "$3" = "-" ]; then cat > /dev/null; fi
+    if [ "$4" = "fstat" ] && [ -n "$P4_FAKE_DIR" ] && [ -f "$P4_FAKE_DIR/fstat.txt" ]; then cat "$P4_FAKE_DIR/fstat.txt"; fi
+    exit 0 ;;
+  "reopen -c")
+    n="$3"; shift 3
+    for f in "$@"; do echo "$f - reopened; change $n"; done
+    exit 0 ;;
+esac
+exit 0

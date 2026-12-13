@@ -1,0 +1,40 @@
+# Notes from using 4.2, and what 4.3 does about each
+
+The numbers match `ISSUES.md` from the notes folder. "Fixed" means code or built-in content changed; "Built in" means the policy the notes arrived at is now part of every generated setup.
+
+## The touched-files list and chat format
+1. **Improvised formats.** Built in: `rules/reporting.md` (always on) and the `touched-files-list` skill with the exact HTML template, the planned version and the text fallback. The Director's role lists the skill.
+2. **Sent too often.** Built in: the rule says once, in the message that finishes an editing task, and as a planned version with a plan; never mid-task, never for questions.
+3. **Text after the list.** Built in: the skill fixes the order (other tool calls, then the whole message, then the list as the final step) and says to write nothing more when the visual's result comes back.
+4. **Permission prompts for the visual tool.** Fixed: Claude Code's `.claude/settings.json` now allows `mcp__visualize__show_widget` and `mcp__visualize__read_me` (harmless where that server does not exist).
+5. **Old copies drift.** Built in: the policy lives in the rule only; the skill points to it. The Kit Doctor role checks for stale copies, and the custom README says where overrides go (a custom file with the same id replaces the built-in, so delete the old `custom/` copies of the kit).
+6. **Who did what was invisible.** Built in: every step line starts with who did it; in flexible delegation the Director must say which steps it did itself; hooks record who made each edit (`uak touched` shows it).
+7. **Lists built from reports alone miss files.** Fixed: the hooks log every edit and VCS command (`AgentKit/.local/touched.jsonl`, read with `uak touched`), and the rule says to build the list from that log plus the VCS state, never from a report alone.
+
+## Agent framework
+8. **The Director's "solo" option.** Fixed: new `delegation` setting. `strict` removes the solo option, adds a routing table to `roles/director.md`, forbids the Director from changing project files, requires a specialist per plan step, and (with hooks on) denies a project-file edit made from the main session. `flexible` keeps the old behaviour but the Director must report what it did itself.
+9. **`uak test` runs a headless editor while the editor is open.** Fixed: `uak test` checks for an open editor first. With the bridge link it runs the tests in the open editor (`ue_run_tests`, results read from the log); with the native link or no link it stops with exit code 2 and the hint. `--headless` forces a second instance, and every headless run now uses its own Saved/ folder (`-UserDir`), so the user's `Saved/Config/<Platform>Editor/*.ini` is never rewritten. The rules (`ue-editor-link`, `ue-testing`, `agent-safety`) say never to start a second editor on an open project.
+10. **Offline setup still calls `p4 add`.** Fixed: after the first connection or login failure setup goes offline for the rest of the run (one failed call instead of one per file), lists the files it wrote and tells you to `p4 reconcile` (which honours your P4IGNORE, so the ignored machine-local files stay out). `--offline` / `UAK_OFFLINE=1` never call `p4` at all, so a registry-stored `P4CONFIG` is irrelevant. `*.agentkit-new`, `AgentKit/.local/` and `.backup/` are never opened for add.
+11. **No Blueprint graph editing through the editor link.** Built in: `rules/ue-editor-link.md`, `rules/ue-blueprint.md` and the Blueprint engineer role now state the limits of editor Python (no node placement, pin wiring, overrides, RPC or replication flags, struct members) and what to do instead: on UE 5.8 the native BlueprintTools toolset; on older engines exact steps for the human, `BlueprintCallable` C++ where the project allows it, or a team-added C++ helper plugin registered under `AgentKit/custom/` (named as the extension point). The kit does not ship such a plugin: writing one blind, without an engine to compile against, would be guesswork.
+12. **Role overrides replace whole lists.** Fixed: `skills+:`, `skills-:`, `rules+:`, `rules-:` (also `requires`, `owns`, `applies_to`) patch the list; a plain `skills:` still replaces it. Skills route themselves to specialists with `roles: [...]` or `all_roles: true`.
+13. **Turning the editor-link plugin on without a `.uproject` change.** Fixed: `bridge_activation: uplugin` (setup question or `--bridge-activation uplugin`) writes the plugin with `EnabledByDefault: true` and leaves the `.uproject` alone; regeneration then matches the file on disk, so no more `.agentkit-new` copies.
+
+## Unreal Engine 5.7 editor scripting
+14 to 23. Built in: the traps are in the Details of `rules/ue-editor-link.md` (14, 16, 17, 18, 19, 20), `rules/ue-testing.md` (21, 22, 23), `rules/ue-blueprint.md` (cross-reference), `rules/vcs-perforce.md` (15: scripted saves land in the default changelist, `p4 reopen -c <CL>`), and in the Blueprint and QA roles. They are facts about the engine, so the kit teaches them rather than working around them.
+
+## Claude Code host
+24. **The plan file was replaced on disk mid-plan.** Built in: the Director's working practices say to re-read the plan file before asking for approval; the Kit Doctor checks for it.
+25. **Version-control logins expire mid-task.** Fixed and built in: every role checks `p4 login -s` (`cm checkconnection`, `git ls-remote`) at task start; setup's doctor, `uak doctor` and the session-start hook report the login state; the Perforce rule says agents cannot log in, so they stop and ask.
+26. **Very long inline shell heredocs fail.** Built in: the Director's working practices and every specialist's footer say to write long content to a file with a file tool, then run the command on the file.
+
+## Review before shipping
+Eight reviewers went over the 4.3 changes looking for ways past the walls (agent reach, read-only roles, strict delegation, hooks that could widen access), version-control and offline safety, hook payloads against each host's documented schema, the test guard, override semantics, text consistency, Windows behaviour and the 4.2 to 4.3 upgrade and uninstall path. Every finding was re-checked by two skeptics. The confirmed ones are fixed and listed under "Hardened after review" in `CHANGELOG.md`; the integration suite that ships with the source tree covers them.
+
+## Follow-up from first use of 4.3
+- **"Rules require a backup, but agents may not write `.uasset` copies."** No built-in rule asked for backup copies, but the concern behind it is real: version control protects submitted work only, and a checked-out file already modified locally has no copy anywhere. 4.3 adds `uak backup FILE` (`--list`, `--restore`), which snapshots files, assets included, into `AgentKit/.local/backups/` (machine-local, ignored by version control, never under `Content/`); the hooks allow copies there and still refuse asset copies anywhere else. The safety rule now says when to snapshot and that working on checked-out, unsubmitted files is normal. If a custom note or rule in your project asks for backup copies, point it at `uak backup`. Projects with no version control at all are covered too: there the rules call snapshots the only safety net, ask for one before every change, and `uak doctor` warns about the missing version control.
+
+## Also asked for
+- **Hooks support:** added for Claude Code, Cursor, Gemini CLI and GitHub Copilot through one policy engine (`uak hook`). See README "The hierarchy and its walls".
+- **An agent that diagnoses issues from within the structure:** the read-only `uak-kit-doctor` specialist, plus `uak doctor`.
+- **Agent agnostic, future proof:** hooks follow the adapter pattern already used for subagents, skills and MCP (a JSON spec per host, one renderer), so another host is a `custom/adapters/<id>.json` away; the policy engine normalizes each host's payload through a small table.
+- **Versioned:** 4.3 everywhere the version shows (setup header, `VERSION`, `uak --version`, the bridge plugin's `VersionName` and `BRIDGE_VERSION`, QUICKSTART, generated `AGENTS.md` and READMEs).

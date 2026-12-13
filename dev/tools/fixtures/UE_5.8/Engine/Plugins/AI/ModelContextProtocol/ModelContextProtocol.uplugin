@@ -1,0 +1,1 @@
+{"FileVersion": 3, "FriendlyName": "Unreal MCP", "Modules": [{"Name": "ModelContextProtocolEngine", "Type": "Editor"}], "Plugins": [{"Name": "ToolsetRegistry", "Enabled": true}]}

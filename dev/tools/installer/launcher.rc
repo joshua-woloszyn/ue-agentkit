@@ -1,0 +1,27 @@
+// UE AgentKit.exe's icon and version (tools/build_installer.sh writes app.ico and version.h)
+#include <winver.h>
+#include "version.h"
+1 ICON "app.ico"
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION UAK_VER_COMMA
+PRODUCTVERSION UAK_VER_COMMA
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "UE AgentKit"
+      VALUE "FileDescription", "UE AgentKit"
+      VALUE "FileVersion", UAK_VER_TEXT
+      VALUE "ProductName", "UE AgentKit"
+      VALUE "ProductVersion", UAK_VER_TEXT
+      VALUE "OriginalFilename", "UE AgentKit.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

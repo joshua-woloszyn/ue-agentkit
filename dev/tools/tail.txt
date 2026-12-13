@@ -1,0 +1,80 @@
+import importlib.abc
+import importlib.util
+import linecache
+import os
+import sys
+
+
+class _AgentKitImporter(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    """Serves the embedded agentkit package from _AK_MODULES (tracebacks stay readable via linecache)."""
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname in _AK_MODULES:
+            return importlib.util.spec_from_loader(fullname, self, origin="<agentkit>/" + _AK_MODULES[fullname][0],
+                                                   is_package=_AK_MODULES[fullname][1])
+        return None
+
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module):
+        relpath, _is_pkg, source = _AK_MODULES[module.__name__]
+        filename = "<agentkit>/" + relpath
+        linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
+        module.__file__ = filename
+        exec(compile(source, filename, "exec"), module.__dict__)
+
+
+def _extract(target):
+    """Unpack the source tree into target, a new or empty folder. A folder that holds anything is never written
+    into: it may hold unfinished work."""
+    if os.path.exists(target) and (not os.path.isdir(target) or os.listdir(target)):
+        what = "is a folder that is not empty" if os.path.isdir(target) else "is a file"
+        print("Nothing extracted: %s %s. --extract only writes into a new or empty folder, because a folder with files "
+              "may hold someone's work. If it holds unfinished work, continue that work instead; otherwise name a new "
+              "folder." % (target, what))
+        return 2
+    for name, (relpath, _is_pkg, source) in sorted(_AK_MODULES.items()):
+        dest = os.path.join(target, "src", *relpath.split("/"))
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "w", encoding="utf-8", newline="\n") as f:
+            f.write(source)
+    for relpath, text in sorted(_AK_CONTENT.items()):
+        dest = os.path.join(target, "content", *relpath.split("/"))
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+    print("Extracted %d modules and %d content files to %s" % (len(_AK_MODULES), len(_AK_CONTENT), target))
+    return 0
+
+
+def _should_pause():
+    """True when this window was opened by double-clicking the .cmd (we own the console)."""
+    if os.environ.get("UAK_FROM_CMD") != "1" or os.name != "nt":
+        return False
+    try:
+        import ctypes
+        buf = (ctypes.c_uint32 * 8)()
+        count = ctypes.windll.kernel32.GetConsoleProcessList(buf, 8)
+        return 0 < count <= 2
+    except Exception:
+        return False
+
+
+def _main():
+    if len(sys.argv) >= 3 and sys.argv[1] == "--extract":
+        return _extract(os.path.abspath(sys.argv[2]))
+    if sys.version_info < (3, 7):
+        print("UE AgentKit needs Python 3.7 or newer (found %s)." % sys.version.split()[0])
+        return 9
+    sys.meta_path.insert(0, _AgentKitImporter())
+    import agentkit._content
+    agentkit._content.EMBEDDED = _AK_CONTENT
+    if _should_pause():
+        os.environ["UAK_PAUSE"] = "1"
+    from agentkit.cli import main
+    return main(sys.argv[1:], script_path=os.path.abspath(__file__))
+
+
+if __name__ == "__main__":
+    sys.exit(_main())

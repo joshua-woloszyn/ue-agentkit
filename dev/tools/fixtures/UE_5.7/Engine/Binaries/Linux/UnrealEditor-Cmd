@@ -1,0 +1,11 @@
+#!/bin/sh
+echo fake editor "$@"
+if [ -n "$UAK_FAKE_SLEEP" ]; then sleep "$UAK_FAKE_SLEEP"; fi
+# With UAK_FAKE_UNREAL set, -run=pythonscript runs the script with a fake `unreal` module and prefixes its output
+# like the engine does (LogPython: ...).
+if [ -n "$UAK_FAKE_UNREAL" ]; then
+  script=""
+  for a in "$@"; do case "$a" in -script=*) script="${a#-script=}";; esac; done
+  if [ -n "$script" ]; then PYTHONPATH="$UAK_FAKE_UNREAL" python3 "$script" 2>&1 | sed 's/^/LogPython: /'; fi
+fi
+exit 0
