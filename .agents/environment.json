@@ -1,0 +1,3 @@
+{
+  "install": "sed -i '/case \\$- in/,/esac/d' ~/.bashrc 2>/dev/null || true; pkgs=(nsis gcc-mingw-w64-x86-64 msitools p7zip-full python3-tk xvfb xdotool); missing=(); for p in \"${pkgs[@]}\"; do dpkg-query -W -f='${Status}' \"$p\" 2>/dev/null | grep -qx 'install ok installed' || missing+=(\"$p\"); done; if [ \"${#missing[@]}\" -gt 0 ]; then sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \"${missing[@]}\"; fi"
+}
