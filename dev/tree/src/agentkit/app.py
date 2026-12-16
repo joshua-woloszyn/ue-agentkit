@@ -597,6 +597,7 @@ class App(object):
         self.updater, self.update_release, self.update_manual = updates.Worker(), None, False
         self.auto_check = settings.get("update_check") is not False
         self.update_news = ""       # 10.2: the newer version the start's check found (a dot on the menu button)
+        self.update_state, self.update_closed = None, False     # 10.3: what the update's line says (_update_say)
         # 10.2, the owner: "an option to set it to never auto open": one switch for every project (the menu)
         self.auto_open = settings.get("auto_open") is not False
         self.rules_page = None      # 10.2: the Project rules page while it is open
@@ -795,6 +796,7 @@ class App(object):
         self.spacers.append(top)
         inner = self.tk.Frame(page, bg=BG)
         inner.pack(fill="both", expand=True)
+        page.uak_inner = inner      # 10.3: where the update's line goes when this page is the one shown
         return page, inner
 
     def _build_home(self):
@@ -809,18 +811,6 @@ class App(object):
         b_add.pack(side="right", padx=(0, int(8 * k)))
         self.hints.add(b_refresh, "refresh")
         self.hints.add(b_add, "add")
-        # 9.6: the update's line (hidden until there is something to say: _update_say)
-        self.update_bar = tk.Frame(page, bg=PANEL, highlightthickness=1, highlightbackground=LINE,
-                                   highlightcolor=LINE)
-        self.update_label = tk.Label(self.update_bar, text="", bg=PANEL, fg=TEXT, font=self.f, anchor="w",
-                                     justify="left", wraplength=int(560 * k))
-        self.update_label.pack(side="left", fill="x", expand=True, padx=int(12 * k), pady=int(8 * k))
-        self.b_update_close = self.make_button(self.update_bar, "Close", lambda: self._update_say(""))
-        self.b_update_close.pack(side="right", padx=(0, int(8 * k)), pady=int(6 * k))
-        self.b_update = self.make_button(self.update_bar, "Update now", self.update_now, primary=True)
-        self.b_update.pack(side="right", padx=(0, int(8 * k)), pady=int(6 * k))
-        self.hints.add(self.update_bar, "update")
-        self.hints.add(self.update_label, "update")
         self.scan_label = tk.Label(page, text="", bg=BG, fg=DIM, font=self.f_small, anchor="w")
         self.scan_label.pack(fill="x", padx=int(16 * k))
         main = tk.Frame(page, bg=BG)
@@ -1076,6 +1066,10 @@ class App(object):
     def setup_done(self, run, code):
         if self.setup_run is run:
             self.setup_run = None
+        try:                        # 10.3: (hookrules.seal_missing: only when the project has none yet)
+            hookrules.seal_missing(run.project.dir, self.home)
+        except Exception:  # noqa: BLE001
+            log_exception("app: the accepted copy of the rules after setup")
         self._forget_page(run.page)
         try:
             run.page.destroy()
@@ -1146,6 +1140,8 @@ class App(object):
         page.pack(fill="both", expand=True)
         self._layout()
         self._fit_view()
+        if getattr(page, "uak_inner", None) is not None:
+            self._update_render()       # 10.3: the update's line is on whichever page of the home tab is shown
 
     def show_home(self):
         """The home icon: the list of projects (or a setup or check up that is running on it)."""
@@ -1530,7 +1526,7 @@ class App(object):
         m = tk.Menu(self.root, tearoff=0)
         if self.update_news:        # 10.2: what the start's check found, where it is seen from a project's tab too
             m.add_command(label="UE AgentKit %s is online (you have %s): show..." % (self.update_news, VERSION),
-                          command=self.show_home)
+                          command=self.show_update)
             m.add_separator()
         views = tk.Menu(m, tearoff=0)
         for key, label in VIEW_LABELS:
@@ -2256,24 +2252,82 @@ class App(object):
             pass
 
     # -- 9.6: updates ---------------------------------------------------------------------------------------------
+    def _bar(self):
+        """The update's line of the page that is shown now (a page of the home tab; behind a project's tab: the home
+        page's), made the first time it is asked for. 10.3: until 10.2 the line was the home page's alone, so the
+        menu's "is online: show..." and "Check for updates" said nothing while the Project rules page, a setup or a
+        check-up was open."""
+        page = self.page if getattr(self.page, "uak_inner", None) is not None else self.home_page
+        bar = getattr(page, "uak_bar", None)
+        if bar is None:
+            tk, k, inner = self.tk, self.k, page.uak_inner
+            frame = tk.Frame(inner, bg=PANEL, highlightthickness=1, highlightbackground=LINE, highlightcolor=LINE)
+            label = tk.Label(frame, text="", bg=PANEL, fg=TEXT, font=self.f, anchor="w", justify="left",
+                             wraplength=int(560 * k))
+            label.pack(side="left", fill="x", expand=True, padx=int(12 * k), pady=int(8 * k))
+            b_close = self.make_button(frame, "Close", self._update_close)
+            b_close.pack(side="right", padx=(0, int(8 * k)), pady=int(6 * k))
+            b_update = self.make_button(frame, "Update now", self.update_now, primary=True)
+            b_update.pack(side="right", padx=(0, int(8 * k)), pady=int(6 * k))
+            self.hints.add(frame, "update")
+            self.hints.add(label, "update")
+            bar = page.uak_bar = {"bar": frame, "label": label, "b_update": b_update, "b_close": b_close}
+        return bar
+
+    update_bar = property(lambda self: self._bar()["bar"])
+    update_label = property(lambda self: self._bar()["label"])
+    b_update = property(lambda self: self._bar()["b_update"])
+    b_update_close = property(lambda self: self._bar()["b_close"])
+
     def _update_say(self, text, button=None, color=None):
-        """The update's line on the home page: `text` ("" takes it away) and its button ("update", "page" or None)."""
-        try:
-            if not text:
-                self.update_bar.pack_forget()
-                return
-            self.update_label.configure(text=text, fg=color or TEXT)
-            if button:
-                self.b_update.configure(text="Update now" if button == "update" else "Open the download page",
-                                        command=self.update_now if button == "update" else
-                                        lambda: self._open(updates.PAGE), state="normal")
-                self.b_update.pack(side="right", padx=(0, int(8 * self.k)), pady=int(6 * self.k))
+        """The update's line: `text` ("" takes it away) and its button ("update", "page" or None). It shows on the
+        page of the home tab that is open (the projects, the Project rules, a setup, a check-up)."""
+        self.update_state = {"text": text, "button": button, "color": color} if text else None
+        self.update_closed = False
+        self._update_render()
+
+    def _update_close(self):
+        """The line's Close: it goes away; while a newer version is known the menu's first line brings it back."""
+        self.update_closed = True
+        self._update_render()
+
+    def show_update(self):
+        """The menu's "UE AgentKit X is online ...: show...": the home tab, with the update's line on it again."""
+        self.update_closed = False
+        if self.update_state is None and self.update_release:
+            rel = self.update_release
+            if self.can_install(rel):
+                self.update_state = {"text": "UE AgentKit %s is ready (you have %s). Update now closes the app, "
+                                             "installs it and opens the app again." % (rel["version"], VERSION),
+                                     "button": "update", "color": None}
             else:
-                self.b_update.pack_forget()
-            if not self.update_bar.winfo_manager():
-                self.update_bar.pack(fill="x", padx=int(16 * self.k), pady=(0, int(6 * self.k)),
-                                     before=self.scan_label)
-        except self.tk.TclError:
+                self.update_state = {"text": "UE AgentKit %s is online (you have %s). Get it from the download "
+                                             "page." % (rel["version"], VERSION), "button": "page", "color": None}
+        self.show_home()
+        self._update_render()
+
+    def _update_render(self):
+        state = getattr(self, "update_state", None)
+        try:
+            bar = self._bar()
+            if state is None or getattr(self, "update_closed", False):
+                bar["bar"].pack_forget()
+                return
+            bar["label"].configure(text=state["text"], fg=state["color"] or TEXT)
+            button = state["button"]
+            if button:
+                bar["b_update"].configure(text="Update now" if button == "update" else "Open the download page",
+                                          command=self.update_now if button == "update" else
+                                          lambda: self._open(updates.PAGE),
+                                          state="disabled" if self.updater.busy == "download" else "normal")
+                bar["b_update"].pack(side="right", padx=(0, int(8 * self.k)), pady=int(6 * self.k))
+            else:
+                bar["b_update"].pack_forget()
+            if not bar["bar"].winfo_manager():
+                others = [w for w in bar["bar"].master.winfo_children() if w is not bar["bar"]]
+                kw = {"after": others[0]} if others else {}
+                bar["bar"].pack(fill="x", padx=int(16 * self.k), pady=(int(6 * self.k), int(6 * self.k)), **kw)
+        except (self.tk.TclError, AttributeError):
             pass
 
     def toggle_auto_check(self):
@@ -2389,7 +2443,6 @@ class App(object):
                 worker.progress = (got, size)
             return {"ok": True, "path": updates.download(rel, folder, progress=progress)}
         if worker.start("download", job):
-            self.b_update.configure(state="disabled")
             self._update_say("Downloading UE AgentKit %s..." % rel["version"])
 
     def minimize(self):
@@ -3004,7 +3057,11 @@ class RulesPage(object):
     description of what they enforce, and a warning if they are ones that should probably be kept on. take the name
     of the hook from its file name". Top: the owner's four lists (AgentKit/custom/hooks.json), each with its entries,
     a Remove button per entry and a line to add one. Below: one switch per stock rule (AgentKit/custom/hooks/<name>.json;
-    the name shown is the file's name). Every click writes the file at once; the hooks read it at their next call."""
+    the name shown is the file's name). Every click writes the file at once; the hooks read it at their next call.
+    10.3 (the review of 10.2): every click is also made in the app's own ACCEPTED COPY of the rules (hookrules.seal_*),
+    which the hook holds against the files: what changed the files without the owner shows at the top, with Accept
+    and Undo. The page says when no hook runs in the project, a failed save is said in full under the title, and
+    "All off..." changes all files or none."""
 
     def __init__(self, app, project, page, inner):
         tk, k = app.tk, app.k
@@ -3013,9 +3070,11 @@ class RulesPage(object):
         head = tk.Frame(inner, bg=PANEL)
         head.pack(fill="x")
         tk.Label(head, text="Project rules: %s" % project.name, bg=PANEL, fg=TEXT, font=app.f_title,
-                 anchor="w").pack(side="left", padx=int(16 * k), pady=int(10 * k))
-        self.state = tk.Label(head, text="", bg=PANEL, fg=DIM, font=app.f, anchor="e")
-        self.state.pack(side="right", padx=int(16 * k))
+                 anchor="w").pack(fill="x", padx=int(16 * k), pady=(int(10 * k), 0))
+        # 10.3: the last save's words on a line of their own that wraps (they were cut off at the title's right)
+        self.state = tk.Label(head, text=" ", bg=PANEL, fg=DIM, font=app.f, anchor="w", justify="left")
+        self.state.pack(fill="x", padx=int(16 * k), pady=(int(2 * k), int(8 * k)))
+        self.head_wraps = [(self.state, 40)]
         row = tk.Frame(inner, bg=BG)
         row.pack(side="bottom", fill="x", padx=int(16 * k), pady=(int(6 * k), int(12 * k)))
         app.make_button(row, "Back to projects", lambda: app.rules_done(self), primary=True).pack(side="right")
@@ -3032,6 +3091,12 @@ class RulesPage(object):
         self.body_id = self.canvas.create_window(0, 0, window=self.body, anchor="nw")
         self.body.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
         self.canvas.bind("<Configure>", self._width)
+        # the first look at a project's rules keeps them as the accepted copy (what the owner sees is what is kept)
+        try:
+            self.first_seal = hookrules.seal_missing(project.dir, app.home)
+        except Exception:  # noqa: BLE001
+            self.first_seal = False
+            log_exception("rules: the accepted copy")
         self.fill()
 
     # -- the page's parts ---------------------------------------------------------------------------------------------
@@ -3039,7 +3104,7 @@ class RulesPage(object):
         try:
             w = max(260, self.canvas.winfo_width())
             self.canvas.itemconfigure(self.body_id, width=w)
-            for label, margin in self.wraps:
+            for label, margin in self.wraps + self.head_wraps:
                 label.configure(wraplength=max(200, w - int(margin * self.app.k)))
         except self.app.tk.TclError:
             pass
@@ -3067,13 +3132,32 @@ class RulesPage(object):
     def say(self, text, color=DIM):
         self.said = text
         try:
-            self.state.configure(text=text, fg=color)
+            self.state.configure(text=text or " ", fg=color)
         except self.app.tk.TclError:
             pass
 
     def open_folder(self):
         folder = hookrules.rules_dir(self.project.dir)
         self.app._open(folder if os.path.isdir(folder) else os.path.join(self.project.dir, "AgentKit", "custom"))
+
+    def _enforced_words(self, state):
+        """(the line under the title's intro that says where the rules hold, its colour)."""
+        if not state["known"]:
+            return "", DIM
+        if not state["wanted"]:
+            return ("! NOT ENFORCED: the hooks are switched off in this project, so nothing on this page is in "
+                    "force. To switch them on: Back to projects, More, Run setup again, and answer yes to the "
+                    "hooks."), AMBER
+        if not state["hooked"]:
+            return ("! NOT ENFORCED: none of this project's agents (%s) runs AgentKit's hooks, so nothing on this "
+                    "page is in force. The hooks exist for Claude Code, Cursor, Gemini CLI, GitHub Copilot, "
+                    "Antigravity, Codex, Qwen Code, Factory Droid and Goose." % (
+                        ", ".join(state["unhooked"]) or "none set up")), AMBER
+        text = "They hold in: %s." % ", ".join(state["hooked"])
+        if state["unhooked"]:
+            return text + " ! NOT in: %s (no hooks: these agents only read the written rules)." % ", ".join(
+                state["unhooked"]), AMBER
+        return text, DIM
 
     def fill(self):
         """Build the page from the files (after every change: what is shown is what is on disk)."""
@@ -3089,20 +3173,62 @@ class RulesPage(object):
         self.lists, self.lists_problem = hookrules.read_custom(self.project.dir)
         body = self.body
         if self.switches is None:
-            self.words(body, "This project was set up by an AgentKit older than 10.2, so its hooks do not read "
+            old = self.project.status()[0] in ("older",)
+            self.words(body, "This project has no rule files yet (AgentKit/custom/hooks is not there), so its hooks "
+                             "read no project rules." if not old else
+                             "This project was set up by an AgentKit older than 10.2, so its hooks do not read "
                              "project rules yet.", AMBER, app.f_bold, pady=(int(6 * k), int(4 * k)))
-            self.words(body, "Go back, pick the project and click \"Update AgentKit to %s\". Then open this page "
-                             "again." % VERSION)
+            self.words(body, ("Go back, pick the project and click \"Update AgentKit to %s\". Then open this page "
+                              "again." % VERSION) if old else
+                       "Go back, pick the project, click More, then \"Run setup again\": setup makes the files. "
+                       "Then open this page again.")
             self._wheel(self.canvas)
             self._width()
             return
+        try:
+            self.hooks = hookrules.hooks_state(self.project.dir)
+        except Exception:  # noqa: BLE001
+            self.hooks = {"wanted": True, "hooked": [], "unhooked": [], "known": False}
+        where, color = self._enforced_words(self.hooks)
         self.words(body, "What agents may and may not do in this project. A change here counts from an agent's "
-                         "next step. Agents cannot change these rules themselves. They hold in the agent programs "
-                         "that run AgentKit's hooks (Claude Code, Cursor, Gemini CLI, GitHub Copilot, Antigravity, "
-                         "Codex, Qwen Code, Factory Droid, Goose).", pady=(0, int(10 * k)))
+                         "next step. Agents cannot change these rules themselves.", pady=(0, int(4 * k)))
+        if where:
+            self.words(body, where, color, app.f_bold if color == AMBER else None, pady=(0, int(10 * k)))
+        if self.project.status()[0] == "older":
+            # an older kit's hook does not know everything this page says (10.2 does not hold the accepted copy)
+            self.words(body, "! This project is still on AgentKit %s. Update it to %s (Back to projects, then "
+                             "\"Update AgentKit to %s\") so that its hooks hold these rules the way this page "
+                             "says." % (self.project.kit_version, VERSION, VERSION), AMBER, app.f_bold,
+                       pady=(0, int(10 * k)))
+        # 10.3: what the files say that the owner did not set here
+        try:
+            self.changes = hookrules.diff(self.project.dir, app.home)
+        except Exception:  # noqa: BLE001
+            self.changes = []
+        if self.changes:
+            card = tk.Frame(body, bg=PANEL, highlightthickness=1, highlightbackground=AMBER, highlightcolor=AMBER)
+            card.pack(fill="x", pady=(0, int(10 * k)))
+            pad = tk.Frame(card, bg=PANEL)
+            pad.pack(fill="x", padx=int(12 * k), pady=int(10 * k))
+            self.words(pad, "! These rules were changed outside this page", AMBER, app.f_bold)
+            self.words(pad, "Not by you here: by hand in the files, by a command, or by a change of branch. "
+                            "Nothing became looser by it: what would make the rules looser waits for you.", DIM,
+                       pady=(0, int(4 * k)))
+            for text, kind in self.changes[:20]:
+                self.words(pad, "- " + text, TEXT if kind == "looser" else DIM)
+            if len(self.changes) > 20:
+                self.words(pad, "- and %d more." % (len(self.changes) - 20), DIM)
+            line = tk.Frame(pad, bg=PANEL)
+            line.pack(fill="x", pady=(int(8 * k), 0))
+            b = app.make_button(line, "Undo these changes", self.undo, primary=True)
+            b.configure(padx=int(12 * k), pady=int(3 * k))
+            b.pack(side="left")
+            b = app.make_button(line, "Accept them", self.accept)
+            b.configure(padx=int(12 * k), pady=int(3 * k))
+            b.pack(side="left", padx=(int(8 * k), 0))
         self.words(body, "Your own rules", TEXT, app.f_big, pady=(0, int(2 * k)))
         if self.lists_problem:
-            self.words(body, self.lists_problem, AMBER, pady=(0, int(6 * k)))
+            self.words(body, "! " + self.lists_problem, AMBER, pady=(0, int(6 * k)))
         for key, title, what, example in hookrules.LISTS:
             card = tk.Frame(body, bg=PANEL, highlightthickness=1, highlightbackground=LINE, highlightcolor=LINE)
             card.pack(fill="x", pady=(int(6 * k), 0))
@@ -3118,6 +3244,14 @@ class RulesPage(object):
                 b.pack(side="right")
                 tk.Label(line, text=entry, bg=PANEL, fg=TEXT, font=app.f, anchor="w").pack(side="left", fill="x",
                                                                                            expand=True)
+                try:
+                    nothing = hookrules.names_nothing(self.project.dir, key, entry)
+                except Exception:  # noqa: BLE001
+                    nothing = False
+                if nothing:     # 10.3: an entry that fits nothing was "Saved" and protected nothing
+                    self.words(pad, "! Nothing in the project has this name now, so this protects nothing yet. A "
+                                    "path is written from the project folder (Content/Core).", AMBER, app.f_small,
+                               margin=120)
             if not self.lists[key]:
                 self.words(pad, "Nothing yet.", FAINT)
             line = tk.Frame(pad, bg=PANEL)
@@ -3142,9 +3276,9 @@ class RulesPage(object):
         b_on.pack(side="right", padx=(0, int(8 * k)))
         off = [r for r in self.switches if not r["on"]]
         risky = [r for r in off if r["keep_on"]]
-        self.words(body, "Each check has a switch. Its name is the name of its file in AgentKit/custom/hooks/. Off means: "
-                         "the hook no longer stops or asks. The written rules the agents read stay the same, so an "
-                         "agent may still ask you in the chat. "
+        self.words(body, "Each check has a switch. Its name is the name of its file in AgentKit/custom/hooks/. Off "
+                         "means: the hook no longer stops or asks. The written rules the agents read stay the same, "
+                         "so an agent may still ask you in the chat. "
                          + ("All %d are on." % len(self.switches) if not off else
                             "%d of %d are off." % (len(off), len(self.switches))), DIM, pady=(0, int(2 * k)))
         if risky:
@@ -3171,8 +3305,10 @@ class RulesPage(object):
                            pady=(int(3 * k), 0))
             self.rows[r["id"]] = b
         self.words(body, "Two things have no switch: agents can never change the rules on this page, and while "
-                         "AgentKit/project.json cannot be read every change is put to you.", FAINT, app.f_small,
-                   pady=(int(10 * k), int(12 * k)))
+                         "AgentKit/project.json or your own rules file cannot be read every change is put to you. "
+                         "The app keeps its own copy of what you set here; a change to the files that was not made "
+                         "here cannot make the rules looser until you accept it at the top of this page.", FAINT,
+                   app.f_small, pady=(int(10 * k), int(12 * k)))
         self._wheel(self.canvas)
         self._width()
         self.app.root.after(30, lambda: self._back_to(top))
@@ -3185,16 +3321,26 @@ class RulesPage(object):
             pass
 
     # -- what the buttons do -------------------------------------------------------------------------------------------
-    def _write(self, what, job):
+    def _write(self, what, job, seal=None):
+        """Do one change: `job` writes the project's file(s), `seal` then makes the same change in the app's own
+        accepted copy. What went wrong is said in full under the title (10.3: it stood cut off at the right)."""
         try:
             job()
         except (OSError, ValueError) as exc:
             log("rules: %s: %s" % (what, exc))
             self.fill()
-            self.say("Not saved: %s" % str(exc)[:110], AMBER)
+            self.say("! Not saved: %s." % str(exc).rstrip(".")[:600], AMBER)
             return False
+        note = ""
+        if seal is not None:
+            try:
+                seal()
+            except (OSError, ValueError) as exc:
+                log("rules: the accepted copy: %s" % exc)
+                note = (" ! The app could not keep its own copy of this (%s), so the hook may not count it yet."
+                        % str(exc)[:200])
         self.fill()
-        self.say("Saved: %s" % what, GREEN)
+        self.say("Saved: %s.%s" % (what, note), AMBER if note else GREEN)
         return True
 
     def add(self, key):
@@ -3209,17 +3355,22 @@ class RulesPage(object):
             self.notes[key].configure(text="That one is on the list already.", fg=AMBER)
             return
         title = next(row[1] for row in hookrules.LISTS if row[0] == key)
-        self._write("%s: %s" % (title, entry), lambda: hookrules.add_custom(self.project.dir, key, entry))
+        d, home = self.project.dir, self.app.home
+        self._write("%s: %s" % (title, entry), lambda: hookrules.add_custom(d, key, entry),
+                    lambda: hookrules.seal_entry(d, home, key, entry, True))
 
     def remove(self, key, entry):
         title = next(row[1] for row in hookrules.LISTS if row[0] == key)
-        self._write("removed from %s: %s" % (title, entry),
-                    lambda: hookrules.remove_custom(self.project.dir, key, entry))
+        d, home = self.project.dir, self.app.home
+        self._write("removed from %s: %s" % (title, entry), lambda: hookrules.remove_custom(d, key, entry),
+                    lambda: hookrules.seal_entry(d, home, key, entry, False))
 
     def toggle(self, row):
         on = not row["on"]
+        d, home = self.project.dir, self.app.home
         self._write("%s is %s" % (row["name"], "on" if on else "off"),
-                    lambda: hookrules.set_switch(self.project.dir, row["id"], on))
+                    lambda: hookrules.set_switch(d, row["id"], on),
+                    lambda: hookrules.seal_switch(d, home, row["id"], on))
 
     def confirm_all_off(self):
         from tkinter import messagebox
@@ -3237,11 +3388,23 @@ class RulesPage(object):
             return
         if not on and not self.confirm_all_off():
             return
+        d, home = self.project.dir, self.app.home
 
-        def job():
+        def seal():
             for r in rows:
-                hookrules.set_switch(self.project.dir, r["id"], on)
-        self._write("every check is %s" % ("on" if on else "off"), job)
+                hookrules.seal_switch(d, home, r["id"], on)
+        self._write("every check is %s" % ("on" if on else "off"),
+                    lambda: hookrules.set_switches(d, dict((r["id"], on) for r in rows)), seal)
+
+    def accept(self):
+        """The changes made outside the page become the owner's own."""
+        d, home = self.project.dir, self.app.home
+        self._write("the changes made outside this page are accepted", lambda: hookrules.accept(d, home))
+
+    def undo(self):
+        """The files go back to what the owner set here."""
+        d, home = self.project.dir, self.app.home
+        self._write("the changes made outside this page are undone", lambda: hookrules.undo(d, home))
 
 
 class OutputRun(object):

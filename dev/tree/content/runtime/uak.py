@@ -33,6 +33,7 @@ import argparse
 import errno
 import fnmatch
 import glob
+import hashlib
 import json
 import os
 import re
@@ -92,7 +93,7 @@ except ImportError:  # pragma: no cover
     def _html_unescape(s):
         return s
 
-UAK_VERSION = "10.2"
+UAK_VERSION = "10.3"
 # The newest Unreal Engine this kit was checked against (the same value as CHECKED_ENGINE in setup's
 # agentkit/__init__.py). On a newer engine everything still runs, but what the kit says about the editor link (how its
 # MCP server starts, tool names, Python) describes this version: `uak doctor` and setup say so.
@@ -6116,39 +6117,159 @@ def _has_uak_hooks(path):
 
 
 def _doctor_rules(checks, p):
-    """10.2: the owner's say over the checks: which stock rules are switched off (AgentKit/custom/hooks/<name>.json) and
-    what the owner's own lists hold (AgentKit/custom/hooks.json). A file that cannot be read is said, never passed
-    over: its rule stays on, its lists are not in force."""
-    states, problems = hook_rule_states(p)
-    mine, more = custom_rules(p)
+    """10.2: the owner's say over the checks: which stock rules are switched off (AgentKit/custom/hooks/<name>.json)
+    and what the owner's own lists hold (AgentKit/custom/hooks.json). A file that cannot be read is said, never passed
+    over. 10.3: what the HOOK goes by is said (the files and the accepted copy together), what the files say without
+    the human's accept, whether any agent's hooks run at all, and entries that name nothing in the project."""
+    rules = effective_rules(p)
+    states, mine = rules["states"], rules["lists"]
     where = "the UE AgentKit app: pick the project, More, Project rules"
-    for text in problems + more:
-        _check(checks, "project rules", "warn", text, "Put it right in %s (or by hand)." % where)
+    for text in rules["problems"]:
+        _check(checks, "project rules", "warn", text + (": none of its rules is in force, and every change an agent "
+                                                         "makes is put to you" if rules["unreadable"] and
+                                                         CUSTOM_RULES_FILE in text and "cannot be read" in text
+                                                         else ""),
+               "Put it right in %s (or by hand)." % where)
+    hooked = []
+    wanted = cfg_get(p.config, "hooks") is not False
+    try:
+        hooked = installed_hook_hosts(p) if wanted else []
+    except Exception:  # noqa: BLE001 - the lines below are still worth having
+        hooked = []
+    if not wanted:
+        _check(checks, "project rules", "warn",
+               "NOT ENFORCED: the hooks are switched off in this project (AgentKit/project.json), so no check and "
+               "none of your own rules is in force, whatever the switches say",
+               "To switch the hooks on: run AgentKit setup again (in the app: More, Run setup again).")
+    elif not hooked:
+        _check(checks, "project rules", "warn",
+               "NOT ENFORCED: none of this project's agent programs runs AgentKit's hooks, so no check and none of "
+               "your own rules is in force, whatever the switches say",
+               "The hooks exist for Claude Code, Cursor, Gemini CLI, GitHub Copilot, Antigravity, Codex, Qwen Code, "
+               "Factory Droid and Goose: add one of them with AgentKit setup.")
     off = [r for r in HOOK_RULE_IDS if not states.get(r, True)]
     keep = [r for r in off if r in HOOK_RULES_KEEP]
+    count = "%d of AgentKit's %d checks %s switched off in this project: %s" % (
+        len(off), len(HOOK_RULE_IDS), "is" if len(off) == 1 else "are", ", ".join(hook_rule_name(r) for r in off))
     if keep:
         _check(checks, "project rules", "warn",
-               "%d of AgentKit's %d checks are switched off in this project: %s. Of these, %s should stay on "
-               "(agents can then break assets, lose work or switch the other checks off)."
-               % (len(off), len(HOOK_RULE_IDS), ", ".join(hook_rule_name(r) for r in off),
-                  ", ".join(hook_rule_name(r) for r in keep)),
+               "%s. Of these, %s should stay on (agents can then break assets, lose work or switch the other "
+               "checks off)." % (count, ", ".join(hook_rule_name(r) for r in keep)),
                "Switch them on again in %s (AgentKit/custom/%s/<name>.json)." % (where, HOOK_RULES_DIR))
     elif off:
-        _check(checks, "project rules", "info",
-               "%d of AgentKit's %d checks are switched off in this project: %s."
-               % (len(off), len(HOOK_RULE_IDS), ", ".join(hook_rule_name(r) for r in off)))
+        _check(checks, "project rules", "info", count + ".")
     else:
         _check(checks, "project rules", "ok", "all %d of AgentKit's checks are on" % len(HOOK_RULE_IDS))
-    labels = (("never_touch", "never touch"), ("ask_first", "ask first"), ("never_run", "never run"),
-              ("ask_before_run", "ask before running"))
-    parts = ["%s: %s" % (label, ", ".join("`%s`" % x for x in mine[key][:12]) +
+    if not states.get("strict-delegation", True) and str(cfg_get(p.config, "delegation") or "").lower() == "strict":
+        _check(checks, "project rules", "info", "delegation is strict in project.json, but the Strict delegation "
+                                                "check is switched off: the hook does not hold the Director to it")
+    if rules["diff"]:
+        _check(checks, "project rules", "warn",
+               "the rule files were changed outside the app and you have not accepted that: %s. Until then the "
+               "stricter of the two holds." % "; ".join(rules["diff"][:8]) +
+               (" (and %d more)" % (len(rules["diff"]) - 8) if len(rules["diff"]) > 8 else ""),
+               "Look at them in %s and click Accept or Undo there. Without the app, in your own terminal: "
+               "`AgentKit/tools/uak rules --accept`." % where)
+    elif not rules["sealed"] and (off or any(mine[k] for k in CUSTOM_RULE_LISTS)):
+        _check(checks, "project rules", "info",
+               "no accepted copy of these rules is kept outside the project yet, so a change to the files by "
+               "anything else than you is not noticed",
+               "Open %s once (it keeps the copy), or run `AgentKit/tools/uak rules --accept` in your own "
+               "terminal." % where)
+    parts = ["%s: %s" % (CUSTOM_RULE_LABELS[key], ", ".join("`%s`" % x for x in mine[key][:12]) +
                          (" and %d more" % (len(mine[key]) - 12) if len(mine[key]) > 12 else ""))
-             for key, label in labels if mine[key]]
+             for key in CUSTOM_RULE_LISTS if mine[key]]
     if parts:
         _check(checks, "your own rules", "ok", "; ".join(parts) + " (AgentKit/custom/%s)" % CUSTOM_RULES_FILE)
     else:
         _check(checks, "your own rules", "info", "none yet (folders agents never touch, commands they never run: "
                                                  "%s)" % where)
+    nothing = custom_entries_naming_nothing(p, mine)
+    if nothing:
+        _check(checks, "your own rules", "warn",
+               "nothing in the project has this name now, so this protects nothing yet (a slip in the name?): %s"
+               % ", ".join("`%s`" % x for x in nothing[:10]),
+               "A path is written from the project folder (Content/Core), or as a name with * (*.pem).")
+
+
+def custom_entries_naming_nothing(project, lists):
+    """The never-touch and ask-first entries without a wildcard that name no file or folder that exists now."""
+    out = []
+    for key in ("never_touch", "ask_first"):
+        for text in lists.get(key) or []:
+            forms = custom_path_pattern(text)
+            if not forms or forms[0][1]:
+                continue
+            there = False
+            for p, _wild, absolute, _rx1, _rx2 in forms:
+                full = p if absolute else os.path.join(project.dir, *p.split("/"))
+                if os.path.lexists(full) or _exists_any_case(project.dir, p, absolute):
+                    there = True
+            if not there and text not in out:
+                out.append(text)
+    return out
+
+
+def _exists_any_case(root, pattern, absolute):
+    """True when the lower-case path `pattern` (from `root`) names something on disk in any letter case (the hook
+    compares without letter case; on Linux and macOS the disk does not)."""
+    if absolute:
+        return False
+    here = root
+    for part in [x for x in pattern.split("/") if x]:
+        try:
+            match = next((n for n in os.listdir(here) if n.lower() == part), None)
+        except (OSError, IOError):
+            return False
+        if match is None:
+            return False
+        here = os.path.join(here, match)
+    return True
+
+
+def cmd_rules(ctx, a):
+    """10.3: `uak rules`: what the hook goes by in this project (the checks that are off, the owner's own lists,
+    what the files say without the human's accept). `uak rules --accept` keeps the files as they are now as the
+    accepted copy: the human's step, in their own terminal (the hook refuses it to an agent)."""
+    p = ctx.project()
+    rules = effective_rules(p)
+    if a.accept:
+        if not sys.stdin.isatty():
+            # 10.3: an agent's shell has no terminal. The hook refuses this command to agents in every form it can
+            # read; this stops the forms it cannot
+            raise UakError("`uak rules --accept` is your own step: run it yourself in a terminal window, in the "
+                           "project folder (it does not run from an agent, a script or a pipe). In the UE AgentKit "
+                           "app the Project rules page does the same.", EXIT_FAIL)
+        if rules["unreadable"]:
+            raise UakError("AgentKit/custom/%s cannot be read (%s): put the file right first."
+                           % (CUSTOM_RULES_FILE, rules["unreadable"]), EXIT_FAIL)
+        full = write_seal(p, rules["file_states"], rules["file_lists"])
+        OUT.text("Accepted: the rule files of this project as they are now.")
+        OUT.text("The copy is kept in %s" % full)
+        rules = effective_rules(p)
+    off = [r for r in HOOK_RULE_IDS if not rules["states"].get(r, True)]
+    doc = {"off": off, "lists": rules["lists"], "accepted_copy": rules["sealed"], "not_accepted": rules["diff"],
+           "problems": rules["problems"]}
+    if a.json:
+        OUT.result(doc)
+        return EXIT_OK
+    OUT.text("Checks switched off: %s" % (", ".join(hook_rule_name(r) for r in off) or "none (all %d are on)"
+                                         % len(HOOK_RULE_IDS)))
+    for key in CUSTOM_RULE_LISTS:
+        OUT.text("%-19s %s" % (CUSTOM_RULE_LABELS[key].capitalize() + ":",
+                               ", ".join("`%s`" % x for x in rules["lists"][key]) or "-"))
+    for text in rules["problems"]:
+        OUT.text("! " + text)
+    if rules["diff"]:
+        OUT.text("! Changed outside the app and not accepted (the stricter of the two holds):")
+        for text in rules["diff"]:
+            OUT.text("    " + text)
+        OUT.text("  Accept it on the Project rules page of the UE AgentKit app, or run `uak rules --accept` in "
+                 "your own terminal.")
+    elif not rules["sealed"]:
+        OUT.text("No accepted copy is kept outside the project yet (`uak rules --accept`, or open the Project "
+                 "rules page of the app once).")
+    return EXIT_OK
 
 
 def _doctor_hook_folders(checks, p, found):
@@ -9946,8 +10067,29 @@ def shell_patch_targets(command, cwd=None):
             continue
         if looks_like_patch(text):
             found += patch_targets(text, strip)
+    # 10.3: where the patch is applied. `cd AgentKit/custom && patch -p1 <<...` and `patch -d DIR`, `git apply
+    # --directory=DIR`, `git -C DIR apply` put the patch's names below another folder; 10.2 read them from the
+    # call's own folder, so such a patch changed files the hook judged under other names
+    m = _SHELL_PATCH_RX.search(command)
+    prefix = ""
+    if m:
+        for cd in re.finditer(r"(?:^|[;&|(\n])\s*(?:cd|chdir|pushd|Set-Location|sl)\s+(\"[^\"\n]+\"|'[^'\n]+'|[^\s;&|]+)",
+                              command[:m.start()], re.I):
+            step = cd.group(1).strip("\"'")
+            prefix = step if os.path.isabs(step) else os.path.join(prefix, step)
+        rest = command[m.start():].split("\n", 1)[0]
+        d = re.search(r"(?:\s-d\s*|\s--directory[= ]|\s-C\s+)(\"[^\"\n]+\"|'[^'\n]+'|[^\s;&|<]+)", " " + rest)
+        if d:
+            step = d.group(1).strip("\"'")
+            prefix = step if os.path.isabs(step) else os.path.join(prefix, step)
+    if prefix and re.search(r"[$`%*?]", prefix):
+        return []                   # a folder the hook cannot name: the patch counts as one it cannot read
     out, seen = [], set()
     for path, verb in found:
+        if prefix and not os.path.isabs(path):
+            path = os.path.join(prefix, path).replace(os.sep, "/")
+            if verb and verb.startswith("mv-from>") and not os.path.isabs(verb[8:]):
+                verb = "mv-from>" + os.path.join(prefix, verb[8:]).replace(os.sep, "/")
         if path not in seen:
             seen.add(path)
             out.append((path, verb))
@@ -10462,6 +10604,8 @@ def _readonly_uak(args):
         return None
     if sub == "report" and flags & {"--show", "--facts"}:
         return None             # 7.8: the task's report, only read
+    if sub == "rules" and not flags & {"--accept", "--seal"}:
+        return None             # 10.3: the project's rules, only read
     if sub == "cl" and not [x for x in more if not x.startswith("-")] and not flags & {"--new", "--reopen"}:
         return None
     return "deny", "`uak %s` changes the project, the editor or AgentKit's state" % sub
@@ -11808,8 +11952,13 @@ def _who(call):
 
 
 # 10.2: the owner's own say over the checks. Each stock rule of the hook has a switch file of its own,
-# AgentKit/custom/hooks/<name>.json ({"on": true}); the rule's name is the file's name. A missing or unreadable file means on.
-# The owner's own lists are in AgentKit/custom/hooks.json. Agents change neither (a wall without a switch).
+# AgentKit/custom/hooks/<name>.json ({"on": true}); the rule's name is the file's name. A missing or unreadable file
+# means on. The owner's own lists are in AgentKit/custom/hooks.json. Agents change neither (a wall without a switch).
+# 10.3: the files alone are not the last word. The app (or `uak rules --accept`, in the human's own terminal) keeps
+# the ACCEPTED copy of a project's rules outside the project (SEAL_DIR in the app's folder). While both are there the
+# stricter of the two holds: a check is off only when the file AND the accepted copy say so, a list entry holds when
+# EITHER names it. So whatever changes the files without the human (an agent's command the hook could not read, a
+# project-wide replace, a branch switch) can make the rules stricter and never looser.
 HOOK_RULES_DIR = "hooks"
 HOOK_RULE_IDS = ("binary-assets", "delete-project-files", "bulk-delete", "version-control", "engine-files",
                  "build-and-saved-folders", "outside-project", "project-settings-files", "mcp-servers",
@@ -11820,7 +11969,13 @@ HOOK_RULES_KEEP = frozenset(("binary-assets", "delete-project-files", "bulk-dele
                              "engine-files", "agent-hook-settings", "kit-files", "snapshots", "unreadable-changes"))
 CUSTOM_RULES_FILE = "hooks.json"
 CUSTOM_RULE_LISTS = ("never_touch", "ask_first", "never_run", "ask_before_run")
-CUSTOM_RULES_MAX = 200          # entries read per list
+CUSTOM_RULE_LABELS = {"never_touch": "never touch", "ask_first": "ask first", "never_run": "never run",
+                      "ask_before_run": "ask before running"}
+CUSTOM_RULES_MAX = 2000         # entries read per list (10.2 read 200 and passed over the rest without a word)
+SEAL_DIR = "rules"              # in the app's folder (app_home): the accepted copy of each project's rules
+SEAL_VERSION = 1
+HOLDS_BUDGET = 1.0              # seconds a delete of a folder may take to be looked through for a *.ext entry
+HOLDS_MAX = 200000              # ... and names looked at
 _OFF_WORDS = frozenset(("off", "no", "false", "0"))
 
 
@@ -11835,9 +11990,20 @@ def hook_rules_dir(project):
     return os.path.join(project.agentkit_dir, "custom", HOOK_RULES_DIR)
 
 
+def _rule_json(path):
+    """A rule file's JSON as people save it (10.3): UTF-8 with or without a mark, UTF-16 (what Windows PowerShell's
+    `>` and Set-Content write), // and /* */ comments, a comma after the last entry. Raises OSError or ValueError;
+    a file nested too deep to read is a ValueError too, never a crash of the hook."""
+    try:
+        return loads_json_lenient(read_text(path))
+    except RecursionError:
+        raise ValueError("it is nested too deep to read")
+
+
 def hook_rule_states(project):
-    """({rule id: on}, [problems]) from the switch files. Off only when a readable file says so ("on": false);
-    anything else (no file, a file that is not JSON, no "on") leaves the rule on."""
+    """({rule id: on}, [problems]) from the switch FILES. Off only when a readable file says so ("on": false);
+    anything else (no file, a file that is not JSON, no "on") leaves the rule on. What counts for the hook is
+    effective_rules (the files and the accepted copy together)."""
     states, problems = {}, []
     folder = hook_rules_dir(project)
     for rule in HOOK_RULE_IDS:
@@ -11846,8 +12012,7 @@ def hook_rule_states(project):
         if not os.path.isfile(full):
             continue
         try:
-            with open(full, encoding="utf-8-sig") as f:
-                doc = json.load(f)
+            doc = _rule_json(full)
         except (OSError, IOError, ValueError) as exc:
             problems.append("AgentKit/custom/%s/%s.json cannot be read (%s): the rule stays on" % (
                 HOOK_RULES_DIR, rule, str(exc)[:80]))
@@ -11873,108 +12038,344 @@ def custom_rules_path(project):
     return os.path.join(project.agentkit_dir, "custom", CUSTOM_RULES_FILE)
 
 
-def custom_rules(project):
-    """({list name: [entries]}, [problems]) from AgentKit/custom/hooks.json: the owner's own never-touch and
-    ask-first paths and never-run and ask-before-run commands. An entry is a line of text; anything else is named
-    as a problem and left out."""
+def _custom_lists(doc, where, problems):
+    """{list: [entries]} from a parsed hooks.json (or the accepted copy's "lists"). 10.3: a list's name is read
+    without its letter case and with - or a blank for _ ("Never-Touch"), and one line of text stands for a list of
+    one, so a slip in a hand-edited file drops nothing without a word."""
     out = dict((key, []) for key in CUSTOM_RULE_LISTS)
-    problems = []
-    full = custom_rules_path(project)
-    if not os.path.isfile(full):
-        return out, problems
-    try:
-        with open(full, encoding="utf-8-sig") as f:
-            doc = json.load(f)
-    except (OSError, IOError, ValueError) as exc:
-        return out, ["AgentKit/custom/%s cannot be read (%s): none of its rules is in force" % (
-            CUSTOM_RULES_FILE, str(exc)[:80])]
     if not isinstance(doc, dict):
-        return out, ["AgentKit/custom/%s is not a JSON object: none of its rules is in force" % CUSTOM_RULES_FILE]
-    for key in CUSTOM_RULE_LISTS:
-        value = doc.get(key)
+        return out
+    seen = set()
+    for raw, value in doc.items():
+        key = str(raw).strip().lower().replace("-", "_").replace(" ", "_")
+        if key not in CUSTOM_RULE_LISTS:
+            if not str(raw).startswith("_"):
+                problems.append('%s: "%s" is not a list AgentKit knows: it does nothing' % (where, str(raw)[:40]))
+            continue
         if value is None:
             continue
+        if isinstance(value, str):
+            value = [value]
         if not isinstance(value, list):
-            problems.append('AgentKit/custom/%s: "%s" is not a list: left out' % (CUSTOM_RULES_FILE, key))
+            problems.append('%s: "%s" is not a list: left out' % (where, raw))
             continue
+        if key in seen:
+            problems.append('%s: "%s" is there twice: both are read' % (where, key))
+        seen.add(key)
         for item in value[:CUSTOM_RULES_MAX]:
             text = item.strip() if isinstance(item, str) else ""
             if not text or len(text) > 300 or "\n" in text:
-                problems.append('AgentKit/custom/%s: an entry of "%s" is not a line of text: left out' % (
-                    CUSTOM_RULES_FILE, key))
+                problems.append('%s: an entry of "%s" is not a line of text: left out' % (where, key))
             elif text not in out[key]:
                 out[key].append(text)
         if len(value) > CUSTOM_RULES_MAX:
-            problems.append('AgentKit/custom/%s: "%s" has more than %d entries: the rest is left out' % (
-                CUSTOM_RULES_FILE, key, CUSTOM_RULES_MAX))
-    for key in doc:
-        if key not in CUSTOM_RULE_LISTS and not str(key).startswith("_"):
-            problems.append('AgentKit/custom/%s: "%s" is not a list AgentKit knows: it does nothing' % (
-                CUSTOM_RULES_FILE, str(key)[:40]))
-    return out, problems
+            problems.append('%s: "%s" has more than %d entries: the rest is NOT in force' % (
+                where, key, CUSTOM_RULES_MAX))
+    return out
+
+
+def custom_rules(project):
+    """({list name: [entries]}, [problems], why the file cannot be read or "") from AgentKit/custom/hooks.json: the
+    owner's own never-touch and ask-first paths and never-run and ask-before-run commands. An entry is a line of
+    text; anything else is named as a problem and left out. A file that cannot be read at all gives empty lists and
+    the reason: the caller must not take that for "no rules" (HookPolicy puts every change to the human then, unless
+    the accepted copy has the lists)."""
+    out = dict((key, []) for key in CUSTOM_RULE_LISTS)
+    problems = []
+    full = custom_rules_path(project)
+    where = "AgentKit/custom/%s" % CUSTOM_RULES_FILE
+    if not os.path.isfile(full):
+        return out, problems, ""
+    try:
+        doc = _rule_json(full)
+    except (OSError, IOError, ValueError) as exc:
+        why = str(exc)[:80]
+        return out, ["%s cannot be read (%s)" % (where, why)], why
+    if not isinstance(doc, dict):
+        return out, ["%s is not a JSON object" % where], "it is not a JSON object"
+    return _custom_lists(doc, where, problems), problems, ""
+
+
+# ---- 10.3: the accepted copy of a project's rules, outside the project ----------------------------------------------
+def seal_dir():
+    return os.path.join(app_home(), SEAL_DIR)
+
+
+def seal_path(project_dir):
+    """The accepted copy's file for a project folder (the same name src/agentkit/hookrules.py works out)."""
+    full = os.path.normcase(os.path.realpath(project_dir))
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(full))[:40] or "project"
+    tag = hashlib.sha256(full.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+    return os.path.join(seal_dir(), "%s-%s.json" % (name, tag))
+
+
+def read_seal(project):
+    """(the accepted copy {"off": set of rule ids, "lists": {...}} or None when there is none, problem). A copy that
+    is there and cannot be read counts as "everything on, no list of its own" and is named as a problem."""
+    full = seal_path(project.dir)
+    if not os.path.isfile(full):
+        return None, ""
+    try:
+        doc = _rule_json(full)
+        if not isinstance(doc, dict):
+            raise ValueError("it is not a JSON object")
+    except (OSError, IOError, ValueError) as exc:
+        return {"off": set(), "lists": dict((k, []) for k in CUSTOM_RULE_LISTS)}, (
+            "the accepted copy of this project's rules (%s) cannot be read (%s): every check counts as on until "
+            "the rules are accepted again" % (full, str(exc)[:80]))
+    off = doc.get("off") if isinstance(doc.get("off"), list) else []
+    return {"off": set(str(x) for x in off if isinstance(x, str)),
+            "lists": _custom_lists(doc.get("lists") if isinstance(doc.get("lists"), dict) else {}, "", [])}, ""
+
+
+def write_seal(project, states, lists):
+    """Keep `states` ({rule: on}) and `lists` as the accepted copy (`uak rules --accept`; the app writes the same
+    file through hookrules.py)."""
+    full = seal_path(project.dir)
+    ensure_dir(os.path.dirname(full))
+    write_json_atomic(full, {"v": SEAL_VERSION, "project": project.dir, "t": iso_now(),
+                             "off": sorted(r for r in HOOK_RULE_IDS if not states.get(r, True)),
+                             "lists": dict((k, list(lists.get(k) or [])) for k in CUSTOM_RULE_LISTS)})
+    return full
+
+
+def effective_rules(project):
+    """What the hook goes by: {"states": {rule: on}, "lists": {...}, "problems": [...], "sealed": an accepted copy is
+    there, "diff": [what the files say that the accepted copy does not, in words], "ignored_off": [rules the files
+    switch off without the human's accept: they stay on], "unreadable": why hooks.json cannot be read ("" when it
+    can, or when the accepted copy stands in for it)}."""
+    file_states, problems = hook_rule_states(project)
+    file_lists, more, unreadable = custom_rules(project)
+    problems = problems + more
+    seal, seal_problem = read_seal(project)
+    out = {"states": dict(file_states), "lists": file_lists, "problems": problems, "sealed": seal is not None,
+           "diff": [], "ignored_off": [], "unreadable": unreadable, "file_states": file_states,
+           "file_lists": file_lists}
+    if seal is None:
+        return out
+    if seal_problem:
+        problems.append(seal_problem)
+    diff = out["diff"]
+    for rule in HOOK_RULE_IDS:
+        file_off, seal_off = not file_states.get(rule, True), rule in seal["off"]
+        out["states"][rule] = not (file_off and seal_off)
+        if file_off and not seal_off:
+            out["ignored_off"].append(rule)
+            diff.append("%s is switched off in its file but not in the accepted copy: it stays ON" %
+                        hook_rule_name(rule))
+        elif seal_off and not file_off:
+            diff.append("%s is switched on in its file (the accepted copy has it off): it is ON" %
+                        hook_rule_name(rule))
+    lists = {}
+    for key in CUSTOM_RULE_LISTS:
+        theirs = seal["lists"].get(key) or []
+        mine = [] if unreadable else file_lists[key]
+        lists[key] = theirs + [x for x in mine if x not in theirs]
+        if unreadable:
+            continue
+        for entry in theirs:
+            if entry not in mine:
+                diff.append("`%s` is gone from the %s list in the file: it still HOLDS" % (
+                    entry, CUSTOM_RULE_LABELS[key]))
+        for entry in mine:
+            if entry not in theirs:
+                diff.append("`%s` is new on the %s list in the file: it holds" % (entry, CUSTOM_RULE_LABELS[key]))
+    if unreadable:
+        diff.append("AgentKit/custom/%s cannot be read: the accepted copy's lists hold" % CUSTOM_RULES_FILE)
+        out["unreadable"] = ""
+    out["lists"] = lists
+    return out
+
+
+# ---- the owner's own paths --------------------------------------------------------------------------------------------
+def _wild_rx(pattern):
+    """A path entry with * (any letters) and ? (one letter) as a pattern. 10.3: [ and ] are letters of the name (a
+    folder called [WIP]), as an owner means them; 10.2 read them as a set of letters and the entry fitted nothing."""
+    return re.compile("".join(".*" if c == "*" else "." if c == "?" else re.escape(c) for c in pattern) + r"\Z",
+                      re.S)
 
 
 def custom_path_pattern(text):
-    """An entry of never_touch / ask_first as (pattern, wild, absolute): lower case, / between the parts, no ./ at
-    the start and no / at the end."""
-    p = str(text).strip().replace("\\", "/").lower()
+    """An entry of never_touch / ask_first as the forms it stands for, each (pattern, wild, absolute, rx, rx below):
+    lower case, / between the parts, no ./ at the start, no / or /. at the end, no doubled /. 10.3: what an owner
+    types and 10.2 never matched: /Game/Core is Content/Core; an entry with a / in front (/Content/Core) is read
+    both as a path from the project folder and as a path from the drive's root; ~ is the home folder."""
+    p = str(text).strip().strip("\"'").replace("\\", "/")
+    if p.startswith("~"):
+        p = os.path.expanduser(p).replace("\\", "/")
+    unc = p.startswith("//")
+    p = re.sub(r"/{2,}", "/", p).lower()
+    if unc:
+        p = "/" + p
     while p.startswith("./"):
         p = p[2:]
-    absolute = p.startswith("/") or bool(re.match(r"[a-z]:/", p))
-    p = p.rstrip("/") or p
-    return p, bool(re.search(r"[*?\[]", p)), absolute
+    while p.endswith("/."):
+        p = p[:-2]
+    if re.match(r"^[a-z]:$", p):
+        p += "/"
+    if len(p) > 1 and not re.match(r"^[a-z]:/$", p):
+        p = p.rstrip("/") or "/"
+    wild = bool(re.search(r"[*?]", p))
+    forms = []
+    if re.match(r"^/game(?:/|$)", p):
+        forms.append(("content" + p[5:], False))
+    elif re.match(r"^[a-z]:/", p) or unc:
+        forms.append((p, True))
+    elif p.startswith("/"):
+        forms.append((p, True))
+        if p.strip("/"):
+            forms.append((p.strip("/"), False))
+    else:
+        forms.append((p, False))
+    return [(q, wild, absolute, _wild_rx(q) if wild else None, _wild_rx(q + "/*") if wild else None)
+            for q, absolute in forms if q]
 
 
 def custom_path_fits(pattern, rel, full):
     """True when the path (rel: from the project folder, full: absolute; both lower case with /) is what the entry
     names: the file or folder itself, anything inside the folder, or a name the wildcard fits."""
-    p, wild, absolute = pattern
+    p, wild, absolute, rx, below = pattern
     path = full if absolute else rel
     if not wild:
-        return path == p or path.startswith(p + "/")
+        return path == p or path == p.rstrip("/") or path.startswith(p if p.endswith("/") else p + "/")
     if "/" not in p:
-        return any(fnmatch.fnmatchcase(part, p) for part in path.split("/"))
-    return fnmatch.fnmatchcase(path, p) or fnmatch.fnmatchcase(path, p + "/*")
+        return any(rx.match(part) for part in path.split("/"))
+    return bool(rx.match(path) or below.match(path))
 
 
 def custom_path_holds(pattern, rel, full, disk):
-    """True when the folder (rel / full as in custom_path_fits; disk: its real path) holds something the entry names:
-    deleting or moving the folder takes that along. A wildcard without a folder (*.pem) is looked for on disk, up to
-    a few thousand files."""
-    p, wild, absolute = pattern
+    """Whether the folder (rel / full as in custom_path_fits; disk: its real path) holds something the entry names
+    (deleting or moving the folder takes that along): True, False, or None when the hook could not look through all
+    of it in time. A wildcard without a folder (*.pem) is looked for on disk. 10.3: 10.2 stopped at 4000 names and
+    then said "it holds one", so no large folder could be deleted any more (rm -rf Intermediate) and the reason was
+    false; now the whole folder is read, and past HOLDS_BUDGET the answer is "not known" (a question, not a refusal)."""
+    p, wild, absolute, rx, _below = pattern
     path = full if absolute else rel
     if not wild or "/" in p:
-        stem = re.split(r"[*?\[]", p)[0] if wild else p
-        return stem.startswith(path + "/") or (path in ("", ".") and not absolute)
-    seen = 0
+        stem = re.split(r"[*?]", p)[0] if wild else p
+        return stem.startswith(path.rstrip("/") + "/") or (path in ("", ".") and not absolute)
+    seen, until = 0, time.time() + HOLDS_BUDGET
     try:
         for _root, dirs, files in os.walk(disk):
             for name in dirs + files:
-                seen += 1
-                if fnmatch.fnmatchcase(name.lower(), p):
+                if rx.match(name.lower()):
                     return True
-            if seen > 4000:
-                return True         # more than is looked at one by one: counted as a hit, never as silence
+            seen += len(dirs) + len(files)
+            if seen > HOLDS_MAX or time.time() > until:
+                return None
     except (OSError, IOError, ValueError):
-        pass
+        return None
     return False
 
 
-def custom_command_rx(text):
-    """An entry of never_run / ask_before_run as a pattern: its words, in this order and next to each other,
-    anywhere in the command; * in a word stands for any letters. No letter case. `git push` fits `git push origin`,
-    `git.exe push` and `"git" push`, not `git pushall` and not `mygit push`."""
-    words = str(text).split()
+# ---- the owner's own commands -----------------------------------------------------------------------------------------
+def custom_command_entry(text):
+    """An entry of never_run / ask_before_run, read as a command: its first word is the PROGRAM, the others are
+    words the command must have. 10.3: 10.2 looked for the entry's words anywhere in the line's text, so `rm` also
+    refused `cat rm.txt`, and `git reset --hard` a commit message that names it; and it wanted the words next to
+    each other, so `git -C . reset --hard` passed. Now a command fits when the program it runs is the entry's first
+    word and it has the entry's other words: plain words in the entry's order (other words may stand between),
+    options anywhere (--hard; the letters of -rf also as -fr, -r -f or -rfv). * in a word stands for any letters;
+    a word that is only * stands for anything, also nothing."""
+    words = [w.strip("\"'") for w in str(text).split()]
+    words = [w for w in words if w]
     if not words:
         return None
+    entry = {"text": " ".join(str(text).split()), "program": _program_name(words[0]), "plain": [], "long": [],
+             "short": set(), "rx": None}
+    for w in words[1:]:
+        low = w.lower()
+        if low == "*":
+            continue
+        if re.match(r"^-[a-z]{1,3}$", low):
+            entry["short"].update(low[1:])
+        elif low.startswith("-") or (low.startswith("/") and len(low) <= 3):
+            entry["long"].append(low)
+        else:
+            entry["plain"].append(_wild_rx(low))
+    # the 10.2 way, kept for a line the hook cannot split into commands
     parts = []
     for i, word in enumerate(words):
         body = r"\S*".join(re.escape(x) for x in word.split("*"))
         parts.append("[\"']?" + body + (r"(?:\.(?:exe|cmd|bat|sh|py))?" if i == 0 else "") + "[\"']?")
     try:
-        return re.compile(r"(?<![\w-])" + r"\s+".join(parts) + r"(?![\w-])", re.I)
+        entry["rx"] = re.compile(r"(?<![\w./\\-])" + r"\s+".join(parts) + r"(?![\w.-])", re.I)
+        entry["program_rx"] = _wild_rx(entry["program"])
     except re.error:
         return None
+    return entry
+
+
+def custom_command_fits(entry, words):
+    """True when the command `words` (the program first, quotes removed, what stands before a command left out) is
+    what the entry names."""
+    if not words or not entry["program_rx"].match(_program_name(words[0])):
+        return False
+    args = [w.lower() for w in words[1:]]
+    at = 0
+    for rx in entry["plain"]:
+        while at < len(args) and not rx.match(args[at]):
+            at += 1
+        if at >= len(args):
+            return False
+        at += 1
+    for flag in entry["long"]:
+        if not any(a == flag or a.startswith(flag + "=") or a.startswith(flag + ":") for a in args):
+            return False
+    if entry["short"]:
+        have = set()
+        for a in args:
+            if re.match(r"^-[a-z]+$", a):
+                have.update(a[1:])
+        if not entry["short"] <= have:
+            return False
+    return True
+
+
+def commands_run(words):
+    """The commands inside one command's words: the command itself, and what find runs for each file (-exec, -ok)."""
+    out = [words]
+    for i, w in enumerate(words[:-1]):
+        if w in ("-exec", "-execdir", "-ok", "-okdir"):
+            out.append(_command_words(words[i + 1:]))
+    return out
+
+
+# programs whose output is a list of NAMES (what a pipe then hands to xargs, a loop or ForEach-Object)
+_NAME_LISTERS = frozenset(("find", "ls", "dir", "get-childitem", "gci", "echo", "printf", "write-output", "fd",
+                           "locate", "tree", "where", "git", "rg", "grep", "egrep", "fgrep", "findstr", "p4",
+                           "select-string", "sls", "resolve-path", "get-item", "gi", "realpath", "readlink",
+                           "basename", "dirname"))
+# programs that make a second name for a file or folder: a link to a protected place is a second door into it
+_LINK_MAKERS = frozenset(("ln", "mklink", "junction", "fsutil", "new-item", "ni", "link"))
+_INDEX_ONLY_GIT = frozenset(("add", "commit", "stage"))        # they record what is on disk and change no file
+# programs that run the script named by their first plain word (that word is what RUNS, not a file worked on)
+_SCRIPT_RUNNERS = frozenset(("sh", "bash", "zsh", "dash", "ksh", "python", "python3", "py", "pythonw", "pwsh",
+                             "powershell", "cmd", "node", "call", "start", "source", ".", "start-process", "saps",
+                             "invoke-command", "icm", "watch", "time", "nice", "nohup", "env", "command", "exec",
+                             "wsl", "npx", "uv", "poetry", "flock", "strace", "ionice", "chronic", "caffeinate"))
+_PERMISSION_PROGRAMS = ("chmod", "chown", "chgrp", "attrib", "icacls", "cacls")
+_ASSIGN_SEGMENT_RX = _rx(r"^\s*(?:(?:export|set|local|declare|readonly|typeset|setx)\s+)?\$?(?:env:)?[A-Za-z_]\w*\s*=")
+# programs the read-only list does not know (its answer is "ask") that are known to CHANGE the files they name
+_CHANGERS = frozenset(("unzip", "gunzip", "bunzip2", "unxz", "gzip", "bzip2", "xz", "zstd", "chmod", "chown", "chgrp",
+                       "attrib", "icacls", "cacls", "takeown", "shred", "truncate", "dd", "patch", "rsync", "robocopy",
+                       "xcopy", "ln", "mklink", "install", "perl", "ruby", "expand-archive", "set-acl",
+                       "set-itemproperty", "clear-content", "rename-item", "ren", "rename"))
+_ARCHIVE_PACKERS = frozenset(("zip", "7z", "7za", "compress-archive"))     # they read what they name
+_RULES_TEXT_RX = _rx(r"custom[\\/]+hooks(?![\w-])", re.I)
+_RULES_ACCEPT_RX = _rx(_BIN + r"(?:uak(?:_main|_start)?|agentkit)(?:\.cmd|\.py)?[\"']?(?:\s+-\S+){0,16}\s+rules\b[^;&|]{0,1000}?\s"
+                              r"--(?:accept|seal)\b", re.I)
+_CODE_STRING_RX = _rx(r"[rRbBuU]{0,2}(?:'([^'\n]{1,400})'|\"([^\"\n]{1,400})\")")
+_CONTENT_PATH_RX = _rx(r"(?<![\w.:/-])/([A-Za-z][A-Za-z0-9_]{0,63})((?:/[A-Za-z0-9_\-. ]{1,128})*)")
+_ENGINE_MOUNTS = frozenset(("engine", "script", "temp", "memory", "extra", "config", "enginedata", "niagara",
+                            "paper2d", "usr", "bin", "tmp", "etc", "home", "var", "opt", "dev", "proc", "mnt"))
+_GOING_WORDS_RX = _rx(r"delet|remov|renam|move|destroy|unlink|rmtree|rmdir|obliterat|purge|wipe", re.I)
+# options whose value is a pattern for what to leave out or to look for, not a place the command works on
+# (grep --exclude-dir=AgentKit, Get-ChildItem -Exclude AgentKit, find -not -path './AgentKit/*', rg -g '!AgentKit/**')
+_PATTERN_OPTION_RX = _rx(r"^--?(?:exclude|include|ignore|glob|filter|name|iname|path|ipath|wholename|iwholename|"
+                         r"regex|iregex|not|prune|g|x|pattern|regexp)(?:-[a-z-]+)?$", re.I)
+_EXCLUDE_OPTION_RX = _rx(r"^--?(?:exclude|ignore|not|prune|x)(?:-[a-z-]+)?$", re.I)
+_SCRIPT_WORD_RX = _rx(r"[\\/]|\.(?:py|pyw|sh|bash|cmd|bat|ps1|js|mjs|cjs|rb|pl)$", re.I)
 
 
 class HookPolicy(object):
@@ -11997,24 +12398,70 @@ class HookPolicy(object):
         self._user_servers = None
         self._own_dirs = ()         # the calling agent's own data folders (own_data_dirs), set per call in decide()
         self._whole = self._kit_all = None
-        # 10.2: the owner's switches (one per stock rule) and the owner's own lists
-        self.switches = hook_rule_states(project)[0]
-        mine = custom_rules(project)[0]
-        self.never_touch = [(t, custom_path_pattern(t)) for t in mine["never_touch"]]
-        self.ask_first = [(t, custom_path_pattern(t)) for t in mine["ask_first"]]
-        self.never_run = [(t, rx) for t, rx in ((t, custom_command_rx(t)) for t in mine["never_run"]) if rx]
-        self.ask_before_run = [(t, rx) for t, rx in ((t, custom_command_rx(t)) for t in mine["ask_before_run"]) if rx]
+        # 10.2: the owner's switches (one per stock rule) and the owner's own lists. 10.3: as effective_rules gives
+        # them (the files and the accepted copy together, the stricter of the two)
+        self.rules = effective_rules(project)
+        self.switches = self.rules["states"]
+        mine = self.rules["lists"]
+        self.never_touch = [(t, f) for t in mine["never_touch"] for f in custom_path_pattern(t)]
+        self.ask_first = [(t, f) for t in mine["ask_first"] for f in custom_path_pattern(t)]
+        self.never_run = [e for e in (custom_command_entry(t) for t in mine["never_run"]) if e]
+        self.ask_before_run = [e for e in (custom_command_entry(t) for t in mine["ask_before_run"]) if e]
+        self._glob_budget = [24, time.time() + 0.4]     # wildcards looked up on disk per call, and until when
+        self.rules_dir = os.path.normcase(os.path.realpath(hook_rules_dir(project)))
+        self.rules_file = os.path.normcase(os.path.realpath(custom_rules_path(project)))
+        try:
+            self.app_dir = os.path.normcase(os.path.realpath(app_home()))
+        except (OSError, ValueError):
+            self.app_dir = ""
         if not self.on("strict-delegation"):
             self.delegation = "flexible"
 
     def on(self, rule):
-        """True unless the owner switched this stock rule off (AgentKit/custom/hooks/<rule>.json)."""
+        """True unless the owner switched this stock rule off (AgentKit/custom/hooks/<rule>.json, and accepted)."""
         return self.switches.get(rule, True)
 
     # -- 10.2: the owner's own rules ---------------------------------------------------------------------------------
+    def is_rules_path(self, full):
+        """True for the files the wall stands round: a switch file (or the folder of them), the owner's lists, and
+        the app's own folder, where the accepted copy of the rules is kept."""
+        norm = os.path.normcase(os.path.normpath(full))
+        return norm == self.rules_file or self._under(norm, self.rules_dir) or \
+            bool(self.app_dir and self._under(norm, self.app_dir))
+
+    def hooks_stand_on(self, full):
+        """"" or what `full` is, for the files the hooks themselves stand on: AgentKit's own program (every hook
+        runs from AgentKit/tools/), the Python it starts with, and the agent programs' hook settings. 10.3: an
+        edit tool or a command the hook can read never got at them; one line it could NOT read did (`python -c
+        "open('AgentKit/tools/uak_main.py', 'w')"` leaves a hook that checks nothing), and that makes every other
+        wall worth nothing. Each under the switch of its stock rule (Kit files, Agent hook settings)."""
+        inside = self._under(full, self.project_dir)
+        if inside and self.on("kit-files"):
+            parts = [x.lower() for x in self.rel(full).split("/")]
+            if parts[:2] == ["agentkit", "tools"]:
+                return "part of AgentKit's own program, which every hook runs from"
+            if parts[:2] == ["agentkit", ".local"] and len(parts) == 3 and (
+                    parts[2] == "python.txt" or parts[2].startswith(KIT_CODE_PREFIX)):
+                return "what AgentKit's hooks start with"
+        if self.on("agent-hook-settings"):
+            hook_files = [x.lower() for x in HOOK_CONFIG_FILES]
+            ws_rel = self.rel_ws(full)
+            if (ws_rel is not None and ws_rel.lower() in hook_files) or (inside and self.rel(full).lower()
+                                                                         in hook_files):
+                return "an agent program's hook and permission settings, written by AgentKit setup"
+            if not inside and not self._under(full, self.workspace):
+                guarded = outside_guarded(full)
+                if guarded and "agent program" in guarded:
+                    return guarded
+        return ""
+
     def rules_guard(self, full, lower_parts, inside, changing_folder, shell):
         """The one wall without a switch: the switch files and the owner's own rules are the human's. (decision,
         reason) or None. changing_folder: the target is deleted or moved."""
+        if self.app_dir and self._under(os.path.normcase(os.path.normpath(full)), self.app_dir):
+            return "deny", ("%s is in the UE AgentKit app's own folder, where the app keeps its settings and the "
+                            "copy of each project's rules that the human accepted: agents never change it." %
+                            full.replace(os.sep, "/"))
         if not inside:
             return None
         rel = "/".join(lower_parts)
@@ -12024,55 +12471,494 @@ class HookPolicy(object):
                             "human's own never-touch and never-run lists): agents never change it. The human "
                             "changes it on the Project rules page of the UE AgentKit app." % self.rel(full))
         if rel in ("agentkit", "agentkit/custom") and changing_folder:
-            return "deny", ("%s holds the project's rules for agents (AgentKit/custom/hooks/, AgentKit/custom/%s): agents "
-                            "do not delete or move it." % (self.rel(full), CUSTOM_RULES_FILE))
+            return "deny", ("%s holds the project's rules for agents (AgentKit/custom/hooks/, AgentKit/custom/%s): "
+                            "agents do not delete or move it." % (self.rel(full), CUSTOM_RULES_FILE))
         if rel in ("agentkit", "agentkit/custom") and shell:
             return "ask", ("%s as a whole is the target of this command, and it holds the project's rules for "
-                           "agents (AgentKit/custom/hooks/, AgentKit/custom/%s): that needs the human's yes. To add a "
-                           "note, a rule or a skill, name the file." % (self.rel(full), CUSTOM_RULES_FILE))
+                           "agents (AgentKit/custom/hooks/, AgentKit/custom/%s): that needs the human's yes. To add "
+                           "a note, a rule or a skill, name the file." % (self.rel(full), CUSTOM_RULES_FILE))
         return None
+
+    _LIST_WORDS = (
+        ("deny", "never-touch", "agents do not change, delete or move it"),
+        ("ask", "ask-first", "a change there needs the human's yes"))
 
     def custom_path(self, full, changing_folder=False):
         """(decision, reason) from the owner's own lists for a write to, or a delete or move of, `full`; or None."""
+        hit = self.custom_hit(full, changing_folder)
+        if not hit:
+            return None
+        decision, text, how = hit
+        name, words = [(n, w) for d, n, w in self._LIST_WORDS if d == decision][0]
+        shown = self.rel(full)
+        if how == "unknown":
+            return "ask", ("%s is a folder with more files than AgentKit's hook can look through in time, so it "
+                           "cannot tell whether it holds what this project's %s list names (`%s`): the human "
+                           "decides whether it is deleted or moved. The human set this list on the Project rules "
+                           "page of the UE AgentKit app (AgentKit/custom/%s)." % (shown, name, text,
+                                                                                  CUSTOM_RULES_FILE))
+        return decision, ("%s %s this project's %s list (`%s`): %s. The human set this on the Project rules page "
+                          "of the UE AgentKit app (AgentKit/custom/%s)." % (
+                              shown, "is on" if how == "fits" else "holds what is on", name, text, words,
+                              CUSTOM_RULES_FILE))
+
+    def custom_hit(self, full, changing_folder=False):
+        """(decision, the entry as written, "fits" | "holds" | "unknown") for `full`, or None. The strongest first:
+        a never-touch entry before an ask-first one; "unknown" (a folder too large to look through) only when
+        nothing else fits."""
         if not self.never_touch and not self.ask_first:
             return None
         low = os.path.normcase(os.path.normpath(full)).replace(os.sep, "/").lower()
         inside = self._under(full, self.project_dir)
         rel = self.rel(full).lower() if inside else "\0"
-        for entries, decision, words in (
-                (self.never_touch, "deny", "is on this project's never-touch list (`%s`): agents do not change, "
-                                           "delete or move it. The human set this on the Project rules page of "
-                                           "the UE AgentKit app (AgentKit/custom/%s)."),
-                (self.ask_first, "ask", "is on this project's ask-first list (`%s`): a change there needs the "
-                                        "human's yes. The human set this on the Project rules page of the UE "
-                                        "AgentKit app (AgentKit/custom/%s).")):
+        unknown = None
+        for entries, decision in ((self.never_touch, "deny"), (self.ask_first, "ask")):
             for text, pattern in entries:
                 if custom_path_fits(pattern, rel, low):
-                    return decision, ("%s " % self.rel(full)) + words % (text, CUSTOM_RULES_FILE)
-                if changing_folder and os.path.isdir(full) and custom_path_holds(pattern, rel, low, full):
-                    return decision, ("%s holds what " % self.rel(full)) + words % (text, CUSTOM_RULES_FILE)
-        return None
+                    return decision, text, "fits"
+            if not changing_folder or not os.path.isdir(full):
+                continue
+            for text, pattern in entries:
+                holds = custom_path_holds(pattern, rel, low, full)
+                if holds:
+                    return decision, text, "holds"
+                if holds is None and unknown is None:
+                    unknown = (decision, text, "unknown")
+        return unknown
+
+    def owner_says(self, path, cwd, going=False):
+        """(decision, reason) of the wall and the owner's lists for one path (no stock rule), or None."""
+        full = self._abs(path, cwd)
+        inside = self._under(full, self.project_dir)
+        guard = self.rules_guard(full, [x.lower() for x in self.rel(full).split("/")], inside, going, False)
+        if guard:
+            return guard
+        return self.custom_path(full, going)
 
     def custom_command(self, call):
-        """(decision, reason) from the owner's never-run and ask-before-run lists for a shell call; or None."""
-        if call.kind != "shell" or not call.command or not (self.never_run or self.ask_before_run):
+        """(decision, reason) from the owner's never-run and ask-before-run lists for a shell call; or None. Also:
+        agents never accept the rules themselves (`uak rules --accept` is the human's, in their own terminal)."""
+        if call.kind != "shell" or not call.command:
             return None
         texts = [call.command] + nested_commands(call.command)
         glued = re.sub(r"(?<=\S)[\\`^]\r?\n(?=\S)", "", call.command)
         if glued != call.command:
             texts += [glued] + nested_commands(glued)
-        for text, rx in self.never_run:
-            if any(rx.search(t) for t in texts):
-                return "deny", ("This command runs `%s`, which is on this project's never-run list: agents do not "
-                                "run it. The human set this on the Project rules page of the UE AgentKit app "
-                                "(AgentKit/custom/%s). Say what you wanted to do and let the human run it."
-                                % (text, CUSTOM_RULES_FILE))
-        for text, rx in self.ask_before_run:
-            if any(rx.search(t) for t in texts):
-                return "ask", ("This command runs `%s`, which is on this project's ask-before-running list: it "
-                               "needs the human's yes first. The human set this on the Project rules page of the "
-                               "UE AgentKit app (AgentKit/custom/%s)." % (text, CUSTOM_RULES_FILE))
+        if any(_RULES_ACCEPT_RX.search(t) for t in texts):
+            return "deny", ("This command accepts the project's rules for agents as they are in the files now "
+                            "(`uak rules --accept`). That is the human's step, in their own terminal or on the "
+                            "Project rules page of the UE AgentKit app: agents never do it.")
+        if not (self.never_run or self.ask_before_run):
+            return None
+        powershell = call.tool.lower() == "powershell"
+        commands = []
+        try:
+            for t in texts:
+                for words in line_commands(t, powershell):
+                    commands.extend(commands_run(words))
+        except (ValueError, IndexError, RecursionError):
+            commands = []
+        for entries, decision in ((self.never_run, "deny"), (self.ask_before_run, "ask")):
+            for entry in entries:
+                if any(custom_command_fits(entry, words) for words in commands) or \
+                        (not commands and any(entry["rx"].search(t) for t in texts)):
+                    if decision == "deny":
+                        return "deny", ("This command runs `%s`, which is on this project's never-run list: agents "
+                                        "do not run it. The human set this on the Project rules page of the UE "
+                                        "AgentKit app (AgentKit/custom/%s). Say what you wanted to do and let the "
+                                        "human run it." % (entry["text"], CUSTOM_RULES_FILE))
+                    return "ask", ("This command runs `%s`, which is on this project's ask-before-running list: "
+                                   "it needs the human's yes first. The human set this on the Project rules page "
+                                   "of the UE AgentKit app (AgentKit/custom/%s)." % (entry["text"],
+                                                                                    CUSTOM_RULES_FILE))
         return None
+
+    # -- 10.3: what a call NAMES, where the hook's own reading of a command finds no write ------------------------------
+    def _named_paths(self, segment, words, quoted, cwd):
+        """The protected places one command names (absolute paths; a switch file, the owner's lists, the app's
+        folder, AgentKit/ or AgentKit/custom/ as a whole, a never-touch or ask-first path): its words, the value of
+        an option (of=FILE, --out=FILE), what a wildcard names on disk, and the texts in quotes inside a word of
+        code (python -c "open('FILE', 'w')")."""
+        found, seen = [], set()
+        cands = []
+        before = ""
+        # the words that are what RUNS (the program; the script a shell or an interpreter is given; what find
+        # -exec runs): `AgentKit/tools/uak backup FILE` and `python3 AgentKit/tools/uak.py ...` run the kit, they do
+        # not work on it
+        cmd = _command_words(words)
+        offset = len(words) - len(cmd)
+        runs = set([offset])
+        if cmd and _plain_verb(cmd[0]) in _SCRIPT_RUNNERS:
+            for i, w in enumerate(cmd[1:], 1):
+                # the script: the first word that is no option and looks like a file's name (no code text, no value
+                # of an option such as `-X utf8`)
+                if not w.startswith("-") and not re.match(r"^/[A-Za-z?]{1,2}$", w) and \
+                        not re.search(r"[\s()'\"=;]", w) and _SCRIPT_WORD_RX.search(w):
+                    runs.add(offset + i)
+                    break
+        for i, w in enumerate(words[:-1]):
+            if w in ("-exec", "-execdir", "-ok", "-okdir"):
+                runs.add(i + 1)
+        before2 = ""
+        for index, (word, was_quoted) in enumerate(zip(words, list(quoted) + [False] * len(words))):
+            two_back, option = before2, before
+            before2, before = before, word
+            if not word or len(word) > 1024:
+                continue
+            inline = "=" in word and _PATTERN_OPTION_RX.match(word.split("=", 1)[0])
+            if _PATTERN_OPTION_RX.match(option) or inline:
+                # a pattern: what to look for or to leave out, no place the command works on. One that leaves out
+                # (--exclude-dir=AgentKit, -not -path X, -g '!X') names nothing; one that picks (find -path
+                # './AgentKit/tools/*') counts for the wall and for what the hooks stand on, not for a folder as a
+                # whole or the owner's lists
+                value = word.split("=", 1)[1] if inline else word
+                left_out = _EXCLUDE_OPTION_RX.match(word.split("=", 1)[0] if inline else option) or \
+                    value.startswith("!") or (not inline and two_back in ("-not", "!"))
+                if not left_out and "\n" not in value:
+                    cands.append((value, "pattern"))
+                continue
+            if "\n" not in word:
+                cands.append((word, "run" if index in runs else "word"))
+                if "=" in word:
+                    cands.append((word.split("=", 1)[1], "word"))
+                if ":" in word[2:] and word.startswith(("-", "/")):
+                    cands.append((word.split(":", 1)[1], "word"))
+            if was_quoted and re.search(r"['\"(]", word) and index not in runs:
+                for m in _CODE_STRING_RX.finditer(word[:20000]):
+                    cands.append((m.group(1) or m.group(2), "code"))
+        if _RULES_TEXT_RX.search(segment) and self.project_dir:
+            cands.append((self.rules_dir, "word"))
+        for cand, kind in cands[:300]:
+            cand = cand.strip().strip("\"'")
+            if not cand or cand.startswith("-") or "://" in cand or len(cand) > 1024:
+                continue
+            forms = [cand] + ([cand.replace("\\", "/")] if os.sep == "/" and "\\" in cand else [])
+            for form in forms:
+                names = [form]
+                if re.search(r"[*?\[]", form):
+                    stem = re.split(r"[*?\[]", form)[0]
+                    names = [os.path.dirname(stem) or stem]
+                    # what the wildcard names on disk, within a budget for the whole call (a line of 200 wildcards
+                    # over a folder of 30,000 files must not cost the hook its seconds); the folder in front of the
+                    # wildcard is looked at in any case
+                    budget = self._glob_budget
+                    if budget[0] > 0 and time.time() < budget[1]:
+                        budget[0] -= 1
+                        try:
+                            base = form if os.path.isabs(form) else os.path.join(cwd, form)
+                            for n, hit in enumerate(glob.iglob(base)):
+                                names.append(hit)
+                                if n >= 200 or time.time() > budget[1]:
+                                    break
+                        except (OSError, ValueError, re.error):
+                            pass
+                for name in names:
+                    try:
+                        full = self._abs(_expand_home(name), cwd)
+                    except (ValueError, OSError):
+                        continue
+                    if full in seen:
+                        continue
+                    seen.add(full)
+                    if self.is_rules_path(full):
+                        found.append(full)
+                    elif kind != "pattern" and (self.custom_hit(full) or os.path.normcase(full) in (
+                            os.path.normcase(os.path.realpath(self.p.agentkit_dir)),
+                            os.path.normcase(os.path.realpath(os.path.join(self.p.agentkit_dir, "custom"))))):
+                        found.append(full)
+                    elif kind != "run" and self.hooks_stand_on(full) and (
+                            kind == "code" or os.path.lexists(full) or
+                            not self._under(full, os.path.normcase(os.path.realpath(self.p.agentkit_dir)))):
+                        # (in AgentKit/ a plain word counts only when it names what is there: with the folder
+                        # itself as the place a command runs in, every word of the command would be "a file in it";
+                        # a name inside code, and an agent's settings file, count also when the file is new)
+                        found.append(full)
+        return found
+
+    def _reads_only(self, segment, words, redirects, powershell, cwd):
+        """(None, "") when this one command only reads (the read-only roles' list), or records without changing a
+        file (git add, git commit, a snapshot by `uak backup`); else ("deny", why) for a known writer and ("ask",
+        why) for a program the list does not know."""
+        cmd = _command_words(words)
+        if cmd:
+            verb = _plain_verb(cmd[0])
+            if verb == "git":
+                sub = next((w for i, w in enumerate(cmd[1:]) if not w.startswith("-") and
+                            cmd[i] not in _GIT_VALUE_OPTS), "")
+                if sub in _INDEX_ONLY_GIT:
+                    return None, ""
+            if _program_name(cmd[0]) in ("uak", "agentkit") and "backup" in cmd[1:4] and "--restore" not in cmd:
+                return None, ""
+            if verb in ("tar", "bsdtar"):
+                first = next((w for w in cmd[1:] if not w.startswith("--")), "")
+                extracts = bool(re.match(r"^-?[A-Za-z]*x", first)) or any(w in ("--extract", "--get") for w in cmd)
+                if not extracts:
+                    return None, ""         # packing or listing: it reads what it names
+                return "deny", "`tar -x` unpacks files into the folder it names"
+            if verb in _ARCHIVE_PACKERS and not (verb.startswith("7z") and any(w in ("x", "e") for w in cmd[1:3])):
+                return None, ""
+        try:
+            verdict = readonly_shell_verdict(segment, powershell, cwd)
+        except (ValueError, IndexError, RecursionError):
+            verdict = ("ask", "the hook cannot read it")
+        if verdict[0] == "ask" and cmd and (_plain_verb(cmd[0]) in _CHANGERS or _plain_verb(cmd[0]).startswith("7z")):
+            verdict = ("deny", "`%s` changes the files it names" % _plain_verb(cmd[0]))
+        if verdict[0] is None and any(re.search(r"[$`%]|UAKSUBST", t) for t in redirects):
+            return "deny", "it writes to a file whose name the hook cannot see"
+        return verdict
+
+    def _parser_reads_operands(self, segment, words, cwd):
+        """True when the hook's own reading of write targets knows this command's operands (cp, mv, rm, tee, sed -i
+        with a quoted script, the PowerShell file cmdlets...): classify_path then judges each target, so a protected
+        path it only reads FROM (cp FILE elsewhere) is no change. Not for a program that makes a link: the name it
+        makes is a second way to the file."""
+        cmd = _command_words(words)
+        if not cmd or _plain_verb(cmd[0]) in _LINK_MAKERS or re.search(r"[$`%]|UAKSUBST", segment):
+            return False            # (an operand that is a variable or another command's output: not known)
+        try:
+            return any(verb != "redirect" for verb, _t in shell_write_targets(segment, cwd))
+        except (ValueError, IndexError, RecursionError):
+            return False
+
+    def _named_verdict(self, full, verdict, handed_on):
+        """(decision, reason) for a protected place a command names while it is not known to only read."""
+        why = verdict[1] or "it is not a command that only reads"
+        how = "hands on to a command that does not only read" if handed_on else "names"
+        if self.is_rules_path(full):
+            return "deny", ("This command %s %s, which holds the project's rules for agents (the switches of "
+                            "AgentKit's checks, the human's own lists, or the copy the human accepted), and %s. "
+                            "Agents never change the rules: the human does, on the Project rules page of the UE "
+                            "AgentKit app. To read a rule file, use a command that only reads (cat, type, grep)."
+                            % (how, self.rel(full), why))
+        stands = self.hooks_stand_on(full)
+        if stands:
+            if verdict[0] == "ask" or why.lstrip("`").startswith(_PERMISSION_PROGRAMS) or "settings" in stands:
+                # (an agent's settings file: a question, as its stock rule asks for a write the hook can read)
+                return "ask", ("This command %s %s, which is %s, and the hook cannot tell what it does to it (%s): "
+                               "the human decides. Without it no hook runs, or the hooks are switched off."
+                               % (how, self.rel(full), stands, why))
+            return "deny", ("This command %s %s, which is %s, and %s: agents do not change it (a hook that cannot "
+                            "start checks nothing). A change to AgentKit itself is the human's: report it."
+                            % (how, self.rel(full), stands, why))
+        hit = self.custom_hit(full)
+        if hit:
+            decision, text, _how = hit
+            name = "never-touch" if decision == "deny" else "ask-first"
+            if verdict[0] == "ask" or decision == "ask":
+                return "ask", ("This command %s %s, which is on this project's %s list (`%s`), and the hook cannot "
+                               "tell whether it changes it (%s): the human decides. To only read it, use a command "
+                               "that only reads (cat, type, grep, git diff)." % (how, self.rel(full), name, text,
+                                                                               why))
+            return "deny", ("This command %s %s, which is on this project's never-touch list (`%s`), and %s: "
+                            "agents do not change, delete or move it. The human set this on the Project rules "
+                            "page of the UE AgentKit app (AgentKit/custom/%s)." % (how, self.rel(full), text, why,
+                                                                                   CUSTOM_RULES_FILE))
+        return "ask", ("This command %s %s as a whole, which holds the project's rules for agents "
+                       "(AgentKit/custom/hooks/, AgentKit/custom/%s), and %s: that needs the human's yes."
+                       % (how, self.rel(full), CUSTOM_RULES_FILE, why))
+
+    def named_decisions(self, call):
+        """10.3: [(decision, reason)] for the protected places a shell line names in a command whose write targets
+        the hook's own reading does not find: `perl -pi`, `python -c`, `git mv`, `git checkout -- PATH`, `tar -x -C`,
+        `unzip -d`, `dd of=`, `chmod`, a hard link, `find PATH | xargs sed -i` (the names come through the pipe).
+        The review of 10.2 switched every check off with one such line. A command that only reads passes."""
+        out = []
+        if call.kind != "shell" or not call.command:
+            return out
+        powershell = call.tool.lower() == "powershell"
+        start = call.cwd if call.cwd and os.path.isdir(call.cwd) else self.p.dir
+        texts = [call.command] + nested_commands(call.command)[:6]
+        spent = [0]
+        self._glob_budget = [24, time.time() + 0.4]
+        for text in texts:
+            out.extend(self._named_line(text, start, powershell, spent))
+        return [d for d in out if d and d[0]]
+
+    def _named_line(self, text, start, powershell, spent, depth=0):
+        """named_decisions for one command text. What $( ), backquotes and <( ) print goes into the command around
+        them, so the places they name count as named by that command (sed -i ... $(find DIR), echo x > $(echo
+        FILE)); the commands inside are judged as a line of their own too."""
+        out, extra = [], []
+        try:
+            if depth < 3 and _has_substitution(text, powershell):
+                split = _split_substitutions(text, powershell)
+                if split:
+                    text, inner = split
+                    for part in inner[:8]:
+                        out.extend(self._named_line(part, start, powershell, spent, depth + 1))
+                        for _sep, seg in shell_segments(part):
+                            words, _redirects, quoted = _shell_words(seg)
+                            extra += self._named_paths(seg, words, quoted, start)
+            segments = shell_segments(text)
+        except (ValueError, IndexError, RecursionError):
+            return out
+        cwd, pipe, carried, linked = start, [], [], [False]
+        for sep, seg in segments + [(";", "")]:
+            if sep != "|" and pipe:
+                out.extend(self._named_pipe(pipe, cwd, powershell, spent, extra, carried, linked))
+                if extra and any("UAKSUBST" in p[0] for p in pipe):
+                    # `for f in $(find DIR)`, `F=$(ls DIR)`: the names go on to the commands that follow in the line
+                    carried = list(extra)
+                for p in pipe:
+                    if _ASSIGN_SEGMENT_RX.match(p[0]):
+                        # F=PATH; cmd "$F": the place the variable holds is named by what follows in the line
+                        carried = carried + [f for f in self._named_paths(p[0], p[1], p[3], cwd) if f not in carried]
+                first = _command_words(pipe[0][1])
+                if len(pipe) == 1 and len(first) >= 2 and _plain_verb(first[0]) in (
+                        "cd", "chdir", "pushd", "set-location", "sl", "push-location"):
+                    try:
+                        there = self._abs(_expand_home(first[-1]), cwd)
+                        if os.path.isdir(there):
+                            cwd = there
+                    except (ValueError, OSError):
+                        pass
+                pipe = []
+            if seg and spent[0] < 4000:
+                words, redirects, quoted = _shell_words(seg)
+                pipe.append((seg, words, redirects, quoted))
+        return out
+
+    @staticmethod
+    def _tree_dest(cmd):
+        """The destination word of a command that copies a tree INTO its destination (rsync, robocopy, xcopy, cp -T,
+        mv -T): the files land in that folder itself, not in a new folder below it. None for any other command."""
+        if not cmd:
+            return None
+        verb = _plain_verb(cmd[0])
+        plain = [w for w in cmd[1:] if not w.startswith("-") and not re.match(r"^/[A-Za-z]{1,6}(?::\S*)?$", w)]
+        if verb == "robocopy":
+            return plain[1] if len(plain) > 1 else None
+        if verb in ("rsync", "xcopy") or (verb in ("cp", "mv", "copy-item", "move-item") and
+                                           any(w in ("-T", "--no-target-directory") for w in cmd[1:])):
+            return plain[-1] if len(plain) > 1 else None
+        return None
+
+    def _named_pipe(self, pipe, cwd, powershell, spent, extra=(), carried=(), linked=None):
+        """named_decisions for the commands of one pipe (a single command is a pipe of one). extra: the places
+        named inside a $( ) of this line."""
+        named = []
+        for seg, words, _redirects, quoted in pipe:
+            spent[0] += len(words)
+            named.append(self._named_paths(seg, words, quoted, cwd) if spent[0] < 4000 else [])
+        linked = linked if linked is not None else [False]
+        out, upstream = [], list(carried)
+        for (seg, words, redirects, _quoted), own in zip(pipe, named):
+            cmd = _command_words(words)
+            verb = _plain_verb(cmd[0]) if cmd else ""
+            links = verb in _LINK_MAKERS and (verb != "new-item" and verb != "ni" or
+                                              re.search(r"link|junction", seg, re.I)) and \
+                (verb != "fsutil" or "hardlink" in seg.lower())
+            if linked[0] and not links and (redirects or self._reads_only(seg, words, redirects, powershell,
+                                                                          cwd)[0] is not None):
+                # a link made earlier in this same line is not there yet when the hook looks, so a write through it
+                # shows as a write to some other place (ln -s PROJECT /tmp/p && echo x > /tmp/p/AgentKit/...)
+                out.append(("ask", "This line makes a link and then changes files in the same line. The hook "
+                                   "cannot see where a write through the new link lands (the link is not there "
+                                   "yet when it looks), so the human decides. Make the link in one command and "
+                                   "use it in the next: then every write is checked as usual."))
+                linked[0] = False
+            if links:
+                linked[0] = True
+        if not any(named) and not extra and not carried:
+            return out
+        for (seg, words, redirects, _quoted), own in zip(pipe, named):
+            verdict = self._reads_only(seg, words, redirects, powershell, cwd)
+            cmd = _command_words(words)
+            if verdict[0] is None:
+                if cmd and _plain_verb(cmd[0]) in _NAME_LISTERS:
+                    upstream += own         # names it hands on (find DIR | xargs ..., ls DIR | while read ...)
+                continue
+            for full in upstream:
+                out.append(self._named_verdict(full, verdict, True))
+            understood = self._parser_reads_operands(seg, words, cwd)
+            dest = self._tree_dest(cmd)
+            if dest is not None:
+                own, understood = self._named_paths(dest, [dest], [False], cwd), False
+            if "UAKSUBST" in seg:
+                own = own + [f for f in extra if f not in own]
+            if own and not understood:
+                for full in own:
+                    out.append(self._named_verdict(full, verdict, False))
+        return out
+
+    def _content_path_file(self, mount, rest):
+        """The project folder a content path stands for: /Game/A/B is Content/A/B; /Plugin/A is that plugin's
+        Content/A when the project has the plugin. None for the engine's own places."""
+        low = mount.lower()
+        if low == "game":
+            return os.path.join(self.p.dir, "Content", *[x for x in rest.split("/") if x])
+        if low in _ENGINE_MOUNTS:
+            return None
+        for pattern in (os.path.join(self.p.dir, "Plugins", mount, "Content"),
+                        os.path.join(self.p.dir, "Plugins", "*", mount, "Content")):
+            for found in glob.glob(pattern)[:2]:
+                return os.path.join(found, *[x for x in rest.split("/") if x])
+        return None
+
+    def named_editor_decisions(self, call):
+        """10.3: the wall and the owner's lists for a call to the Unreal editor (the editor link). Assets are
+        changed through the editor, so a never-touch folder under Content/ meant nothing in 10.2 for the one way
+        agents change what is in it. What the call's arguments name is read: content paths (/Game/Core/BP_Hero is
+        Content/Core/BP_Hero.uasset), file paths, and both inside a script's or a console command's text. A call
+        that only reads passes."""
+        effect, label = self.editor_call_effect(call)
+        if effect in ("read", "gate"):
+            return []
+        try:
+            text = "\n".join(text_values(call.input))[:200000]
+        except (TypeError, ValueError, RecursionError):
+            return []
+        going = bool(_GOING_WORDS_RX.search(text)) or bool(_GOING_WORDS_RX.search(call.mcp_tool or call.tool or ""))
+        cands, seen = [], set()
+        for m in _CONTENT_PATH_RX.finditer(text):
+            base = self._content_path_file(m.group(1), (m.group(2) or "").split(".")[0].rstrip("/ "))
+            if base:
+                cands += [base, base + ".uasset", base + ".umap"]
+        strings = [v for v in text.split("\n") if 0 < len(v) <= 1024]
+        strings += [m.group(1) or m.group(2) for m in _CODE_STRING_RX.finditer(text)]
+        for s in strings[:400]:
+            s = s.strip()
+            if not s or "://" in s or not re.search(r"[\\/.]", s) or s.startswith("/Game/"):
+                continue
+            s = s.replace("\\", "/") if os.sep == "/" else s
+            first = re.split(r"[\\/]", s.lstrip("./\\"))[0]
+            if os.path.isabs(s) or (first and os.path.lexists(os.path.join(self.p.dir, first))):
+                cands.append(s if os.path.isabs(s) else os.path.join(self.p.dir, s))
+        out = []
+        for cand in cands[:600]:
+            try:
+                full = self._abs(cand, self.p.dir)
+            except (ValueError, OSError):
+                continue
+            if full in seen:
+                continue
+            seen.add(full)
+            if self.is_rules_path(full):
+                out.append(("deny", "This editor call (%s) names %s, which holds the project's rules for agents, "
+                                    "in a script or command that changes something: agents never change the "
+                                    "rules. The human does, on the Project rules page of the UE AgentKit app."
+                            % (label, self.rel(full))))
+                continue
+            hit = self.custom_hit(full, going)
+            if not hit:
+                continue
+            decision, entry, how = hit
+            name = "never-touch" if decision == "deny" else "ask-first"
+            shown = self.rel(full)
+            if decision == "ask" or effect == "unknown" or how == "unknown":
+                out.append(("ask", "This editor call (%s) names %s, which %s this project's %s list (`%s`)%s: the "
+                                   "human decides. The human set this list on the Project rules page of the UE "
+                                   "AgentKit app (AgentKit/custom/%s)." % (
+                                       label, shown, "is on" if how == "fits" else "may hold what is on", name,
+                                       entry, ", and the hook cannot tell whether the call changes it"
+                                       if effect == "unknown" else "", CUSTOM_RULES_FILE)))
+            else:
+                out.append(("deny", "This editor call (%s) names %s, which %s this project's never-touch list "
+                                    "(`%s`): agents do not change, delete or move it, in the editor either. The "
+                                    "human set this on the Project rules page of the UE AgentKit app "
+                                    "(AgentKit/custom/%s)." % (label, shown, "is on" if how == "fits" else
+                                                                "holds what is on", entry, CUSTOM_RULES_FILE)))
+        return out
 
     # -- the editor's MCP servers ---------------------------------------------------------------------------------
     def mcp_config_dirs(self, cwd=None):
@@ -12323,6 +13209,16 @@ class HookPolicy(object):
         moved_asset = verb == "mv-from" and (moved_away or ext in BINARY_ASSET_EXTS or
                                              (inside and lower_parts[0] == "content" and not ext))
         deleting = verb in DELETE_VERBS or moved_asset
+        if inside and lower_parts == ["agentkit", ".local"] and (deleting or verb == "mv-from"):
+            # 10.3: the folder as a whole. 10.2 guarded what is in it by name, so only the "recursive delete"
+            # question (the Version control switch) stood before `rm -rf AgentKit/.local`, and nothing before a move
+            if self.on("snapshots"):
+                return "ask", ("%s holds the snapshots `uak backup` keeps (the way back when a change goes wrong) "
+                               "and AgentKit's records of this computer: deleting or moving it needs the human's "
+                               "yes (agent-safety)." % rel)
+            if self.on("kit-files"):
+                return "deny", ("%s holds AgentKit's machine state (the hook log, session and machine records, the "
+                                "Python it starts with); agents do not delete or move it." % rel)
         if inside and lower_parts[:3] == ["agentkit", ".local", "backups"] and (deleting or verb == "mv-from") and \
                 self.on("snapshots"):
             # 7.1: snapshots are the safety net (the only one without version control): an agent deleting or moving
@@ -12433,13 +13329,17 @@ class HookPolicy(object):
         if not inside and not in_ws:
             if self.in_own_dirs(full):
                 return None, ""      # the agent's own plan, task and scratch files
+            guarded = outside_guarded(full)
             if shell:
-                guarded = outside_guarded(full)
                 if guarded and self.on("agent-hook-settings" if "agent program" in guarded else "outside-project"):
                     return "ask", ("%s is %s: a shell command that writes there needs the human's yes "
                                    "(agent-safety)." % (rel, guarded))
                 return None, ""      # a shell scratch file
             if not self.on("outside-project"):
+                # 10.3: "Outside project" off must not open the agent programs' own settings to the edit tools
+                # (~/.claude/settings.json: every hook can be switched off there). They are "Agent hook settings"
+                if guarded and "agent program" in guarded and self.on("agent-hook-settings"):
+                    return "ask", ("%s is %s: changing it needs the human's yes (agent-safety)." % (rel, guarded))
                 return None, ""
             return "ask", "%s is outside the project and the workspace: writing there needs the human's yes (agent-safety)." % rel
         if not self.on("project-settings-files"):
@@ -13206,7 +14106,22 @@ class HookPolicy(object):
     def decide(self, call):
         """(decision, reason): decision is "allow", "ask" or "deny"."""
         verdict = self._decide(call)
-        if verdict[0] == "allow" and (call.kind in ("edit", "shell") or call.mcp_server) and self.p.config_error and \
+        changes = call.kind in ("edit", "shell", "editor") or bool(call.mcp_server)
+        if verdict[0] == "allow" and changes and self.rules["unreadable"] and self._may_change(call):
+            # 10.3: 10.2 took a hooks.json it could not read for "no rules of the owner's" and said nothing (a comma
+            # too many in a hand-edited file switched every list off). As with project.json: the human decides
+            return "ask", ("AgentKit/custom/%s cannot be read (%s), so the hook does not know this project's "
+                           "never-touch and never-run lists: the human decides each change until the file is put "
+                           "right (the Project rules page of the UE AgentKit app and `uak doctor` say what is "
+                           "wrong with it)." % (CUSTOM_RULES_FILE, self.rules["unreadable"]))
+        if verdict[0] in ("deny", "ask") and self.rules["ignored_off"]:
+            # 10.3: a check switched off in its file without the human's accept still counts; say so once per answer
+            verdict = (verdict[0], verdict[1] + " (Note: %s %s switched off in the project's files, but the human "
+                                                "has not accepted that in the UE AgentKit app, so %s.)" % (
+                           ", ".join(hook_rule_name(r) for r in self.rules["ignored_off"][:6]),
+                           "is" if len(self.rules["ignored_off"]) == 1 else "are",
+                           "it still counts" if len(self.rules["ignored_off"]) == 1 else "they still count"))
+        if verdict[0] == "allow" and changes and self.p.config_error and \
                 os.path.isfile(self.p.config_path):
             # 6.9: a project.json nobody can read used to leave the hooks on their defaults without a word (no strict
             # delegation, no read-only roles from it). Every call that may change something is put to the human.
@@ -13215,10 +14130,30 @@ class HookPolicy(object):
                            "has been run again (it says what is wrong with the file)." % self.p.config_error)
         return verdict
 
+    def _may_change(self, call):
+        """False for a call that plainly only reads (a read-only shell line, an editor call that only reads)."""
+        try:
+            if call.kind == "shell":
+                return readonly_shell_verdict(call.command or "", call.tool.lower() == "powershell",
+                                              call.cwd)[0] is not None or bool(shell_write_targets(call.command or ""))
+            if call.kind == "editor" or (call.mcp_server and self.is_editor_call(call)):
+                return self.editor_call_effect(call)[0] not in ("read", "gate")
+        except (ValueError, IndexError, RecursionError):
+            pass
+        return True
+
     def _decide(self, call):
         """10.2: the owner's own lists hold for every caller (a role with limits included); a deny of theirs ends
         it, a question of theirs stands unless a stock rule denies."""
         mine = [self.custom_command(call) or (None, "")]
+        try:
+            if call.kind == "shell":
+                mine += self.named_decisions(call)                  # 10.3
+            elif call.kind == "editor" or (call.mcp_server and self.is_editor_call(call)):
+                mine += self.named_editor_decisions(call)           # 10.3
+        except (ValueError, OSError, RecursionError) as exc:
+            mine.append(("ask", "AgentKit's hook could not read what this call names (%s), so it cannot check it "
+                                "against the project's own rules: the human decides." % type(exc).__name__))
         if call.kind == "edit":
             verbs = getattr(call, "path_verbs", {})
             for x in call.paths:
@@ -13478,6 +14413,12 @@ class HookPolicy(object):
                 held = self._strict(call, [target])
                 if held:
                     return held
+                try:
+                    mine = self.owner_says(target, call.cwd)        # 10.3: also for an asset (10.2 skipped it)
+                except (ValueError, OSError):
+                    mine = None
+                if mine:
+                    return mine[0], "`uak backup --restore` would put an older copy over it. " + mine[1]
                 if os.path.splitext(target)[1].lower() in BINARY_ASSET_EXTS:
                     continue
                 verdict, why = self.classify_path(target, call.cwd)
@@ -16864,6 +17805,39 @@ def app_running():
     return _lock_held(os.path.join(app_home(), "app.lock"))
 
 
+RULES_DIFF_FILE = "rules-diff.json"
+
+
+def note_rules_change(project, call, rules):
+    """After a tool call: when what the rule files say without the human's accept is not what it was after the
+    call before, write it down once (hooks.log, the touched-files log, a line in the overlay)."""
+    diff = list(rules.get("diff") or [])
+    path = os.path.join(project.local_dir, RULES_DIFF_FILE)
+    last = load_json_or(path, None)
+    before = last.get("diff") if isinstance(last, dict) and isinstance(last.get("diff"), list) else []
+    if diff == before:
+        return False
+    write_json_atomic(path, {"t": iso_now(), "diff": diff})
+    if not diff or set(diff) <= set(before):
+        return False                # accepted or undone since: nothing new to say
+    new = [d for d in diff if d not in before]
+    hooks_log(project, "the rule files changed without the human's accept (after %s %s): %s" % (
+        call.agent, call.tool, "; ".join(new)[:600]))
+    try:
+        append_touched(project, {"t": iso_now(), "event": "rules-changed", "decision": "not accepted",
+                                 "agent": call.agent, "who": _who(call), "tool": call.tool, "kind": call.kind,
+                                 "command": (call.command or "")[:300], "reason": "; ".join(new)[:300],
+                                 "session": call.session})
+    except (OSError, IOError, ValueError):
+        pass
+    if overlay_on(project):
+        append_activity(project, {"kind": "blocked", "agent": call.agent, "who": _activity_who(call),
+                                  "session": call.session, "what": "The project's rules were changed",
+                                  "detail": _plain("Not by you in the app, so the stricter rules hold: "
+                                                   + "; ".join(new), 160)})
+    return True
+
+
 def app_auto_open():
     """10.2: False when the owner switched "Open a project's overlay by itself" off in the app's menu (the app's
     settings.json, "auto_open": false; one switch for every project). Then a session's start opens no window and no
@@ -17444,6 +18418,13 @@ def cmd_hook(ctx, a):
                 except (OSError, IOError, ValueError) as exc:     # ValueError: a name the log cannot encode
                     hooks_log(p, "touched log not writable: %s" % exc)
             return EXIT_OK
+        # 10.3: the rule files changed and the human has not accepted it (a command the hook could not read, a
+        # project-wide replace, a branch switch): said once per change, in the log, the touched-files log and the
+        # overlay. The change cannot make the rules looser (effective_rules), so this is news, not an alarm
+        try:
+            note_rules_change(p, call, policy.rules)
+        except Exception as exc:  # noqa: BLE001 - never worth a failed hook
+            hooks_log(p, "rules change not noted: %s: %s" % (type(exc).__name__, exc))
         # post-tool: the touched-files log. Antigravity runs PostToolUse after a failed tool call too, with the error
         # text in the input ("error": empty when the call worked): a failed edit or command changed nothing
         failed = call.format == "antigravity" and isinstance(call.payload.get("error"), str) and \
@@ -21924,6 +22905,11 @@ def build_parser():
     add("info", cmd_info, "project/engine/editor facts")
     add("status", cmd_status, "one screen: are the safety hooks on, does a question wait for you, the last build "
                               "and test result, and what needs your attention")
+    p = add("rules", cmd_rules, "this project's rules for agents as the hooks go by them (checks that are off, your "
+                                "own never-touch and never-run lists); --accept keeps the rule files as they are "
+                                "now as the accepted copy (your step, in your own terminal)")
+    p.add_argument("--accept", "--seal", dest="accept", action="store_true",
+                   help="accept the rule files as they are now (agents cannot run this)")
 
     p = add("build", cmd_build, "build a target with UnrealBuildTool (Live Coding when the editor runs)")
     p.add_argument("--target", default="editor", help="editor|game|server|client or a target name")

@@ -214,7 +214,8 @@ The setup file is a bundle of `src/agentkit/*.py` (the setup program) and `conte
   server (`Hub`), the picture of the open tabs (`app_doc`) and the QR code of its address (`qr_matrix`); see "What
   changed in 10.0".
 - `hookrules.py` (10.2): the project's rules for agents as files: the table of the stock rules' switches and the
-  owner's own lists, written by setup once and by the app's Project rules page; see "What changed in 10.2".
+  owner's own lists, written by setup once and by the app's Project rules page; 10.3: the accepted copy in the app's
+  folder, Perforce-aware writing, `hooks_state`; see "What changed in 10.2" and "... in 10.3".
 - `updates.py` (9.6): the app's updates from the release page (`check`, `download`, `run_installer`, `Worker`; see "What changed in 9.6").
 - `projects.py` (9.0): what the app knows without a window: its folder (`app_home`, UAK_APP_HOME), settings,
   app.json (`register`), requests (`write_request`, `take_requests`), the lock; the projects: Unreal's
@@ -899,14 +900,13 @@ questions waiting for the owner, what is not tested, and ideas not done. Replace
 the history.
 
 ## Current state
-- **Work:** finished: 10.2 is released (`UE_AgentKit_v10.2`) and published (`releases/` of the public repository).
-  9.9, 9.91 and 10.0 were built and never published. The owner: "send all development files needed to the repo as
-  well": the repository's `dev/` folder holds this tree (`dev/tree/`), the tools and fixtures (`dev/tools/`) and the
-  docs, laid out as a work folder. After 10.2 was built, the owner's Perforce user name and PC name were replaced by
-  made-up ones (`devuser`, `DevPC`) in the tree (a comment in `vcs.py`, this file), the docs and `test_60.py`, at the
-  owner's choice, because the repository is public: `dev/` therefore differs from the 10.2 release in those names
-  and in this note, and in nothing else. Keep `dev/` in step with every later release.
-- **Version:** 10.2 (after 10.1; the next one is 10.3). 10.0 is a major step by the owner's decision ("This can be v10
+- **Work:** finished: 10.3 is released (`UE_AgentKit_v10.3`). Whether it is published and whether the repository's
+  `dev/` folder holds it: see the public repository (`releases/latest.json`, `dev/tree/src/agentkit/__init__.py`);
+  the owner decides each publication. `dev/` is laid out as a work folder (`dev/tree/`, `dev/tools/`, the docs);
+  keep it in step with every release that is published. Since 10.3 the tree, the docs and the tests hold made-up
+  names (`devuser`, `DevPC`) where the owner's Perforce user and PC name stood (the owner's choice: the repository
+  is public); the setup files of 10.2 and earlier still hold the PC name.
+- **Version:** 10.3 (after 10.2; the next one is 10.4). 10.0 is a major step by the owner's decision ("This can be v10
   and experimental"), built with `--owner-approved-major` (BUNDLE_FLAGS), with no breaking change: a 9.x project
   updates as before. 9.0 was a major step by the owner's decision ("for this advance it to
   v9"), built with `--owner-approved-major` (BUNDLE_FLAGS), with no breaking change: an 8.x project updates as
@@ -914,6 +914,54 @@ the history.
   can be version 8"), built with `--owner-approved-major`, with no breaking change: a 7.x project updates as before.
   7.0 was a major step the same way ("Just make it 7.0"), as 6.0 was after 5.8. The kit's version is its own number,
   not an engine version: `CHECKED_ENGINE` is still 5.8.
+- **What changed in 10.3:** the owner: "Do a adversarial code review, send me the bugs list before fixing anything",
+  then "Fix 3 on up": the 15 findings rated 3 or more of two independent reviews of 10.2 (list: `CHANGELOG.md`).
+  - **The accepted copy** (finding [5]: one line the hook could not read switched every check off). The app's folder
+    holds `rules/<name>-<hash>.json` per project (`uak.py` `seal_path`, `read_seal`, `write_seal`;
+    `hookrules.py` the same file: test H103-1 compares the names). `effective_rules(project)` is what the hook goes
+    by: a check is off only when its file AND the copy say so, a list entry holds when EITHER has it; without a
+    copy the files alone count (10.2). Who writes the copy: setup when it has just made all 16 files and the app's
+    folder exists (`cli.py` `seal_new_rules`), the app when its page is opened the first time or a setup ends
+    (`seal_missing`), every click on the page for that one thing (`seal_switch`, `seal_entry`), Accept
+    (`hookrules.accept`), and `uak rules --accept` (`cmd_rules`), which the hook refuses to agents
+    (`_RULES_ACCEPT_RX`). The app's folder is behind the wall (`rules_guard`, `is_rules_path`). This is not
+    cryptography: a process of the same user can write that folder; what it buys is that nothing IN the project
+    (a replace over all *.json, a branch switch, a script) loosens a rule, and that a change is seen
+    (`note_rules_change` after each tool call, `uak doctor`, the page's Accept / Undo box).
+  - **What a call names** (`HookPolicy.named_decisions`, `_named_line`, `_named_pipe`, `_named_paths`,
+    `_reads_only`, `_named_verdict`): for each command of a shell line the protected places it names (words,
+    option values, wildcards on disk, quoted texts inside code words, what $( ) hands on, names a lister pipes
+    on) are refused or asked about unless the command only reads (`readonly_shell_verdict`, plus git add/commit,
+    `uak backup`, packing an archive) or the write-target parser knows its operands (`_parser_reads_operands`).
+    Known writers the read-only list answers "ask" for are in `_CHANGERS`. The same check covers what the hooks
+    stand on (`hooks_stand_on`: `AgentKit/tools/`, `.local/python.txt` and the compiled program, the agents' hook
+    settings in the project and in the home folder; a hole older than 10.2 that made the wall worth nothing: one
+    `python -c` emptied `uak_main.py`). A word that is what RUNS is no operand (`runs` in `_named_paths`: the
+    program, the script after `_SCRIPT_RUNNERS`, what `find -exec` runs), so `uak backup FILE` and `python3
+    AgentKit/tools/uak.py ...` pass. Pattern options: a value that leaves out (`_EXCLUDE_OPTION_RX`, `-not`, `!`)
+    names nothing; one that picks counts for the wall and the kit only. A place a variable of the line holds is
+    carried to the commands after it (`_ASSIGN_SEGMENT_RX`); a line that makes a link (`_LINK_MAKERS`) and then
+    changes files is asked about (the link is not there when the hook looks). `uak rules --accept` wants a
+    terminal (`sys.stdin.isatty()`): an agent's shell has none. The same for editor calls
+    (`named_editor_decisions`: content paths through `_content_path_file`, file paths, strings in a script).
+  - **Lists**: `_rule_json` (UTF-16, comments, trailing commas, depth), `_custom_lists` (a name in any spelling,
+    one line for a list), `custom_path_pattern` returns forms (leading /, /Game/, doubled /, ~; [ ] are letters:
+    `_wild_rx`), `custom_path_holds` is True / False / None (the whole folder is read, HOLDS_BUDGET), and
+    `custom_command_entry` / `custom_command_fits` read a never-run entry as program + words against
+    `line_commands` (the 10.2 regex stays for a line that cannot be split). An unreadable hooks.json without a
+    copy: `decide` asks for every call that may change something (`_may_change`).
+  - **Switch holes**: `_classify_stock` asks for agent-program settings outside the project under "Agent hook
+    settings" also for edit tools; `AgentKit/.local` as a whole is asked (Snapshots) or refused (Kit files);
+    `shell_patch_targets` joins the folder of `cd`, `patch -d`, `git apply --directory`, `git -C`; the restore
+    loop asks `owner_says` before it skips assets.
+  - **App**: `RulesPage` (status line under the title, `_enforced_words` from `hookrules.hooks_state`, the
+    changed-outside box, `names_nothing` notes, `set_switches` all-or-none), `hookrules._write` (`make_writable`:
+    `p4 edit` in a Perforce project, never the read-only bit by hand there; retries; the temp file removed), the
+    update's line per page (`_bar`, `_update_render`, `show_update`).
+  - Not run on real Windows, with a real agent program, a real editor or a real Perforce server. Known limits (the
+    findings rated 1 and 2 are open: `OPEN_BUGS.md`): the Housekeeper's shell deletes skip the lists; a content path
+    a script builds at run time is not seen; another spelling of a never-run command hidden in text another
+    program runs (ssh, eval) is not seen.
 - **What changed in 10.2:** the owner: "is there a way to add customizability with hooks? like a way to set per
   project what directories it can never touch, or specific actions it can never do?", then "do 2" (a page in the
   app), "the option to turn on or off ALL hooks, with a brief description of what they enforce, and a warning if they

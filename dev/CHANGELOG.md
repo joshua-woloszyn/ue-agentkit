@@ -2,6 +2,36 @@
 
 Versioning rule (see `MAINTAINING.md`): a version is read as a decimal number and every shipped change gets the next one: 7.0, 7.1 ... 7.9, 7.91, 7.92 ... 7.99, 7.991. A version never ends in 0 after the point (7.10 would read as 7.1), except X.0 for a new major version. A major bump is the owner's decision, suggested by an agent at most, and the bundler refuses it without `--owner-approved-major`.
 
+## 10.3
+
+The owner: "Do a adversarial code review, send me the bugs list before fixing anything", then, to the list: "Fix 3 on up". Two independent reviews of 10.2 (the hook; the app, setup and docs) and the maintainer's own attacks; every finding rated 3 or more is fixed.
+
+What generated projects get that differs from 10.2: a changed `AgentKit/tools/uak.py` (the hook, `uak rules`, `uak doctor`), the version strings, and for a NEW project other words in the 16 starter files and `AgentKit/custom/README.md` (an existing project keeps its own). What an existing project must do: click "Update AgentKit to 10.3" in the app (or run the new setup file once). Outside the project: the app's folder gets `rules/<project>.json`, the accepted copy of the project's rules.
+
+### Fixed
+- [5] The wall round the rule files was passed by commands the hook's reading found no write in (`find | xargs sed -i`, `perl -pi`, `python -c`, a patch after `cd`, a hard link, `git mv`, `dd`, `unzip`, a script in the editor). Now: the accepted copy outside the project (`effective_rules`: the stricter of the files and the copy), `named_decisions` / `named_editor_decisions` (a call that names the rule files and does not only read is refused), the patch folder (`cd`, `-d`, `--directory`, `-C`), `uak rules --accept` (refused to agents, and it wants a terminal), the same check for what the hooks stand on (`hooks_stand_on`: `AgentKit/tools/`, the Python they start with, the agents' hook settings; this hole was older than 10.2), a place a variable of the line holds, a line that makes a link and then writes (asked), a note after the tool call that changed the files, Accept / Undo on the page.
+- [4] Never-touch did not hold in the editor link (`named_editor_decisions`).
+- [4] "Outside project" off let edit tools change agent programs' own settings (`_classify_stock`: "Agent hook settings").
+- [4] A slip in a hand-edited `hooks.json` dropped all four lists without a word (`_rule_json`, `_custom_lists`; an unreadable file puts each change to the human; setup names it).
+- [3] A wildcard never-touch entry made every folder of more than 4000 files undeletable (`custom_path_holds`).
+- [3] Never-touch and ask-first did not hold for git and Perforce commands, `tar -x`, `unzip`, `chmod` (`named_decisions`).
+- [3] `uak backup --restore` put an older copy over a never-touch asset.
+- [3] Entries that could never match were accepted and shown as saved: a leading `/`, `/Game/...`, a doubled `/`, `[ ]`, more than 200 entries (`custom_path_pattern`; the page and `uak doctor` name entries that fit nothing; 2000 entries are read).
+- [3] A never-run entry refused lines that only held its words (`cat rm.txt`, a commit message) and missed the same command with a word in between (`custom_command_entry`, `custom_command_fits`).
+- [3] "Version control" off left `rm -rf AgentKit/.local` unasked; moving that folder was never asked.
+- [3] In a project without hooks the page and `uak doctor` presented the rules as in force.
+- [3] The page could not save rule files that Perforce holds read-only, and wrote past Perforce on Linux (`hookrules.make_writable`, `_write`).
+- [3] A failed save was shown cut off, and "All off..." could change some files and not others (`set_switches`).
+- [3] The update's line and "Check for updates" showed nothing while the rules page, a setup or a check-up was open (`_bar`, `show_update`).
+- [3] The owner's PC name stood in the maintainer notes and a code comment inside the setup file (made-up names since 10.3).
+
+### Also changed by these fixes
+- A deeply nested rule file is no crash any more (it was rated 2).
+- `uak doctor`: "1 of 15 checks is switched off"; a note when Strict delegation is switched off in a strict project.
+
+### Still open
+- The findings rated 1 and 2: `OPEN_BUGS.md`.
+
 ## 10.2
 
 The owner: "is there a way to add customizability with hooks? like a way to set per project what directories it can never touch, or specific actions it can never do? rather than having that be stock", then "do 2" (a page in the app), "the option to turn on or off ALL hooks, with a brief description of what they enforce, and a warning if they are ones that should probably be kept on. take the name of the hook from its file name", "an option to set it to never auto open", and "the check for updates on startup doesnt seem to work". Asked, the owner chose one switch per safety rule and one auto-open switch for all projects.

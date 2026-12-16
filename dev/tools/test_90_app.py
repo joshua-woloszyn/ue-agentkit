@@ -1001,7 +1001,7 @@ A.selected = by["Beta"]
 A.do_rules()
 pump(0.3)
 t3 = texts(A.rules_page.body)
-out["rules_older"] = [any("older than 10.2" in t for t in t3), any(t.startswith("Go back, pick the project") for t in t3),
+out["rules_older"] = [any("no rule files yet" in t for t in t3), any(t.startswith("Go back, pick the project") and "Run setup again" in t for t in t3),
                       "On" in t3]
 A.rules_done(A.rules_page)
 _sh.move(os.path.join(by["Beta"].dir, "AgentKit", "custom", "hooks.away"), os.path.join(by["Beta"].dir, "AgentKit", "custom", "hooks"))
@@ -1074,6 +1074,113 @@ out["auto_check"] = [news, failed, [A.update_news, A.settings.get("update_checke
                      len(calls) == off_calls]
 os.environ["UAK_NO_UPDATE_CHECK"] = "1"
 A._update_say("")
+# 10.3: the review of 10.2
+A.show_home()
+A.selected = by["Alpha"]
+A._details()
+dA = by["Alpha"].dir
+seal = hookrules.seal_path(dA, apphome)
+had_seal = os.path.isfile(seal)
+A.do_rules()
+pump(0.4)
+R = A.rules_page
+R.entries["never_touch"].insert(0, "Content")
+R.add("never_touch")
+R.entries["never_touch"].insert(0, "/Content/Cor")
+R.add("never_touch")
+R.toggle(next(r for r in R.switches if r["id"] == "mcp-servers"))
+pump(0.2)
+sealed = hookrules.read_seal(dA, apphome)
+t5 = texts(R.body)
+out["seal103"] = [had_seal, os.path.isfile(seal), sorted(sealed["off"]), sealed["lists"]["never_touch"],
+                  R.changes, sum(1 for t in t5 if t.startswith("! Nothing in the project has this name now")),
+                  [t for t in t5 if t.startswith("They hold in:")]]
+hookrules.set_switch(dA, "binary-assets", False)            # behind the page's back
+hookrules.remove_custom(dA, "never_touch", "Content")
+hookrules.add_custom(dA, "never_run", "git clean")
+R.fill()
+pump(0.2)
+t6 = texts(R.body)
+changed = [[k for _t, k in R.changes], "! These rules were changed outside this page" in t6,
+           "Undo these changes" in t6, "Accept them" in t6]
+R.undo()
+pump(0.2)
+undone = [R.changes, hookrules.read_custom(dA)[0]["never_touch"], hookrules.read_custom(dA)[0]["never_run"],
+          sorted(hookrules.files_state(dA)[0]), R.said]
+hookrules.add_custom(dA, "never_run", "git clean")
+R.fill()
+R.accept()
+pump(0.2)
+out["outside103"] = [changed, undone, R.changes, hookrules.read_seal(dA, apphome)["lists"]["never_run"], R.said]
+blocker = os.path.join(dA, "AgentKit", "custom", "hooks", "snapshots.json")
+os.remove(blocker)
+os.mkdir(blocker)
+R.toggle(next(r for r in R.switches if r["id"] == "snapshots"))
+pump(0.2)
+one = [R.said, R.state.cget("anchor"), R.state.winfo_width() > 300, R.state.cget("wraplength") > 200]
+R.confirm_all_off = lambda: True
+R.set_all(False)
+pump(0.2)
+out["notsaved103"] = [one, R.said, sorted(hookrules.files_state(dA)[0]),
+                      [n for n in os.listdir(os.path.dirname(blocker)) if ".tmp" in n]]
+os.rmdir(blocker)
+hookrules.set_switch(dA, "snapshots", True)
+R.fill()
+# the update's line on the rules page
+A.update_release = {"version": "99.0"}
+A.update_news = "99.0"
+A._update_say("UE AgentKit 99.0 is online (you have %s). Get it from the download page." % appmod.VERSION, "page")
+pump(0.3)
+on_rules = [A.page is R.page, A.update_bar.winfo_ismapped(), A.update_bar.master is R.page.uak_inner]
+A.b_update_close.invoke()
+pump(0.2)
+closed = A.update_bar.winfo_manager()
+commands = []
+class CmdMenu(RecMenu):
+    def add_command(self, label="", command=None, **k):
+        commands.append((label, command))
+A.tk.Menu = CmdMenu
+A.window_menu(0, 0)
+A.tk.Menu = real_menu
+commands[0][1]()
+pump(0.3)
+again = [commands[0][0][:22], A.page is R.page, A.update_bar.winfo_ismapped(), A.update_label.cget("text")[:25]]
+A.rules_done(R)
+pump(0.3)
+out["update103"] = [on_rules, closed, again, [A.page is A.home_page, A.update_bar.winfo_ismapped(),
+                                              A.update_bar.master is A.home_inner]]
+A._update_say("")
+A.update_news = ""
+# a project where no hook runs
+pj = os.path.join(by["Beta"].dir, "AgentKit", "project.json")
+doc = json.load(open(pj))
+keep_pj = json.dumps(doc)
+doc["answers"]["hooks"] = False
+open(pj, "w").write(json.dumps(doc))
+A.selected = by["Beta"]
+A.do_rules()
+pump(0.3)
+off_words = [t for t in texts(A.rules_page.body) if "NOT ENFORCED" in t]
+A.rules_done(A.rules_page)
+doc["answers"]["hooks"] = True
+doc["answers"]["agents"] = ["opencode"]
+open(pj, "w").write(json.dumps(doc))
+A.do_rules()
+pump(0.3)
+none_words = [t for t in texts(A.rules_page.body) if "NOT ENFORCED" in t]
+A.rules_done(A.rules_page)
+doc["answers"]["agents"] = ["claude", "opencode"]
+open(pj, "w").write(json.dumps(doc))
+A.do_rules()
+pump(0.3)
+some_words = [t for t in texts(A.rules_page.body) if t.startswith("They hold in:")]
+A.rules_done(A.rules_page)
+open(pj, "w").write(keep_pj)
+out["nohooks103"] = [off_words, none_words, some_words]
+A.selected = by["Alpha"]
+A._details()
+A.show_tab(A.tabs[0])
+pump(0.2)
 A.quit()
 out["saved"] = projects.load_settings(apphome).get("open")
 print(json.dumps(out))
@@ -1259,10 +1366,11 @@ def t_window():
               "off; \"All on\" switches them back",
               rs[:4] == [False, False, True, 2] and rs[4] == ["! Off, but should stay on: Binary assets."] and
               rs[5] == 1 and rs[6] is True and ral[:4] == [2, 13, 0, 15] and
-              ral[4] == "Saved: every check is on", (rs, ral, err))
+              ral[4] == "Saved: every check is on.", (rs, ral, err))
         check("P102-4 the home icon comes back to the rules page while it is open; \"Back to projects\" closes it. A "
-              "project set up before 10.2 (no AgentKit/custom/hooks) gets one message, to update the project first, and no "
-              "switches",
+              "project without AgentKit/custom/hooks gets one message and no switches (10.3: a project that is up "
+              "to date is told to run setup again, which makes the files; 10.2 named an Update button that such a "
+              "project does not have)",
               r.get("rules_close") == [True, True, True] and r.get("rules_older") == [True, True, False],
               (r.get("rules_close"), r.get("rules_older"), err))
         ao = r.get("auto_open") or [None] * 8
@@ -1282,6 +1390,46 @@ def t_window():
               ac[0] == ["99.0", ["UE AgentKit 99.0 is online (you have %s): show..." % testpaths.tree_version(SRC)],
                         True, "pack"] and ac[1] == [[False, False, False], True, "99.0"] and
               ac[2] == ["", True] and ac[3] is True, (ac, err))
+        s3 = r.get("seal103") or [None] * 7
+        check("P103-1 [5] the app keeps its own accepted copy of a project's rules, outside the project: it is there "
+              "from the first time the page was open, and every click on the page (a new entry, a switch) is made "
+              "in it too, so nothing shows as \"changed outside\". An entry that names nothing in the project gets "
+              "a note. The page names the agents the rules hold in",
+              s3[0] is True and s3[1] is True and s3[2] == ["mcp-servers"] and
+              s3[3] == ["Content", "/Content/Cor"] and s3[4] == [] and s3[5] == 1 and
+              s3[6] == ["They hold in: Claude Code."], (s3, err))
+        o3 = r.get("outside103") or [None] * 5
+        check("P103-2 [5] rule files changed behind the page's back (a check off, an entry gone, an entry added) "
+              "show at the top with what would loosen the rules apart from what tightens them, and two buttons: "
+              "Undo puts the files back to what the owner set; Accept makes the files the accepted copy",
+              o3[0] == [["looser", "looser", "stricter"], True, True, True] and
+              o3[1][0] == [] and o3[1][1] == ["Content", "/Content/Cor"] and o3[1][2] == ["git reset --hard"] and
+              o3[1][3] == ["mcp-servers"] and o3[1][4].startswith("Saved: the changes made outside this page are "
+                                                                  "undone") and
+              o3[2] == [] and o3[3] == ["git reset --hard", "git clean"] and "accepted" in o3[4], (o3, err))
+        n3 = r.get("notsaved103") or [None] * 4
+        check("P103-3 [3] a save that fails is said in full on a line of its own under the title (left, wrapping; "
+              "10.2 cut it off at the right so \"Not saved\" was not seen) and names the rule file; \"All off...\" "
+              "with one file that cannot be written changes nothing and leaves no half-written file",
+              n3[0][0].startswith("! Not saved: AgentKit/custom/hooks/snapshots.json is a folder") and
+              n3[0][1] == "w" and n3[0][2] is True and n3[0][3] is True and
+              n3[1].startswith("! Not saved:") and "Nothing was changed" in n3[1] and n3[2] == ["mcp-servers"] and
+              n3[3] == [], (n3, err))
+        u3 = r.get("update103") or [None] * 4
+        check("P103-4 [3] the update's line shows on the page that is open: with the Project rules page open it is "
+              "on that page; its Close takes it away; the menu's first line (\"... is online: show...\") brings "
+              "it back there (10.2: nothing happened); back on the list of projects it is on that page",
+              u3[0] == [True, 1, True] and u3[1] == "" and u3[2][0] == "UE AgentKit 99.0 is on" and
+              u3[2][1:3] == [True, 1] and u3[2][3].startswith("UE AgentKit 99.0") and u3[3] == [True, 1, True],
+              (u3, err))
+        h3 = r.get("nohooks103") or [None] * 3
+        check("P103-5 [3] the page says when nothing enforces it: hooks switched off in the project, or no agent "
+              "of the project that runs the hooks (\"NOT ENFORCED\", with what to do); with one agent that has "
+              "hooks and one that has none it names both",
+              len(h3[0]) == 1 and "the hooks are switched off in this project" in h3[0][0] and
+              len(h3[1]) == 1 and "none of this project's agents (OpenCode)" in h3[1][0] and
+              h3[2] == ["They hold in: Claude Code. ! NOT in: OpenCode (no hooks: these agents only read the "
+                        "written rules)."], (h3, err))
         # 9.3: the window without the system's frame (Windows; asked for here with UAK_APP_FRAMELESS=1)
         apphome93 = os.path.join(WORK, "winapphome93")
         probe93 = os.path.join(WORK, "probe_93.py")

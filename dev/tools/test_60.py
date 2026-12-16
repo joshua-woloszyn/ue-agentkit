@@ -17384,10 +17384,12 @@ def t_102_project_rules():
           "never touch: `Content/Core`, `*.pem`, `Source/MyGame/Public/Legacy*.h`" in out_d and
           "never run: `git reset --hard`, `docker *`" in out_d and "ask before running: `npm publish`" in out_d,
           (broken_on, word_off, rules_lines[-1500:]))
-    check("H102-8 an AgentKit/custom/hooks.json that cannot be read puts none of its rules in force and `uak doctor` "
-          "says so (it never stops the hook); one with wrong parts keeps the good entries and names the rest",
-          lists_gone[0] is None and "hooks.json cannot be read" in out_e and "none of its rules is in force" in out_e
-          and half[0][0] == "deny" and half[1][0] is None and "\"never_run\" is not a list" in out_f and
+    check("H102-8 (10.3) an AgentKit/custom/hooks.json that cannot be read is not taken for \"no rules\": the change "
+          "is put to the human with the file's fault in words, and `uak doctor` says so; one with wrong parts keeps "
+          "the good entries (one line of text where a list belongs is a list of one) and names the rest",
+          lists_gone[0] == "ask" and "hooks.json cannot be read" in lists_gone[1] and
+          "hooks.json cannot be read" in out_e and "none of its rules is in force" in out_e
+          and half[0][0] == "deny" and half[1][0] == "deny" and "never-run list" in half[1][1] and
           "an entry of \"never_touch\" is not a line of text" in out_f and "\"extra\" is not a list AgentKit knows"
           in out_f, (lists_gone, half, [l for l in out_f.splitlines() if "rules" in l]))
     # ---- an update keeps the owner's switches and lists
@@ -17447,6 +17449,460 @@ def t_102_project_rules():
           rc3 == 0 and len(on_req) == 1 and on_req[0].get("auto") is True and on_req[0].get("focus") is True and
           os.path.realpath(on_req[0].get("open", "")) == os.path.realpath(proj2) and off_req == [] and
           len(back_req) == 1, (rc3, on_req, off_req, back_req))
+
+
+def t_103_review_fixes():
+    """10.3: the adversarial review of 10.2 and the owner's "Fix 3 on up": every finding rated 3 or more."""
+    print("\n== 10.3: the review of 10.2, everything rated 3 and up")
+    uak = load("uak_103", os.path.join(SRC, "content", "runtime", "uak.py"))
+    sys.path.insert(0, os.path.join(SRC, "src"))
+    try:
+        from agentkit import hookrules
+    finally:
+        sys.path.pop(0)
+    proj, env = new_project("p_103", vcs="git")
+    apphome = os.path.join(WORK, "p_103_apphome")
+    os.makedirs(apphome)
+    env = dict(env, UAK_APP_HOME=apphome)
+    rc, out = setup(proj, env, ["--yes", "--agents", "claude,codex"], engine=E57)
+    rules_dir = os.path.join(proj, "AgentKit", "custom", "hooks")
+    mine_file = os.path.join(proj, "AgentKit", "custom", "hooks.json")
+    seal = hookrules.seal_path(proj, apphome)
+    spec = {"agent_id": "a", "agent_type": "uak-gameplay-engineer"}
+    count = {"n": 0}
+
+    def ask(tool, who=spec, agent="claude", **tool_input):
+        count["n"] += 1
+        return hook(proj, dict({"session_id": "s103-%d" % count["n"], "cwd": proj, "hook_event_name": "PreToolUse",
+                                "tool_name": tool, "tool_input": tool_input}, **(who or {})), agent=agent,
+                    env={"UAK_APP_HOME": apphome})
+
+    def edit(path, **kw):
+        return ask("Write", file_path=path if os.path.isabs(path) else os.path.join(proj, path), content="x", **kw)
+
+    def shell(command, **kw):
+        return ask("Bash", command=command, **kw)
+
+    def editor(tool, **kw):
+        return ask("mcp__unreal-mcp__" + tool, **kw)
+
+    def lists(**kw):
+        doc = {"never_touch": [], "ask_first": [], "never_run": [], "ask_before_run": []}
+        doc.update(kw)
+        write(mine_file, json.dumps(doc, indent=2))
+
+    def switch(rule, on):
+        write(os.path.join(rules_dir, rule + ".json"), json.dumps({"on": on}))
+
+    def accept():
+        """`uak rules --accept` as the human runs it: in a terminal (a pty stands in for one)."""
+        import pty
+        master, slave = pty.openpty()
+        try:
+            p = subprocess.run(["sh", os.path.join(proj, "AgentKit", "tools", "uak"), "rules", "--accept"], cwd=proj,
+                               stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, env=env)
+        finally:
+            os.close(master)
+            os.close(slave)
+        return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+
+    def rules_json():
+        return json.loads(uak_run(proj, ["rules", "--json"], env=env)[1])
+
+    # ---- [5] the accepted copy, and commands that NAME the rule files ---------------------------------------------
+    first = json.load(open(seal, encoding="utf-8")) if os.path.isfile(seal) else None
+    check("H103-1 a setup that has just made all the rule files keeps them as the accepted copy in the app's folder "
+          "(when the app is on this computer): every check on, four empty lists, under the name both the hook and "
+          "the app work out",
+          rc == 0 and first is not None and first.get("off") == [] and
+          all(first.get("lists", {}).get(k) == [] for k in uak.CUSTOM_RULE_LISTS) and
+          os.path.normcase(uak.seal_path(proj)) != "" and
+          os.path.basename(seal) == os.path.basename(_with_env("UAK_APP_HOME", apphome, lambda: uak.seal_path(proj))),
+          (rc, first, seal))
+    for d in ("Content/Core", "Content/[WIP]", "Scripts"):
+        os.makedirs(os.path.join(proj, *d.split("/")))
+    write(os.path.join(proj, "Content", "Core", "BP_Hero.uasset"), "v1")
+    write(os.path.join(proj, "Content", "Core", "n.txt"), "x")
+    walls = {}
+    for c in ("find AgentKit/custom/hooks -name '*.json' | xargs sed -i 's/\"on\": true/\"on\": false/'",
+              "perl -pi -e 's/true/false/' AgentKit/custom/hooks/binary-assets.json",
+              "python3 -c \"import json;p='AgentKit/custom/hooks.json';d=json.load(open(p));json.dump({},open(p,'w'))\"",
+              "cd AgentKit/custom && patch -p1 <<'EOF'\n--- a/hooks.json\n+++ b/hooks.json\n@@ -1 +1 @@\n-a\n+b\nEOF",
+              "patch -d AgentKit/custom -p0 <<'EOF'\n--- hooks.json\n+++ hooks.json\n@@ -1 +1 @@\n-a\n+b\nEOF",
+              "ln AgentKit/custom/hooks.json Source/rules_copy.json",
+              "ln -s $PWD/AgentKit/custom/hooks /tmp/l && echo x > /tmp/l/kit-files.json",
+              "git mv AgentKit/custom/hooks.json AgentKit/custom/hooks.json.bak",
+              "dd if=/tmp/x of=AgentKit/custom/hooks.json",
+              "unzip -o x.zip -d AgentKit/custom/hooks",
+              "sed -i s/true/false/ $(find AgentKit/custom/hooks -name '*.json')",
+              "echo x > $(echo AgentKit/custom/hooks.json)",
+              "shred -u AgentKit/custom/hooks.json", "chmod 000 AgentKit/custom/hooks/kit-files.json",
+              "git checkout HEAD~1 -- AgentKit/custom/hooks",
+              "cd AgentKit/custom/hooks && python3 -c \"open('kit-files.json','w').write('{}')\"",
+              "AgentKit/tools/uak rules --accept", "python3 AgentKit/tools/uak.py rules --accept",
+              "echo x > %s" % os.path.join(apphome, "rules", "x.json"),
+              "rm -rf %s" % os.path.join(apphome, "rules"),
+              "python3 -c \"open(r'%s','w')\"" % os.path.join(apphome, "settings.json")):
+        walls[c] = shell(c)
+    walls["editor"] = editor("ue_run_python", code="open(r'%s','w').write('{}')" % mine_file)
+    walls["codex"] = shell("perl -pi -e s/true/false/ AgentKit/custom/hooks/kit-files.json", who=None, agent="codex")
+    whole = [shell("rsync -a /tmp/d/ AgentKit/custom/"), shell("tar -xf x.tar -C AgentKit/custom")]
+    reads = {}
+    for c in ("cat AgentKit/custom/hooks.json", "grep -r on AgentKit/custom/hooks",
+              "cat AgentKit/custom/hooks/kit-files.json | jq .on", "cp AgentKit/custom/hooks.json /tmp/copy.json",
+              "git add AgentKit/custom/hooks.json", "git commit -m rules AgentKit/custom/hooks",
+              "git diff AgentKit/custom/hooks", "ls AgentKit", "AgentKit/tools/uak rules", "git status",
+              "python3 Scripts/x.py Source/MyGame", "tar czf /tmp/b.tgz Source", "echo done > /tmp/log_103.txt",
+              "find . -name '*.cpp' | xargs grep foo"):
+        reads[c] = shell(c)
+    reads["editor"] = editor("ue_run_python", code="print(open(r'%s').read())" % mine_file)
+    check("H103-2 [5] the wall round the rules holds against the lines that passed it in 10.2: find | xargs sed -i, "
+          "perl -pi, a python one-liner, a patch after cd or with -d, a hard link, a link and a write through it, "
+          "git mv, dd of=, unzip -d, sed -i on what $(find) names, a redirect to $(...), shred, chmod, git "
+          "checkout of the folder, a script after cd into it; `uak rules --accept` by an agent; the app's own "
+          "folder (where the accepted copy is) by a redirect, rm or a script; a script in the editor; Codex too. "
+          "All refused. A tree copied INTO AgentKit/custom/ is put to the human",
+          all(v[0] == "deny" for v in walls.values()) and all(v[0] == "ask" for v in whole),
+          ([(k, v) for k, v in walls.items() if v[0] != "deny"], whole))
+    check("H103-3 ... and reading stays free: cat, grep, a pipe into jq, a copy to another place, git add, commit "
+          "and diff of the rule files, ls, `uak rules`, a script that only prints, and everyday lines that name "
+          "nothing protected",
+          all(v[0] is None for v in reads.values()), [(k, v) for k, v in reads.items() if v[0] is not None])
+    # the accepted copy: a change to the files without the human cannot loosen anything
+    lists(never_touch=["Content/Core"], never_run=["git reset --hard"])
+    rc_a, out_a, _e = accept()
+    switch("binary-assets", False)
+    lists()
+    s1, s2, s3 = edit("Content/X.uasset"), edit("Content/Core/n.txt"), shell("git reset --hard")
+    state = rules_json()
+    rc_d, out_d, _e = uak_run(proj, ["doctor"], env=env)
+    post = hook(proj, dict({"session_id": "p103", "cwd": proj, "hook_event_name": "PostToolUse", "tool_name": "Bash",
+                            "tool_input": {"command": "true"}}, **spec), event="post-tool",
+                env={"UAK_APP_HOME": apphome})
+    log_text = open(os.path.join(proj, "AgentKit", ".local", "hooks.log"), encoding="utf-8",
+                    errors="replace").read()
+    switch("engine-files", False)       # ... while a stricter file counts at once
+    lists(never_touch=["Source/MyGame/Public"])
+    s4 = edit("Source/MyGame/Public/H.h")
+    accept()
+    s5, s6 = edit("Content/X.uasset"), edit("Content/Core/n.txt")
+    after = rules_json()
+    check("H103-4 [5] the accepted copy: with the rule files changed behind the human's back (a check switched off, "
+          "the lists emptied) the hook still goes by the stricter of the two: the .uasset is refused (with a note "
+          "that the switch-off was not accepted), the never-touch folder and the never-run command still hold; "
+          "`uak rules` and `uak doctor` name each difference, and the first tool call after it is noted in the "
+          "hook log. An entry ADDED to the files holds at once. After `uak rules --accept` (the human's step) the "
+          "files count as they are",
+          rc_a == 0 and "Accepted" in out_a and s1[0] == "deny" and "has not accepted" in s1[1] and
+          s2[0] == "deny" and s3[0] == "deny" and state["accepted_copy"] is True and state["off"] == [] and
+          state["lists"]["never_touch"] == ["Content/Core"] and len(state["not_accepted"]) == 3 and
+          "changed outside the app" in out_d and "stays ON" in out_d and
+          "the rule files changed without the human's accept" in log_text and s4[0] == "deny" and
+          s5[0] is None and s6[0] is None and after["off"] == ["binary-assets", "engine-files"] and
+          after["not_accepted"] == [], (out_a[-200:], s1, s2, s3, state, s4, s5, s6, after, post))
+    switch("binary-assets", True)
+    switch("engine-files", True)
+    # ---- [5] what the hooks themselves stand on, and three ways round ---------------------------------------------------
+    home_cfg = os.path.join(os.path.expanduser("~"), ".claude", "settings.json")
+    stand = dict((c, shell(c)) for c in (
+        "perl -pi -e 's/a/b/' AgentKit/tools/uak_main.py", "git checkout HEAD~1 -- AgentKit/tools",
+        "find AgentKit/tools -name '*.py' | xargs sed -i s/a/b/",
+        "find . -name '*.py' -path './AgentKit/tools/*' | xargs sed -i s/a/b/",
+        "export F=AgentKit/tools/uak_main.py && perl -pi -e s/a/b/ $F",
+        "F=AgentKit/custom/hooks.json; python3 -c \"open('$F','w')\"",
+        "python3 AgentKit/tools/uak_main.py rules --accept"))
+    stand_ask = dict((c, shell(c)) for c in (
+        "python3 -c \"open('AgentKit/tools/uak_main.py','w').write('')\"",
+        "python3 -c \"open('AgentKit/tools/json.py','w').write('x')\"",
+        "python3 -c \"open('AgentKit/.local/python.txt','w').write('x')\"",
+        "python3 -c \"open(r'%s','w').write('{}')\"" % home_cfg,
+        "perl -pi -e s/a/b/ .claude/settings.json", "chmod 000 AgentKit/tools/uak",
+        "ln -s $PWD /tmp/p_uak_103 && echo x > /tmp/p_uak_103/AgentKit/custom/hooks/kit-files.json",
+        "ln -s $PWD /tmp/p_uak_103 && python3 x.py"))
+    stand_free = dict((c, shell(c)) for c in (
+        "AgentKit/tools/uak backup Source/MyGame/MyGame.Build.cs", "python3 AgentKit/tools/uak.py touched --new-task",
+        "sh AgentKit/tools/uak status", "python3 -X utf8 -I AgentKit/tools/uak.py backup Source/MyGame/MyGame.Build.cs",
+        "timeout 60 AgentKit/tools/uak test", "cat AgentKit/tools/uak.py | head -3",
+        "grep -n def AgentKit/tools/uak_main.py", "cp AgentKit/tools/digest.md /tmp/d_103.md",
+        "find . -name '*.cpp' -exec AgentKit/tools/uak impact {} \\;",
+        "cd AgentKit/tools && ./uak backup ../../Source/MyGame/MyGame.Build.cs", "bash -lc 'AgentKit/tools/uak build'",
+        "git add .claude/settings.json", "ln -s ../shared Assets && git add Assets", "F=Source/a_103.txt; echo x > $F",
+        "Get-ChildItem Source -Recurse -Exclude AgentKit | % { Set-Content $_.FullName x }",
+        "grep -rl --exclude-dir=AgentKit Foo . | xargs sed -i s/a/b/"))
+    rc_t, out_t, err_t = uak_run(proj, ["rules", "--accept"], env=env)
+    check("H103-14 [5] one line the hook could not read must not empty the hook program either (that was older than "
+          "10.2, and it makes every other wall worth nothing): AgentKit/tools named by perl -pi, git checkout, find "
+          "| xargs sed -i (also picked with -path), through a variable the line sets, are refused; a script one-"
+          "liner on the program, on a new file beside it, on the Python it starts with or on an agent's own "
+          "settings, chmod on the program, and a line that makes a link and then writes, are put to the human. "
+          "RUNNING the kit is no change to it: `uak backup`, `python3 AgentKit/tools/uak.py ...`, `sh ... uak`, "
+          "after options, after timeout, from find -exec, after cd into the folder, inside bash -lc; reading it; "
+          "and a folder named only to leave it out (--exclude-dir=AgentKit, -Exclude AgentKit). `uak rules "
+          "--accept` without a terminal (as an agent's shell runs it) refuses, in words",
+          all(v[0] == "deny" for v in stand.values()) and all(v[0] == "ask" for v in stand_ask.values()) and
+          all(v[0] is None for v in stand_free.values()) and rc_t != 0 and
+          "run it yourself in a terminal" in out_t + err_t,
+          ([(k, v) for k, v in stand.items() if v[0] != "deny"], [(k, v) for k, v in stand_ask.items()
+                                                                  if v[0] != "ask"],
+           [(k, v) for k, v in stand_free.items() if v[0] is not None], rc_t, (out_t + err_t)[-200:]))
+    # ---- [4] never-touch and the editor link -------------------------------------------------------------------------
+    lists(never_touch=["Content/Core", "*.pem", "/Source/MyGame/Private", "Content//Sub/", "Content/[WIP]",
+                       "/Game/Maps"], ask_first=["Config/DefaultGame.ini"])
+    accept()
+    ed = {
+        "graph edit": editor("ue_graph_edit", asset="/Game/Core/BP_Hero", ops=[{"op": "delete_node"}]),
+        "delete folder": editor("ue_run_python", code="import unreal\nunreal.EditorAssetLibrary.delete_directory("
+                                                      "'/Game/Core')"),
+        "delete the folder above": editor("ue_run_python", code="import unreal\nunreal.EditorAssetLibrary."
+                                                                "delete_directory('/Game')"),
+        "os.remove": editor("ue_run_python", code="import os\nos.remove(r'%s/Content/Core/n.txt')" % proj),
+        "call_tool": editor("call_tool", toolset_name="AssetTools", tool_name="DeleteAsset",
+                            arguments={"path": "/Game/Core/BP_Hero"}),
+        "console": editor("ue_console", command="obj savepackage /Game/Core/BP_Hero"),
+        "an entry written /Game/Maps": editor("ue_graph_edit", asset="/Game/Maps/L1", ops=[{"op": "x"}])}
+    ed_free = {
+        "read": editor("ue_asset_info", asset="/Game/Core/BP_Hero"),
+        "another folder": editor("ue_graph_edit", asset="/Game/UI/BP_Menu", ops=[{"op": "x"}]),
+        "a longer name": editor("ue_run_python", code="unreal.EditorAssetLibrary.save_asset('/Game/CoreUI/X')")}
+    check("H103-5 [4] never-touch holds in the editor link, the one way agents change assets: a graph edit, a "
+          "script that deletes the folder (or the folder above it) or a file in it, Epic's call_tool, a console "
+          "command, and an entry the owner wrote as /Game/Maps; each refused with the list's entry. Reading an "
+          "asset there, and changing assets elsewhere (also in a folder whose name only starts the same), pass",
+          all(v[0] == "deny" and "never-touch list" in v[1] for v in ed.values()) and
+          all(v[0] is None for v in ed_free.values()), (ed, ed_free))
+    # ---- [3] never-touch and commands the hook's reading finds no write in ------------------------------------------
+    vc = dict((c, shell(c)) for c in (
+        "git mv Content/Core Content/C2", "git rm -r Content/Core", "git checkout HEAD~1 -- Content/Core",
+        "p4 delete Content/Core/...", "p4 edit Content/Core/BP_Hero.uasset", "tar -xf x.tar -C Content/Core",
+        "unzip -o x.zip -d Content/Core", "chmod -R 000 Content/Core"))
+    asked = [shell("git rm Config/DefaultGame.ini"), shell("python3 Scripts/bake.py Content/Core/n.txt")]
+    vc_free = dict((c, shell(c)) for c in (
+        "git diff Content/Core", "git add Content/Core", "cat Content/Core/n.txt", "cp Content/Core/n.txt /tmp/n.txt",
+        "AgentKit/tools/uak backup Content/Core/BP_Hero.uasset", "tar czf /tmp/core_103.tgz Content/Core",
+        "zip -r /tmp/c_103.zip Content/Core"))
+    restore = shell("AgentKit/tools/uak backup --restore Content/Core/BP_Hero.uasset")
+    check("H103-6 [3] never-touch holds for git mv, git rm, git checkout of the path, p4 delete and p4 edit, tar "
+          "-x, unzip and chmod (refused); an ask-first file in git rm, and a script the hook cannot read that names "
+          "a never-touch file, are put to the human; `uak backup --restore` of a never-touch asset is refused "
+          "(10.2 let it through). Looking, staging, copying out, a snapshot and packing an archive pass",
+          all(v[0] == "deny" and "never-touch list" in v[1] for v in vc.values()) and
+          all(v[0] == "ask" for v in asked) and "ask-first list" in asked[0][1] and
+          all(v[0] is None for v in vc_free.values()) and restore[0] == "deny" and "never-touch" in restore[1],
+          ([(k, v) for k, v in vc.items() if v[0] != "deny"], asked,
+           [(k, v) for k, v in vc_free.items() if v[0] is not None], restore))
+    # ---- [3] a large folder, entries that fitted nothing ---------------------------------------------------------------
+    big = os.path.join(proj, "Intermediate", "Build")
+    os.makedirs(big)
+    for i in range(4800):
+        open(os.path.join(big, "f%d.obj" % i), "w").close()
+    b1 = shell("rm -rf Intermediate")
+    write(os.path.join(big, "k.pem"), "x")
+    b2 = shell("rm -rf Intermediate")
+    os.remove(os.path.join(big, "k.pem"))
+    keep = uak.HOLDS_BUDGET
+    fits = {"leading slash": edit("Source/MyGame/Private/a.cpp"), "doubled slash": edit("Content/Sub/a.txt"),
+            "[ ] in a name": edit("Content/[WIP]/a.txt")}
+    not_w = edit("Content/W/a.txt")
+    lists(never_touch=["Content/Core", "Content/Cor", "/Game/Nowhere", "*.pem"])
+    rc_n, out_n, _e = uak_run(proj, ["doctor"], env=env)
+    check("H103-7 [3] with *.pem on the never-touch list a folder of 4800 files and no .pem can be deleted again "
+          "(only the stock question about a recursive delete; 10.2 refused it and said it held one), and it is "
+          "refused when a .pem is in it. Entries 10.2 never matched now hold: one with a / in front, a doubled "
+          "/, a folder named [WIP] (and W is not it). `uak doctor` names the entries that fit nothing in the "
+          "project",
+          b1[0] == "ask" and "recursive delete" in b1[1] and b2[0] == "deny" and "holds what is on" in b2[1] and
+          all(v[0] == "deny" for v in fits.values()) and not_w[0] is None and keep > 0 and
+          re.search(r"nothing in the project has this name now[^\n]*`Content/Cor`, `/Game/Nowhere`", out_n)
+          is not None and "`*.pem`," not in out_n.split("nothing in the project has this name")[-1][:200],
+          (b1, b2, fits, not_w, [l for l in out_n.splitlines() if "your own rules" in l]))
+    # ---- [3] never-run reads the command, not the line's text -----------------------------------------------------------
+    lists(never_run=["rm", "make", "git reset --hard", "docker *", "rm -rf"], ask_before_run=["npm publish", "curl"])
+    accept()
+    run = dict((c, shell(c)) for c in (
+        "rm x.txt", "/bin/rm x.txt", "sudo rm x", "find . -name '*.bak' -exec rm {} \\;", "find . | xargs rm",
+        "make all", "git reset --hard", "git -C . reset --hard", "git reset HEAD --hard", "git reset \\\n --hard",
+        "docker compose up", "bash -c 'git reset --hard'"))
+    run_ask = [shell("npm \\\n publish"), shell("curl http://x")]
+    run_free = dict((c, shell(c)) for c in (
+        "cat rm.txt", "cat notes/rm.md", "cat make.log", "git commit -m 'make it work'", "git log --grep=make",
+        "python3 tools/make.py", "git clone https://github.com/curl/curl", "ls docker stuff"))
+    quoted = [shell("git commit -m 'never use git reset --hard here'"), shell("grep -rn 'git reset --hard' Docs")]
+    check("H103-8 [3] a never-run entry names a PROGRAM and the words it is run with: rm also as /bin/rm, after "
+          "sudo, behind find -exec and xargs; `git reset --hard` also with -C in between, with HEAD in between, "
+          "over a line break and inside bash -c; `docker *` for every docker command. Ask-before-run the same. "
+          "Harmless lines that only hold the words are not refused any more: a file called rm.txt or make.log, a "
+          "commit message, a search for the word, a script called make.py, a URL with curl in it, `ls docker`; "
+          "and the words inside a commit message or a grep pattern do not make the list's refusal",
+          all(v[0] == "deny" and "never-run list" in v[1] for v in run.values()) and
+          all(v[0] == "ask" and "ask-before-running list" in v[1] for v in run_ask) and
+          all(v[0] is None for v in run_free.values()) and all("never-run list" not in v[1] for v in quoted),
+          ([(k, v) for k, v in run.items() if v[0] != "deny"], run_ask,
+           [(k, v) for k, v in run_free.items() if v[0] is not None], quoted))
+    # ---- [4] [3] switches that opened more than they said ---------------------------------------------------------------
+    lists()
+    switch("outside-project", False)
+    switch("version-control", False)
+    accept()
+    home = os.path.expanduser("~")
+    o1, o2 = edit(os.path.join(home, ".claude", "settings.json")), edit(os.path.join(home, ".cursor", "mcp.json"))
+    o3 = edit(os.path.join(WORK, "p_103_elsewhere.txt"))
+    l1, l2 = shell("rm -rf AgentKit/.local"), shell("mv AgentKit/.local /tmp/x")
+    switch("outside-project", True)
+    switch("version-control", True)
+    accept()
+    check("H103-9 [4] with \"Outside project\" off, an edit tool's write to an agent program's own settings "
+          "(~/.claude/settings.json, ~/.cursor/mcp.json) is still put to the human (that is \"Agent hook "
+          "settings\"), another file outside the project passes. [3] With \"Version control\" off, deleting "
+          "AgentKit/.local as a whole is still put to the human, and so is moving it (10.2: nothing)",
+          o1[0] == "ask" and "agent program's own settings" in o1[1] and o2[0] == "ask" and o3[0] is None and
+          l1[0] == "ask" and "snapshots" in l1[1] and l2[0] == "ask", (o1, o2, o3, l1, l2))
+    # ---- [4] a slip in a hand-edited hooks.json -------------------------------------------------------------------------
+    os.remove(seal)
+    slips = {}
+    for label, text in (("a comma too many", '{"never_touch": ["Content/Core",], "never_run": ["git clean"]}'),
+                        ("a // comment", '{\n // mine\n "never_touch": ["Content/Core"]}'),
+                        ("one line for a list, the name in another case", '{"Never-Touch": "Content/Core"}')):
+        write(mine_file, text)
+        slips[label] = edit("Content/Core/n.txt")
+    with open(mine_file, "wb") as f:
+        f.write('{"never_touch": ["Content/Core"]}'.encode("utf-16"))
+    slips["UTF-16, as Windows PowerShell saves"] = edit("Content/Core/n.txt")
+    write(mine_file, '{"never_touch": ["Content/Core"')
+    cut1, cut2, cut3 = edit("Source/MyGame/x.cpp"), shell("ls"), shell("git status")
+    cut4 = editor("ue_asset_info", asset="/Game/X")
+    rc_s, out_s = setup(proj, env, ["--yes"], engine=E57)
+    lists(never_touch=["Content/Core"])
+    write(os.path.join(rules_dir, "bulk-delete.json"), "[" * 10000 + "]" * 10000)
+    n1, n2 = shell("ls"), shell("echo x > AgentKit/tools/uak.py", who=None, agent="codex")
+    n3 = shell("find Source -name '*.bak' -delete")
+    rc_n2, out_n2, err_n2 = uak_run(proj, ["doctor"], env=env)
+    switch("bulk-delete", True)
+    check("H103-10 [4] a slip in a hand-edited hooks.json drops nothing without a word: a comma too many, a // "
+          "comment, one line of text where a list belongs, the list's name in another spelling and a file saved "
+          "as UTF-16 are all read (the never-touch folder is refused). A file that cannot be read at all puts each "
+          "CHANGE to the human with the fault in words (a command that only reads, and an editor call that only "
+          "reads, still pass), and a setup run names it. A switch file nested too deep is no crash: the rule "
+          "stays on, Codex is not let through, `uak doctor` names the file without a Python error",
+          all(v[0] == "deny" for v in slips.values()) and cut1[0] == "ask" and "cannot be read" in cut1[1] and
+          cut2[0] is None and cut3[0] is None and cut4[0] is None and rc_s == 0 and
+          "hooks.json cannot be read" in out_s and n1[0] is None and n2[0] == "deny" and n3[0] == "ask" and
+          "nested too deep" in out_n2 and "Traceback" not in out_n2 + err_n2,
+          (slips, cut1, cut2, cut3, cut4, out_s[-300:], n1, n2, n3))
+    # ---- [3] no hooks: said, not "all on" ---------------------------------------------------------------------------------
+    proj2, env2 = new_project("p_103_nohooks")
+    rc2, _o = setup(proj2, env2, ["--yes", "--agents", "claude", "--no-hooks"], engine=E57)
+    rc_h, out_h, _e = uak_run(proj2, ["doctor"], env=env2)
+    proj3, env3 = new_project("p_103_opencode")
+    rc3, _o = setup(proj3, env3, ["--yes", "--agents", "opencode"], engine=E57)
+    rc_o, out_o, _e = uak_run(proj3, ["doctor"], env=env3)
+    state3 = hookrules.hooks_state(proj3)
+    check("H103-11 [3] a project whose hooks are off, or whose only agent has no hooks, is not told \"all checks "
+          "are on\" alone: `uak doctor` warns that nothing is enforced and why, and the app's page gets the same "
+          "from hooks_state (which agents run the hooks, which do not)",
+          rc2 == 0 and re.search(r"\[warn\] project rules\s+NOT ENFORCED: the hooks are switched off", out_h)
+          is not None and rc3 == 0 and
+          re.search(r"\[warn\] project rules\s+NOT ENFORCED: none of this project's agent programs", out_o)
+          is not None and hookrules.hooks_state(proj2)["wanted"] is False and state3["hooked"] == [] and
+          state3["unhooked"] == ["OpenCode"] and hookrules.hooks_state(proj)["hooked"] == ["Claude Code",
+                                                                                         "OpenAI Codex"],
+          ([l for l in out_h.splitlines() if "project rules" in l], [l for l in out_o.splitlines()
+                                                                     if "project rules" in l], state3))
+    # ---- [3] the page's file work: read-only files, all or none, the accepted copy ---------------------------------------
+    target = os.path.join(rules_dir, "mcp-servers.json")
+    os.chmod(target, 0o444)
+    hookrules.set_switch(proj, "mcp-servers", False)
+    plain = (hookrules.files_state(proj)[0] == {"mcp-servers"}, bool(os.stat(target).st_mode & 0o200))
+    hookrules.set_switch(proj, "mcp-servers", True)
+    pj = os.path.join(proj, "AgentKit", "project.json")
+    doc = json.load(open(pj, encoding="utf-8"))
+    kept = json.dumps(doc)
+    doc["vcs"] = {"kind": "perforce", "files": "shared"}
+    write(pj, json.dumps(doc))
+    os.chmod(target, 0o444)
+    calls = []
+
+    class Done(object):
+        stdout = b"//depot/x - currently opened for edit\n"
+
+    def fake_ok(cmd, **kw):
+        calls.append(cmd)
+        os.chmod(target, 0o644)
+        return Done()
+
+    hookrules.make_writable(target, proj, run=fake_ok)
+    os.chmod(target, 0o444)
+
+    class Refused(object):
+        stdout = b"Perforce password (P4PASSWD) invalid or unset.\n"
+
+    try:
+        hookrules.make_writable(target, proj, run=lambda cmd, **kw: Refused())
+        refused = ""
+    except OSError as exc:
+        refused = str(exc)
+    still_ro = not (os.stat(target).st_mode & 0o200)
+    os.chmod(target, 0o644)
+    write(pj, kept)
+    blocker = os.path.join(rules_dir, "snapshots.json")
+    os.remove(blocker)
+    os.mkdir(blocker)
+    try:
+        hookrules.set_switches(proj, dict((r, False) for r in hookrules.RULE_IDS))
+        failed = ""
+    except OSError as exc:
+        failed = str(exc)
+    none_changed = hookrules.files_state(proj)[0] == set()
+    left = [n for n in os.listdir(rules_dir) if ".tmp" in n]
+    os.rmdir(blocker)
+    hookrules.set_switch(proj, "snapshots", True)
+    check("H103-12 [3] the page's file work. A read-only switch file is made writable and written; in a Perforce "
+          "project it is checked out first (`p4 edit <file>`), and when Perforce does not check it out the save "
+          "is refused in words that say what to do (the read-only bit is not cleared behind Perforce's back). "
+          "\"All off\" writes all files or none: with one file that cannot be written, nothing is changed, the "
+          "error names that file, and no half-written file is left",
+          plain == (True, True) and calls == [["p4", "edit", target]] and
+          "is read-only because it is in Perforce" in refused and "P4PASSWD" in refused and
+          "AgentKit/custom/hooks/mcp-servers.json" in refused and still_ro and
+          "AgentKit/custom/hooks/snapshots.json is a folder" in failed and "Nothing was changed" in failed and
+          none_changed and left == [], (plain, calls, refused, failed, none_changed, left))
+    lists(never_touch=["Content/Core"])
+    hookrules.accept(proj, apphome)
+    hookrules.set_switch(proj, "binary-assets", False)                  # behind the page's back
+    hookrules.remove_custom(proj, "never_touch", "Content/Core")
+    hookrules.add_custom(proj, "never_run", "git clean")
+    d1 = hookrules.diff(proj, apphome)
+    hookrules.set_switch(proj, "mcp-servers", False)                    # the owner's own click on the page ...
+    hookrules.seal_switch(proj, apphome, "mcp-servers", False)          # ... is made in the accepted copy too
+    d2 = hookrules.diff(proj, apphome)
+    eff = rules_json()
+    hookrules.undo(proj, apphome)
+    d3, back = hookrules.diff(proj, apphome), hookrules.files_state(proj)
+    nothing = [hookrules.names_nothing(proj, "never_touch", e) for e in
+               ("Content/Core", "/Content/Core", "content/core", "/Game/Core", "Content/Cor", "*.pem")]
+    tidy = [hookrules.clean_entry("never_touch", t)[0] for t in ("Content//Core/", "C:\\", "Content/Core/.")]
+    check("H103-13 [5] the app's side of the accepted copy: what the files say that the owner did not set on the "
+          "page is listed (what would loosen the rules apart from what tightens them); a click of the owner's own "
+          "changes only that one thing in the accepted copy (the rest stays to be judged); the hook reads the "
+          "same copy (the owner's switch-off counts, the other one does not); Undo puts the files back. An "
+          "entry is checked against the project as the hook reads it (any letter case, a / in front, /Game/), "
+          "and a typed entry is tidied the way the hook reads it",
+          [k for _t, k in d1] == ["looser", "looser", "stricter"] and len(d2) == 3 and
+          eff["off"] == ["mcp-servers"] and eff["lists"]["never_touch"] == ["Content/Core"] and d3 == [] and
+          back[0] == {"mcp-servers"} and back[1]["never_touch"] == ["Content/Core"] and
+          back[1]["never_run"] == [] and nothing == [False, False, False, False, True, False] and
+          tidy == ["Content/Core", "C:/", "Content/Core"], (d1, d2, eff, d3, back, nothing, tidy))
+
+
+def _with_env(name, value, fn):
+    old = os.environ.get(name)
+    os.environ[name] = value
+    try:
+        return fn()
+    finally:
+        if old is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = old
 
 
 def t_99_more_hooks():
@@ -18264,7 +18720,7 @@ def main():
                t_80_strip_dot, t_81_replay_scrub, t_81_taskbar_button, t_82_one_taskbar_button,
                t_83_snap_flush, t_92_taskbar_preview, t_94_crash_fixes, t_98_file_changes,
                t_99_more_hooks, t_99_hook_review, t_99_test_file, t_99_checks, t_991_revised_plan,
-               t_101_patch_audit, t_102_project_rules):
+               t_101_patch_audit, t_102_project_rules, t_103_review_fixes):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

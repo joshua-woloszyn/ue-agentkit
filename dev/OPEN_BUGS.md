@@ -16,6 +16,11 @@ Keeping this file up to date (in the tree: `tree/content/kit/OPEN_BUGS.md`):
 - When nothing is open, the list is the two words "none known".
 
 ## Open bugs
+- [3] the project's rules can still be changed by a program the hook cannot read - the hook (`named_decisions`),
+  the app's folder (`rules/`) - a script file an agent wrote and then runs, or any program whose writes the hook
+  cannot see, can write the app's accepted copy of the rules or AgentKit's own program, and so loosen the rules. Since 10.3
+  nothing that changes only the project's files loosens them, every form of command the hook can read is refused,
+  and a change shows in `uak doctor` and on the page; no hook can read every program (review of 10.2)
 - [3] the overlay window was never seen on a real Windows or Mac screen - `overlay.py` - fonts, screen scaling and
   the frameless window can look or behave differently there; it was built and photographed on Linux with a virtual
   screen
@@ -53,6 +58,25 @@ Keeping this file up to date (in the tree: `tree/content/kit/OPEN_BUGS.md`):
 - [3] the 7.1 fixes for Windows were not run on Windows - `overlay.py`, `uak.py` (`window_flags`) - that no
   terminal window flashes any more, that the Minimize button puts the window into the taskbar and brings it back,
   and the tooltips with "Fade under the cursor" rest on reasoning and on Linux runs (found in 7.1)
+- [2] the Housekeeper's shell deletes skip the owner's lists - `_decide_housekeeper` - its `rm` of a file in its own
+  area (a leftover `*.agentkit-new`, a scratch file) is allowed also where a never-touch entry names it; its edit
+  tool is refused there (review of 10.2)
+- [2] with the Project rules page open, the arrow keys and Enter act on the hidden list of projects - `app.py`
+  (`ProjectList` keeps the keyboard) - another project gets picked or opened (review of 10.2)
+- [2] every click on the Project rules page builds the page again - `RulesPage.fill` - text half typed in another
+  line is lost and the keyboard leaves the line; slow with hundreds of entries (review of 10.2)
+- [2] the Project rules page does not show what the hook leaves out of a hand-edited `hooks.json` - `hookrules.py`
+  (`lists_of`) - an entry that is too long or no text is not shown and is dropped at the next Add; `uak doctor`
+  names it (review of 10.2)
+- [2] a project folder moved while its Project rules page is open - `hookrules._write` - Add makes the old folder
+  again and says "Saved" (review of 10.2)
+- [2] "Open a project's overlay by itself: off" does not hold for a project still on 10.1 - `app.py` (`_request`)
+  - its hook sends a request the app cannot tell from the owner's own; the new-user help still says "opens by
+  itself"; tabs from the last run open again at the app's start (review of 10.2)
+- [2] on Linux and macOS a switch file in another letter case (`Binary-Assets.json`) is Off on the page and on for
+  the hook - `hook_rule_states`, `read_switches` (review of 10.2)
+- [2] some tests of 10.2 call the page's functions and not its buttons, and two only look at the source text -
+  `test_90_app.py` P102-*, `test_60.py` H102-2 (review of 10.2)
 - [2] an allowed MCP entry that reaches the editor through a name only the owner's network knows is not seen -
   `uak.py` `readonly_mcp_entry_problem` (`--readonly-mcp`) - a company DNS name or a router name that leads back
   to the PC passes as a remote server. In Claude Code the hook still denies the editor's own tool names on it; in
@@ -286,6 +310,13 @@ Keeping this file up to date (in the tree: `tree/content/kit/OPEN_BUGS.md`):
   restart the editor once (found in 7.1)
 - [2] a Windows path with backslashes inside `cmd /c "..."` run from a bash tool on Mac or Linux is judged as one
   odd file name - `uak hook` - a PowerShell call is judged right since 7.1 (found in 7.1)
+- [1] entries that mean "every file" are taken on the Project rules page - `hookrules.clean_entry` - `?*`, `*/*`
+  (only `.`, `*`, `**`, `/`, `*.*` are refused) (review of 10.2)
+- [1] older texts in the docs - `QUICKSTART.md`, README "New in 9.6" - "the five agents that have hook lines", "at
+  most once a day", the More menu's old entries; a project that was updated keeps its old
+  `AgentKit/custom/README.md` (review of 10.2)
+- [1] with "Role limits" off the Housekeeper's delete of a leftover setup file is asked about - `_decide_stock`
+  (review of 10.2)
 - [1] touched-files lists sent before 6.7 are not in the overlay's history - `note_touched_list` - the log carries
   a task's list from 6.7 on; of the older ones only the newest is kept, in `touched-list.json`
 - [1] a turn that never ends can be cut in two in the overlay's history - `append_activity`

@@ -11,6 +11,7 @@ from collections import OrderedDict
 
 from agentkit import VERSION, _content, adapters as adapters_mod, detect, doctor, generate, localmode, profile, util
 from agentkit import editorlink, gui, roster as roster_mod, templating, vcs as vcs_mod, wizard
+from agentkit import hookrules, projects
 from agentkit.state import (ANSWER_TYPES, State, StateError, answers_file_problem, answers_file_unknown,
                             union_entries, valid_entry, valid_port, version_tuple)
 from agentkit.vcs import RECONCILE_HOW, Perforce, git_exclude_file
@@ -1212,6 +1213,8 @@ class Session(object):
             if not uninstall:
                 self.mark_started(answers, result.facts["vcs_files"])
             w.apply(plan)
+            if not uninstall:
+                self.seal_new_rules(plan)
             if not local:
                 self.reopen_unopened()
             if run is not None and not uninstall:
@@ -1897,10 +1900,46 @@ class Session(object):
                     util.relposix(x, self.project.dir) if os.path.isabs(x) else x for x in shown),
                    " and %d more" % more if more > 0 else "", RECONCILE_HOW)]
 
+    def seal_new_rules(self, plan):
+        """10.3: a setup that has just made ALL of the project's rule files (the 15 switches, each on, and the empty
+        lists) keeps them as the accepted copy in the app's folder, when the app is on this computer and has no copy
+        for this project yet. From then on a change to those files that the owner did not make in the app (or
+        accept with `uak rules --accept`) cannot make the rules looser. Rule files that were there before are the
+        owner's to look at first: the app keeps the copy when its Project rules page is opened."""
+        try:
+            home = projects.app_home()
+            if not os.path.isdir(home) or os.path.isfile(hookrules.seal_path(self.project.dir, home)):
+                return
+            made = set(a.path.replace("\\", "/").lower() for a in plan.actions if a.op == "create")
+            want = ["agentkit/custom/%s/%s.json" % (hookrules.RULES_DIR, r) for r in hookrules.RULE_IDS] + \
+                ["agentkit/custom/%s" % hookrules.CUSTOM_FILE]
+            if all(any(m.endswith(w) for m in made) for w in want):
+                hookrules.write_seal(self.project.dir, home, set(), {})
+        except (OSError, ValueError):
+            pass                    # (the app's folder is not writable: the page keeps the copy later)
+
+    def rule_file_notes(self):
+        """10.3: what is wrong with the project's rule files, said at every setup run (10.2 said it only in `uak
+        doctor`, while a comma too many in hooks.json had switched every list of the owner's off)."""
+        notes = []
+        try:
+            _lists, problem = hookrules.read_custom(self.project.dir)
+            if problem:
+                notes.append("Warning: " + problem + " Open it and put it right, or use the UE AgentKit app "
+                                                     "(More, Project rules).")
+            for row in hookrules.read_switches(self.project.dir) or []:
+                if row["problem"]:
+                    notes.append("Warning: AgentKit/custom/%s/%s.json: %s" % (hookrules.RULES_DIR, row["id"],
+                                                                              row["problem"]))
+        except (OSError, ValueError):
+            pass
+        return notes
+
     def finish(self, result, enabled, workspace, nested=()):
         c = self.console
         notes = ["Detected change since the last setup: " + text for text in self.redetected]
         notes += list(result.notes) + ["Warning: " + text for text in nested] + self.vcs_notes()
+        notes += self.rule_file_notes()
         notes += self.local_mode_notes(workspace, result.facts) if result.facts.get("vcs_local") else self.local_notes
         if util.ENCODING_CHANGED:
             # 6.9: such a file used to stop setup with a Python error listing

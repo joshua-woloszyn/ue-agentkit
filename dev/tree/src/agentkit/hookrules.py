@@ -10,8 +10,13 @@ The hook (content/runtime/uak.py: HOOK_RULE_IDS, hook_rule_states, custom_rules)
 is what setup (generate.py) and the app's Project rules page (app.py) use to write them. Agents change neither file:
 that wall has no switch.
 """
+import hashlib
 import json
 import os
+import re
+import stat
+import subprocess
+import time
 from collections import OrderedDict
 
 RULES_DIR = "hooks"
@@ -27,7 +32,14 @@ LISTS = (
      "npm publish"),
 )
 LIST_KEYS = tuple(row[0] for row in LISTS)
+LIST_LABELS = {"never_touch": "never touch", "ask_first": "ask first", "never_run": "never run",
+               "ask_before_run": "ask before running"}
 MAX_ENTRY = 300
+MAX_ENTRIES = 2000              # per list: what the hook reads (uak.py CUSTOM_RULES_MAX)
+SEAL_DIR = "rules"              # in the app's folder: the accepted copy of each project's rules (uak.py SEAL_DIR)
+NO_WINDOW = 0x08000000
+_COMMENT_RX = re.compile(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/', re.S)
+_TRAILING_RX = re.compile(r'("(?:\\.|[^"\\])*")|,(\s*[}\]])')
 
 # (file name without .json, what the rule enforces, why it should stay on ("" = no warning))
 RULES = (
@@ -108,8 +120,10 @@ def rule_file_text(rule_id, on=True):
     doc = OrderedDict([("on", bool(on)), ("enforces", row[1])])
     if row[2]:
         doc["keep_on"] = row[2]
-    doc["_how"] = ("Switch it in the UE AgentKit app (pick the project, More, Project rules) or change \"on\" here "
-                   "to true or false. The rule's name is this file's name. Agents cannot change this file.")
+    doc["_how"] = ("Switch it in the UE AgentKit app (pick the project, More, Project rules). By hand: change \"on\" "
+                   "here to true or false; switching a check OFF by hand counts only after you accepted it (the "
+                   "app's Project rules page, or `AgentKit/tools/uak rules --accept` in your own terminal). The "
+                   "rule's name is this file's name. Agents cannot change this file.")
     return json.dumps(doc, indent=2) + "\n"
 
 
@@ -119,27 +133,117 @@ def custom_file_text():
     doc["_how"] = ("Your own rules for agents in this project. Fill them in the UE AgentKit app (pick the project, "
                    "More, Project rules) or here. never_touch / ask_first: a folder or file from the project folder "
                    "(Content/Core), or a name with * (*.pem). never_run / ask_before_run: the words of a command "
-                   "(git reset --hard). Agents cannot change this file.")
+                   "(git reset --hard: the program first, then words it is run with). An entry you add by "
+                   "hand holds at once; one you take out by hand still holds until you accepted that (the app's "
+                   "Project rules page, or `AgentKit/tools/uak rules --accept` in your own terminal). Agents "
+                   "cannot change this file.")
     return json.dumps(doc, indent=2) + "\n"
 
 
-def _read(path):
+def loads_lenient(text):
+    """JSON as people save it by hand: // and /* */ comments and a comma after the last entry are allowed (the hook
+    reads the rule files the same way: uak.py loads_json_lenient)."""
     try:
-        with open(path, encoding="utf-8-sig") as f:
-            return json.load(f, object_pairs_hook=OrderedDict), ""
+        return json.loads(text, object_pairs_hook=OrderedDict)
+    except ValueError:
+        plain = _COMMENT_RX.sub(lambda m: m.group(1) or "", text)
+        return json.loads(_TRAILING_RX.sub(lambda m: m.group(1) or m.group(2), plain), object_pairs_hook=OrderedDict)
+
+
+def _read(path):
+    """(the file's JSON or None, why not): UTF-8 with or without a mark, UTF-16 (Windows PowerShell's `>`)."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        if data.startswith(b"\xff\xfe") or data.startswith(b"\xfe\xff"):
+            text = data.decode("utf-16", "replace")
+        else:
+            text = (data[3:] if data.startswith(b"\xef\xbb\xbf") else data).decode("utf-8", "replace")
+        return loads_lenient(text), ""
+    except RecursionError:
+        return None, "it is nested too deep to read"
     except (OSError, IOError, ValueError) as exc:
         return None, str(exc)[:120]
 
 
-def _write(path, doc):
+def _shown(path):
+    """A rule file's path as messages show it: from AgentKit/ on."""
+    norm = path.replace("\\", "/")
+    at = norm.lower().rfind("/agentkit/")
+    return norm[at + 1:] if at >= 0 else os.path.basename(norm)
+
+
+def vcs_kind(project_dir):
+    """"perforce", "git", ... as setup wrote it into AgentKit/project.json ("" when not known)."""
+    doc, _why = _read(os.path.join(project_dir, "AgentKit", "project.json"))
+    vcs = doc.get("vcs") if isinstance(doc, dict) else None
+    return str(vcs.get("kind") or "").lower() if isinstance(vcs, dict) else ""
+
+
+def read_only(path):
+    """True for an existing file that is marked read-only: Windows' attribute, or no write bit for its owner (what
+    Perforce gives the files it syncs; `os.access` alone says "writable" to an administrator)."""
+    try:
+        return not (os.stat(path).st_mode & stat.S_IWUSR) or not os.access(path, os.W_OK)
+    except OSError:
+        return False
+
+
+def make_writable(path, project_dir=None, run=None):
+    """10.3: an existing read-only rule file before it is written. In a Perforce project (the files are read-only
+    until they are checked out): `p4 edit`, so the change is in a changelist and reaches the team; when that does
+    not check it out, an OSError that says what to do (the read-only bit is NOT cleared by hand there: Perforce
+    would not know of the change). Anywhere else the read-only bit is cleared."""
+    if not os.path.exists(path) or not read_only(path):
+        return
+    if project_dir and vcs_kind(project_dir) == "perforce":
+        said = ""
+        try:
+            kw = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "stdin": subprocess.DEVNULL,
+                  "cwd": project_dir, "timeout": 30}
+            if os.name == "nt":
+                kw["creationflags"] = NO_WINDOW
+            p = (run or subprocess.run)(["p4", "edit", path], **kw)
+            said = (p.stdout or b"").decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
+            said = said[0][:160]
+        except (OSError, subprocess.SubprocessError) as exc:
+            said = "p4 could not be run: %s" % str(exc)[:120]
+        if not read_only(path):
+            return
+        raise OSError("%s is read-only because it is in Perforce, and `p4 edit` did not check it out (%s). Check "
+                      "it out in Perforce (p4 edit), then click again" % (_shown(path), said or "no answer"))
+    os.chmod(path, os.stat(path).st_mode | stat.S_IWRITE)
+
+
+def _write(path, doc, project_dir=None):
+    """Write a rule file: beside it first, then in its place. 10.3: a read-only file is checked out or made
+    writable (make_writable); Windows saying "in use" (a hook reading it, a virus scanner) is tried again a few
+    times; whatever fails, the half-written file beside it is taken away and the error names the rule file."""
     folder = os.path.dirname(path)
     if not os.path.isdir(folder):
         os.makedirs(folder)
+    if os.path.isdir(path):
+        raise OSError("%s is a folder, not a file" % _shown(path))
+    make_writable(path, project_dir)
     tmp = "%s.tmp%d" % (path, os.getpid())
-    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        json.dump(doc, f, indent=2)
-        f.write("\n")
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(doc, f, indent=2)
+            f.write("\n")
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.1)
+    except OSError as exc:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise OSError("%s could not be written (%s)" % (_shown(path), exc.strerror or str(exc)[:120]))
 
 
 def rules_dir(project_dir):
@@ -204,7 +308,61 @@ def set_switch(project_dir, rule_id, on):
         doc = json.loads(rule_file_text(rule_id, on), object_pairs_hook=OrderedDict) if rule_id in RULE_IDS \
             else OrderedDict()
     doc["on"] = bool(on)
-    _write(path, doc)
+    _write(path, doc, project_dir)
+
+
+def set_switches(project_dir, changes):
+    """Several switches at once ({rule id: on}), all or none (10.3: "All off..." left some checks off and some on
+    when one file could not be written). Raises OSError / ValueError with nothing changed."""
+    folder = rules_dir(project_dir)
+    done = []
+    try:
+        for rule_id in sorted(changes):
+            path = os.path.join(folder, rule_id + ".json")
+            old = None
+            if os.path.isfile(path):
+                with open(path, "rb") as f:
+                    old = f.read()
+            set_switch(project_dir, rule_id, changes[rule_id])
+            done.append((path, old))
+    except (OSError, ValueError) as exc:
+        for path, old in reversed(done):
+            try:
+                if old is None:
+                    os.remove(path)
+                else:
+                    with open(path, "wb") as f:
+                        f.write(old)
+            except OSError:
+                pass
+        raise OSError("%s. Nothing was changed" % str(exc).rstrip("."))
+
+
+def _list_key(raw):
+    """A list's name as the hook reads it: no letter case, - or a blank for _ ("Never-Touch")."""
+    key = str(raw).strip().lower().replace("-", "_").replace(" ", "_")
+    return key if key in LIST_KEYS else ""
+
+
+def lists_of(doc):
+    """{list: [entries]} of a parsed hooks.json, as the hook reads it (uak.py _custom_lists): a list's name in any
+    letter case, one line of text for a list of one, entries that are no line of text left out, MAX_ENTRIES."""
+    out = OrderedDict((key, []) for key in LIST_KEYS)
+    if not isinstance(doc, dict):
+        return out
+    for raw, value in doc.items():
+        key = _list_key(raw)
+        if not key:
+            continue
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, list):
+            continue
+        for item in value[:MAX_ENTRIES]:
+            text = item.strip() if isinstance(item, str) else ""
+            if text and len(text) <= MAX_ENTRY and "\n" not in text and text not in out[key]:
+                out[key].append(text)
+    return out
 
 
 def read_custom(project_dir):
@@ -215,25 +373,27 @@ def read_custom(project_dir):
         return out, ""
     doc, why = _read(path)
     if not isinstance(doc, dict):
-        return out, "AgentKit/custom/%s cannot be read (%s). None of its rules is in force." % (
-            CUSTOM_FILE, why or "it is not a JSON object")
-    for key in LIST_KEYS:
-        value = doc.get(key)
-        if isinstance(value, list):
-            for item in value:
-                if isinstance(item, str) and item.strip() and item.strip() not in out[key]:
-                    out[key].append(item.strip())
-    return out, ""
+        return out, ("AgentKit/custom/%s cannot be read (%s). Until it is put right, none of its rules is in force "
+                     "and every change an agent makes is put to you." % (CUSTOM_FILE, why or "it is not a JSON object"))
+    return lists_of(doc), ""
 
 
 def clean_entry(key, text):
     """(entry, "") or ("", why not) for a line typed on the page."""
     entry = " ".join(str(text).split()) if key in ("never_run", "ask_before_run") else str(text).strip()
     if key in ("never_touch", "ask_first"):
-        entry = entry.strip("\"'").replace("\\", "/")
+        entry = entry.strip("\"'").strip().replace("\\", "/")
+        unc = entry.startswith("//")
+        entry = re.sub(r"/{2,}", "/", entry)        # 10.3: Content//Core named nothing
+        if unc:
+            entry = "/" + entry
         while entry.startswith("./"):
             entry = entry[2:]
-        if len(entry) > 1:
+        while entry.endswith("/."):
+            entry = entry[:-2]
+        if re.match(r"^[A-Za-z]:/?$", entry):
+            entry = entry[:2] + "/"                 # a whole drive stays a drive (C:/), 10.2 stored "C:"
+        elif len(entry) > 1:
             entry = entry.rstrip("/") or entry
     if not entry:
         return "", "Type something first."
@@ -250,18 +410,207 @@ def _change_custom(project_dir, key, change):
     path = custom_path(project_dir)
     doc, why = _read(path) if os.path.isfile(path) else (None, "")
     if os.path.isfile(path) and not isinstance(doc, dict):
-        raise ValueError("AgentKit/custom/%s cannot be read (%s). Put the file right (or delete it) first."
+        raise ValueError("AgentKit/custom/%s cannot be read (%s). Put the file right (or delete it) first"
                          % (CUSTOM_FILE, why or "it is not a JSON object"))
     if not isinstance(doc, dict):
         doc = json.loads(custom_file_text(), object_pairs_hook=OrderedDict)
-    entries = [x for x in doc.get(key, []) if isinstance(x, str)] if isinstance(doc.get(key), list) else []
+    entries = lists_of(doc)[key]
+    for raw in [k for k in doc if _list_key(k) == key and k != key]:
+        del doc[raw]                # the same list under another spelling: one list, under its own name
     doc[key] = change(entries)
-    _write(path, doc)
+    _write(path, doc, project_dir)
 
 
 def add_custom(project_dir, key, entry):
-    _change_custom(project_dir, key, lambda entries: entries if entry in entries else entries + [entry])
+    def add(entries):
+        if entry in entries:
+            return entries
+        if len(entries) >= MAX_ENTRIES:
+            raise ValueError("This list is full (%d entries): the hook reads no more" % MAX_ENTRIES)
+        return entries + [entry]
+    _change_custom(project_dir, key, add)
 
 
 def remove_custom(project_dir, key, entry):
     _change_custom(project_dir, key, lambda entries: [x for x in entries if x.strip() != entry])
+
+
+def set_custom(project_dir, lists):
+    """Write the four lists as given (undoing a change made outside the app), keeping the file's other keys."""
+    path = custom_path(project_dir)
+    doc, _why = _read(path) if os.path.isfile(path) else (None, "")
+    if not isinstance(doc, dict):
+        doc = json.loads(custom_file_text(), object_pairs_hook=OrderedDict)
+    for raw in [k for k in doc if _list_key(k)]:
+        del doc[raw]
+    fresh = OrderedDict((key, list(lists.get(key) or [])) for key in LIST_KEYS)
+    fresh.update(doc)
+    _write(path, fresh, project_dir)
+
+
+# ---- entries that name nothing -----------------------------------------------------------------------------------------
+def _exists_any_case(root, rel):
+    here = root
+    for part in [x for x in rel.split("/") if x]:
+        try:
+            match = next((n for n in os.listdir(here) if n.lower() == part.lower()), None)
+        except OSError:
+            return False
+        if match is None:
+            return False
+        here = os.path.join(here, match)
+    return True
+
+
+def names_nothing(project_dir, key, entry):
+    """True for a never-touch / ask-first entry without * or ? that names no file or folder that exists now (read
+    as the hook reads it: /Game/X is Content/X; an entry with a / in front counts from the project folder too)."""
+    if key not in ("never_touch", "ask_first") or re.search(r"[*?]", entry):
+        return False
+    p = entry.replace("\\", "/")
+    if p.startswith("~"):
+        p = os.path.expanduser(p).replace("\\", "/")
+    if re.match(r"^/game(?:/|$)", p, re.I):
+        return not _exists_any_case(project_dir, "Content" + p[5:])
+    if re.match(r"^[A-Za-z]:/", p) or p.startswith("//"):
+        return not os.path.lexists(p)
+    if p.startswith("/"):
+        return not (os.path.lexists(p) or _exists_any_case(project_dir, p.strip("/")))
+    return not _exists_any_case(project_dir, p)
+
+
+# ---- do the project's agents run the hooks at all ----------------------------------------------------------------------
+def hooks_state(project_dir):
+    """{"wanted": the owner has the hooks on, "hooked": [names of the project's agents that run AgentKit's hooks],
+    "unhooked": [names of those that have none]} from AgentKit/project.json. 10.3: the page said "All 15 are on" and
+    "Saved" in a project where nothing calls the hook."""
+    from agentkit import adapters
+    doc, _why = _read(os.path.join(project_dir, "AgentKit", "project.json"))
+    answers = doc.get("answers") if isinstance(doc, dict) and isinstance(doc.get("answers"), dict) else {}
+    ids = [str(a) for a in answers.get("agents") or [] if isinstance(a, str)]
+    specs = dict((a["id"], a) for a in adapters.BUILTIN)
+    hooked = [specs[i]["name"] for i in ids if i in specs and specs[i].get("hooks")]
+    unhooked = [specs[i]["name"] if i in specs else i for i in ids if i not in specs or not specs[i].get("hooks")]
+    return {"wanted": answers.get("hooks") is not False, "hooked": hooked, "unhooked": unhooked,
+            "known": isinstance(doc, dict)}
+
+
+# ---- 10.3: the accepted copy of a project's rules, in the app's folder ---------------------------------------------------
+def seal_path(project_dir, home):
+    """The accepted copy's file for a project folder (uak.py seal_path works out the same name)."""
+    full = os.path.normcase(os.path.realpath(project_dir))
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(full))[:40] or "project"
+    tag = hashlib.sha256(full.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+    return os.path.join(home, SEAL_DIR, "%s-%s.json" % (name, tag))
+
+
+def files_state(project_dir):
+    """(set of rule ids the switch files have off, the lists of hooks.json, why hooks.json cannot be read or "")."""
+    off = set()
+    for row in read_switches(project_dir) or []:
+        if row["known"] and not row["on"]:
+            off.add(row["id"])
+    lists, problem = read_custom(project_dir)
+    return off, lists, problem
+
+
+def read_seal(project_dir, home):
+    """The accepted copy {"off": set, "lists": {...}}, or None when there is none. One that cannot be read counts as
+    everything on and no list of its own (as the hook takes it)."""
+    path = seal_path(project_dir, home)
+    if not os.path.isfile(path):
+        return None
+    doc, _why = _read(path)
+    if not isinstance(doc, dict):
+        return {"off": set(), "lists": OrderedDict((key, []) for key in LIST_KEYS)}
+    off = doc.get("off") if isinstance(doc.get("off"), list) else []
+    return {"off": set(str(x) for x in off if isinstance(x, str)), "lists": lists_of(doc.get("lists"))}
+
+
+def write_seal(project_dir, home, off, lists):
+    doc = OrderedDict([("v", 1), ("project", project_dir), ("t", time.strftime("%Y-%m-%dT%H:%M:%S")),
+                       ("off", sorted(r for r in off if r in RULE_IDS)),
+                       ("lists", OrderedDict((key, list(lists.get(key) or [])) for key in LIST_KEYS))])
+    _write(seal_path(project_dir, home), doc)
+
+
+def accept(project_dir, home):
+    """The rule files as they are now become the accepted copy."""
+    off, lists, problem = files_state(project_dir)
+    if problem:
+        raise ValueError(problem.rstrip("."))
+    write_seal(project_dir, home, off, lists)
+
+
+def seal_missing(project_dir, home):
+    """Keep an accepted copy when there is none yet and the project has rule files (the first time the owner sees
+    them on the page, or right after setup). True when one was made."""
+    if os.path.isfile(seal_path(project_dir, home)) or not os.path.isdir(rules_dir(project_dir)):
+        return False
+    try:
+        accept(project_dir, home)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def seal_switch(project_dir, home, rule_id, on):
+    """The same click in the accepted copy (only this switch: what else differs stays for the owner to judge)."""
+    seal = read_seal(project_dir, home)
+    if seal is None:
+        return accept(project_dir, home)
+    (seal["off"].discard if on else seal["off"].add)(rule_id)
+    write_seal(project_dir, home, seal["off"], seal["lists"])
+
+
+def seal_entry(project_dir, home, key, entry, there):
+    seal = read_seal(project_dir, home)
+    if seal is None:
+        return accept(project_dir, home)
+    entries = [x for x in seal["lists"][key] if x != entry]
+    seal["lists"][key] = entries + [entry] if there else entries
+    write_seal(project_dir, home, seal["off"], seal["lists"])
+
+
+def diff(project_dir, home):
+    """What the files say that the accepted copy does not: [(words for the page, kind)], kind "looser" (it does NOT
+    count until accepted) or "stricter" (it counts already). [] when they agree or there is no accepted copy."""
+    seal = read_seal(project_dir, home)
+    if seal is None:
+        return []
+    off, lists, problem = files_state(project_dir)
+    out = []
+    for rule_id in RULE_IDS:
+        if rule_id in off and rule_id not in seal["off"]:
+            out.append(("%s was switched off. It stays ON until you accept." % rule_name(rule_id), "looser"))
+        elif rule_id in seal["off"] and rule_id not in off:
+            out.append(("%s was switched on (you had it off). It is on." % rule_name(rule_id), "stricter"))
+    if problem:
+        out.append(("AgentKit/custom/%s cannot be read. Your accepted lists still hold." % CUSTOM_FILE, "looser"))
+        return out
+    for key in LIST_KEYS:
+        for entry in seal["lists"][key]:
+            if entry not in lists[key]:
+                out.append(("%s was taken off the %s list. It still holds until you accept." % (
+                    entry, LIST_LABELS[key]), "looser"))
+        for entry in lists[key]:
+            if entry not in seal["lists"][key]:
+                out.append(("%s was added to the %s list. It holds." % (entry, LIST_LABELS[key]), "stricter"))
+    return out
+
+
+def undo(project_dir, home):
+    """Put the rule files back to the accepted copy."""
+    seal = read_seal(project_dir, home)
+    if seal is None:
+        return
+    off, lists, problem = files_state(project_dir)
+    changes = dict((r, r not in seal["off"]) for r in RULE_IDS if (r in off) != (r in seal["off"]))
+    if changes:
+        set_switches(project_dir, changes)
+    if problem or any(lists[key] != seal["lists"][key] for key in LIST_KEYS):
+        if problem:
+            path = custom_path(project_dir)
+            make_writable(path, project_dir)
+            os.replace(path, path + ".unreadable")      # kept beside it: what was in it is the owner's to look at
+        set_custom(project_dir, seal["lists"])
