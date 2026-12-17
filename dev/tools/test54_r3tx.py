@@ -404,9 +404,139 @@ def t_p4_submit_format():
           (spec_named, spec_blank))
 
 
+def t_vcs_and_plan_formats():
+    forbid = re.compile(r"\b(agent|agents|agentkit|uak|director|human|owner|claude|codex|cursor|antigravity)\b", re.I)
+
+    # ---- git commit & PR descriptions ----
+    git_rule = src("rules", "vcs-git.md")
+    g_ess, g_det = git_rule.split("<!-- details -->", 1)
+    check("git format: vcs-git description mentions commit/PR descriptions",
+          "commit/PR descriptions" in git_rule.splitlines()[3], git_rule.splitlines()[:6])
+    check("git format: Essentials summarizes format and no-agent/no-user/no-attribution rule",
+          "`What:`" in g_ess and "`How verified:`" in g_ess and "plain `- ` dashes" in g_ess
+          and "never mention agents, AgentKit, roles, the user or AI attribution footers" in g_ess, g_ess)
+    check("git format: Details defines Commit description and Pull request description with local commit file",
+          "### Commit description" in g_det and "### Pull request description" in g_det
+          and "git commit -F {{ paths.agentkit }}.local/commit.txt" in g_det
+          and "Co-Authored-By:" in g_det and "Never run `git commit` or `git push` without explicit confirmation" in g_det,
+          g_det[:1500])
+    g_commit_sec = g_det.split("### Commit description", 1)[1].split("\n### ", 1)[0]
+    g_pr_sec = g_det.split("### Pull request description", 1)[1].split("\n### ", 1)[0]
+    g_ex = (re.search(r"```text\n(.*?)\n```", g_commit_sec, re.S) or [None, ""])[1]
+    g_pr = (re.search(r"```markdown\n(.*?)\n```", g_pr_sec, re.S) or [None, ""])[1]
+    check("git format: commit example has subject, blank line, What:, How verified:, plain dashes, no agent/owner/attribution",
+          bool(g_ex) and "\n\nWhat:\n  - " in g_ex and "\nHow verified:\n  - " in g_ex and "•" not in g_ex
+          and not forbid.search(g_ex) and "as requested" not in g_ex.lower() and "co-authored-by" not in g_ex.lower(),
+          g_ex)
+    check("git format: PR example has Summary, What, How verified, Notes for reviewers, no agent/owner/attribution",
+          bool(g_pr) and "## Summary\n" in g_pr and "\n## What\n- " in g_pr and "\n## How verified\n- " in g_pr
+          and "\n## Notes for reviewers\n- " in g_pr and not forbid.search(g_pr)
+          and "as requested" not in g_pr.lower() and "co-authored-by" not in g_pr.lower(), g_pr)
+
+    outs_git = _build(["claude"], link="bridge", vcs="git")
+    rg_rule = outs_git.get("AgentKit/rules/vcs-git.md", "")
+    rg_dir = outs_git.get("AgentKit/roles/director.md", "")
+    rg_dig = outs_git.get("AgentKit/tools/digest.md", "")
+    rg_guide = outs_git.get("AGENTS.md", "")
+    check("git format: rendered vcs-git, director and digest carry commit/PR format and no leftover templates",
+          "### Commit description" in rg_rule and "AgentKit/.local/commit.txt" in rg_rule
+          and "Commit description and Pull request description formats in `AgentKit/rules/vcs-git.md`" in rg_dir
+          and "Format commit messages and pull request descriptions per `AgentKit/rules/vcs-git.md`" in rg_dig
+          and all("{{" not in t and "{%" not in t for t in (rg_rule, rg_dir, rg_dig)))
+    check("git format: git AGENTS.md stays within ROOT_BUDGET with expanded specialists",
+          len(rg_guide.encode("utf-8")) <= 11700 and "- `uak-gameplay-engineer`: " in rg_guide,
+          len(rg_guide.encode("utf-8")))
+
+    # ---- Plastic SCM checkin comments ----
+    pl_rule = src("rules", "vcs-plastic.md")
+    p_ess, p_det = pl_rule.split("<!-- details -->", 1)
+    check("plastic format: vcs-plastic description mentions checkin comments",
+          "checkin comments" in pl_rule.splitlines()[3], pl_rule.splitlines()[:6])
+    check("plastic format: Essentials summarizes Checkin description format and no-agent/no-user rule",
+          "Checkin description format below" in p_ess and "`What:`" in p_ess and "`How verified:`" in p_ess
+          and "plain `- ` dashes" in p_ess and "never mention agents, AgentKit, roles or the user" in p_ess, p_ess)
+    check("plastic format: Details defines Checkin description with -commentsfile and cm mergerequest",
+          "### Checkin description" in p_det
+          and "cm checkin <paths> -commentsfile={{ paths.agentkit }}.local/checkin.txt" in p_det
+          and "cm mergerequest" in p_det
+          and "Never run `cm checkin` without explicit confirmation" in p_det, p_det[:1500])
+    p_sec = p_det.split("### Checkin description", 1)[1].split("\n### ", 1)[0]
+    p_ex = (re.search(r"```text\n(.*?)\n```", p_sec, re.S) or [None, ""])[1]
+    check("plastic format: checkin example has summary, What:, How verified:, plain dashes, no agent/owner mentions",
+          bool(p_ex) and "\nWhat:\n  - " in p_ex and "\nHow verified:\n  - " in p_ex and "•" not in p_ex
+          and not forbid.search(p_ex) and "as requested" not in p_ex.lower(), p_ex)
+
+    outs_pl = _build(["claude"], link="bridge", vcs="plastic")
+    rp_rule = outs_pl.get("AgentKit/rules/vcs-plastic.md", "")
+    rp_dir = outs_pl.get("AgentKit/roles/director.md", "")
+    rp_dig = outs_pl.get("AgentKit/tools/digest.md", "")
+    rp_guide = outs_pl.get("AGENTS.md", "")
+    check("plastic format: rendered vcs-plastic, director and digest carry Checkin description format",
+          "### Checkin description" in rp_rule and "AgentKit/.local/checkin.txt" in rp_rule
+          and "Checkin description format in `AgentKit/rules/vcs-plastic.md`" in rp_dir
+          and "Format checkin comments and merge requests per `AgentKit/rules/vcs-plastic.md`" in rp_dig
+          and all("{{" not in t and "{%" not in t for t in (rp_rule, rp_dir, rp_dig)))
+    check("plastic format: Plastic AGENTS.md stays within ROOT_BUDGET with expanded specialists",
+          len(rp_guide.encode("utf-8")) <= 11700 and "- `uak-gameplay-engineer`: " in rp_guide,
+          len(rp_guide.encode("utf-8")))
+
+    outs_none = _build(["claude"], link="bridge", vcs="none")
+    check("vcs formats: no-VCS director and digest omit git and Plastic format lines",
+          "Commit description" not in outs_none.get("AgentKit/roles/director.md", "")
+          and "Checkin description" not in outs_none.get("AgentKit/roles/director.md", "")
+          and "commit messages" not in outs_none.get("AgentKit/tools/digest.md", "")
+          and "checkin comments" not in outs_none.get("AgentKit/tools/digest.md", ""))
+
+    # ---- Plan format (director.md + reporting.md + live uak.py parser) ----
+    d_src = src("roles", "director.md")
+    rep_src = src("rules", "reporting.md")
+    check("plan format: director.md defines Plan format with exact overlay-compatible headings",
+          "## Plan format (for the human's approval)" in d_src
+          and all(h in d_src for h in ("# Plan:", "## Goal", "## Steps", "## Affected (not changed)",
+                                       "## Verification", "## Risks and decisions", "## Revision notes")),
+          d_src[:2000])
+    check("plan format: reporting.md references Plan format in details without bloating Essentials",
+          "fixed Plan format from `{{ paths.agentkit }}roles/director.md`" in rep_src.split("<!-- details -->", 1)[1]
+          and "## Revision notes" in rep_src.split("<!-- details -->", 1)[1])
+    check("plan format: rendered director and reporting carry Plan format with no leftover templates",
+          "## Plan format (for the human's approval)" in rg_dir
+          and "fixed Plan format from `AgentKit/roles/director.md`" in outs_git.get("AgentKit/rules/reporting.md", ""))
+
+    uak_mod = load("uak_plan_format_test", UAK)
+    sample_plan = (
+        "# Plan: Player key rebinding\n\n"
+        "## Goal\n"
+        "Let players rebind keyboard and mouse controls in both menus.\n\n"
+        "## Steps\n"
+        "1. `gameplay-engineer`: Add keybind library - `Source/MyGame/Public/KeybindLib.h` (new), "
+        "`Source/MyGame/Private/KeybindLib.cpp` (new).\n"
+        "2. `build-tools-engineer`: Enable Enhanced Input user settings - `Config/DefaultInput.ini`.\n"
+        "3. `code-reviewer`: Independent read-only review before the final gate.\n\n"
+        "## Affected (not changed)\n"
+        "- `/Game/UI/WBP_HUD` - references keybind library; compile at the gate.\n\n"
+        "## Verification\n"
+        "- 1. Run full build and MyGame.Keybinds.* tests.\n\n"
+        "## Risks and decisions\n"
+        "- Editor must be closed before building the new UCLASS.\n\n"
+        "## Revision notes\n"
+        "- Moved HUD hint update to step 2.\n"
+    )
+    steps = uak_mod.plan_steps(sample_plan, "/proj")
+    report = uak_mod.plan_to_report(sample_plan, "/proj", "Player key rebinding")
+    check("plan format: uak.py plan_steps extracts only the numbered steps under ## Steps",
+          len(steps) == 3 and "gameplay-engineer" in steps[0] and "build-tools-engineer" in steps[1]
+          and "code-reviewer" in steps[2]
+          and not any("Revision" in s or "HUD hint" in s or "Editor must be closed" in s or "Run full build" in s
+                      for s in steps), steps)
+    check("plan format: uak.py plan_to_report marks (new) as will create, edits as will edit, and routes Affected",
+          "will create | Source/MyGame/Public/KeybindLib.h" in report
+          and "will edit | Config/DefaultInput.ini" in report
+          and "Affected (not changed, checked)\nchecked | /Game/UI/WBP_HUD" in report, report)
+
+
 def main():
     for t in (t_skill, t_director, t_reviewer, t_lists, t_rendered, t_runtime_labels, t_forms, t_docs,
-              t_p4_submit_format):
+              t_p4_submit_format, t_vcs_and_plan_formats):
         try:
             t()
         except Exception:  # noqa: BLE001

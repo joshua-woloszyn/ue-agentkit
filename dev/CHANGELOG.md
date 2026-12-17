@@ -2,6 +2,20 @@
 
 Versioning rule (see `MAINTAINING.md`): every merge to `main` bumps the version by `+0.01` with two decimal places (`10.4` -> `10.41` -> ... -> `10.49` -> `10.50` -> `10.51`; `11.00` -> `11.01`), or more when the owner asks. Versions are ordered as decimal numbers. Larger minor bumps need `--owner-approved-bump` and major bumps (`X.00`) need `--owner-approved-major` (without approval, `X.99` steps to `X.991`).
 
+## 10.42
+
+Standardizes the formats for git commits and pull requests, Plastic SCM / Unity Version Control checkins, and approval plans (matching the Perforce submission format from 10.41 and `uak.py`'s overlay plan parser).
+
+What generated projects get that differs from 10.41: updated `AgentKit/rules/vcs-git.md` (git projects), `AgentKit/rules/vcs-plastic.md` (Plastic projects), `AgentKit/roles/director.md` (and Director adapter files), `AgentKit/rules/reporting.md`, `AgentKit/tools/digest.md`, `AGENTS.md` (git/Plastic Essentials line), and 10.42 version strings. Neither plugin's code changed: no rebuild is needed after this update. What an existing project must do: click "Update AgentKit to 10.42" in the app (or run the new setup file once).
+
+### Added
+- **Git commit and pull request formats (`rules/vcs-git.md`, `roles/director.md`, `tools/digest.md`):** standardized plain, team-facing commit messages (imperative subject line, blank line, `What:` bullets, `How verified:` bullets, saved via `AgentKit/.local/commit.txt`) and pull request descriptions (`## Summary`, `## What`, `## How verified`, optional `## Notes for reviewers`), with no AI, agent, AgentKit, role, user, or `Co-Authored-By:` attribution lines.
+- **Plastic SCM checkin and merge request format (`rules/vcs-plastic.md`, `roles/director.md`, `tools/digest.md`):** standardized plain, team-facing checkin comments and merge request descriptions matching Perforce (summary line, `What:` bullets, `How verified:` bullets, plain ASCII `- ` dashes, saved via `AgentKit/.local/checkin.txt` for `-commentsfile=`), with no AI, agent, AgentKit, role, or user mentions.
+- **Plan format for approval (`roles/director.md`, `rules/reporting.md`):** fixed Markdown template (`# Plan:`, `## Goal`, `## Steps`, `## Affected (not changed)`, `## Verification`, optional `## Risks and decisions`, and `## Revision notes` for revisions) aligned with `uak.py`'s `plan_steps()` and `plan_to_report()` overlay parsers, verified by `t_vcs_and_plan_formats` in `tools/test54_r3tx.py`.
+
+### Still open
+See `OPEN_BUGS.md`.
+
 ## 10.41
 
 Merges the full `dev/` audit pass (fixing every rating 5, 4, and 3 issue across runtime, setup, plugins, installer, tools, and docs), adds the Perforce submission description formatting rule, and adopts the standing `+0.01` per-merge two-decimal versioning rule.

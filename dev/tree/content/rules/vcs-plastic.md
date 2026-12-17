@@ -1,7 +1,7 @@
 ---
 id: vcs-plastic
 title: Plastic SCM (Unity Version Control)
-description: "Read before modifying, adding, moving or checking in files in this Plastic/Unity Version Control workspace: cm commands, locks, ignore rules and branches."
+description: "Read before modifying, adding, moving, writing checkin comments or checking in files in this Plastic/Unity Version Control workspace: cm commands, locks, ignore rules, checkin comment format and branches."
 requires: [plastic]
 placement: root
 all_roles: true
@@ -14,7 +14,7 @@ applies_to: ["**"]
 - Never `cm checkin` (`cm ci`), `cm switch`, `cm update` or delete files without the human's confirmation; updating while the editor is open swaps assets under it.
 - Never `cm undo` changes you did not make in this task.
 - Ignore rules live in `ignore.conf` at the workspace root: `Binaries`, `Intermediate`, `Saved`, `DerivedDataCache`, `.vs`, `*.sln`. Never add generated folders.
-- Checkin comments (`-c="..."`): `[Area] Summary` + why + how verified.
+- Checkin comments and merge request descriptions follow the Checkin description format below (brief summary, `What:` bullets, `How verified:` bullets, plain `- ` dashes) and never mention agents, AgentKit, roles or the user.
 
 <!-- details -->
 ## Details
@@ -26,7 +26,35 @@ applies_to: ["**"]
 2. `cm co <asset>` for lockable files before saving them; plain text files can be edited directly and show up as changed.
 3. `cm add` new files; `cm status --added --changed` to review.
 4. `cm diff <file>` for text changes; binaries are described by asset path and change.
-5. Hand over: list the pending changes for the human to check in (or check in only when explicitly asked).
+5. Write the checkin comment to `{{ paths.agentkit }}.local/checkin.txt` in the Checkin description format below and hand over the pending changes for the human to check in (or check in only when explicitly asked, with `cm checkin <paths> -commentsfile={{ paths.agentkit }}.local/checkin.txt`).
+
+### Checkin description
+Use this format whenever you write a Plastic SCM checkin comment (for the human to check in, or when running `cm checkin` with their confirmation) or a merge request description (`cm mergerequest`). Never run `cm checkin` without explicit confirmation (`agent-safety`).
+
+Structure (plain text, `- ` dashes, indented under each heading):
+1. **Summary line:** one brief sentence stating what changed overall.
+2. **`What:`** followed by one brief indented `- ` bullet per step or area changed (name the concrete config, C++, data, UI or asset changes).
+3. **`How verified:`** followed by indented `- ` bullets listing only the checks actually run and their real results (builds, automated tests with pass counts, Blueprint compiles, play checks, code review outcomes).
+
+Voice and exclusions:
+- Write as plain, team-facing change notes. Never mention the agent, AI, model, AgentKit, `uak`, hooks, subagents, briefs, specialist role names (`gameplay-engineer`, `code-reviewer`, etc.) or `Director`.
+- Never mention the user, owner, human, "as requested", or first/second-person pronouns (`I`, `we`, `you`).
+- Use plain ASCII `- ` dashes and save multi-line comments to `{{ paths.agentkit }}.local/checkin.txt` with your file tool (`cm checkin <paths> -commentsfile={{ paths.agentkit }}.local/checkin.txt`) rather than inline `-c="..."` quoting.
+
+Example:
+```text
+Player key rebinding (keyboard and mouse) with Enhanced Input user settings.
+What:
+  - Config: Enhanced Input user settings on, IMC_Gameplay and IMC_UI registered (DefaultInput.ini); EnhancedInput added as a private module dependency (MyGame.Build.cs).
+  - C++: UMyKeybindLibrary (list rows, rebind with swap, reset one, reset all, apply and save, short key names for hints) and 20 automation tests MyGame.Keybinds.*.
+  - Data: 26 input actions player-mappable; DT_Keybinds (31 rebindable rows, 9 reserved keys).
+  - UI: Input tab rows in WBP_UserSettings and WBP_SettingsControls; HUD interaction hints update on rebind.
+How verified:
+  - Full editor build, no warnings. Headless automation MyGame.*: 38 of 38 pass (20 keybind tests).
+  - 37 linked Blueprints compile with 0 errors, 0 warnings.
+  - Play checks: both menus rebind and reset; HUD hints update; two players stay separate; rebinds persist.
+  - Code review, two passes: no blockers; accepted findings fixed.
+```
 
 ### Locks and branches
 - Lock rules are configured on the server (`lock.conf`); locks are typically per branch. Locked files stay locked until checkin or `cm undo` of the checkout.

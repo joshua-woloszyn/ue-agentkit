@@ -939,7 +939,7 @@ questions waiting for the owner, what is not tested, and ideas not done. Replace
 the history.
 
 ## Current state
-- **Work:** finished: 10.41 is released (`UE_AgentKit_v10.41`). The public repository is
+- **Work:** finished: 10.42 is released (`UE_AgentKit_v10.42`). The public repository is
   https://github.com/joshua-woloszyn/ue-agentkit (no dash at the end since 10.4): its `releases/` folder holds the
   published version (`latest.json` says which), its `dev/` folder this tree (`dev/tree/`), the tools and fixtures
   (`dev/tools/`) and the docs, laid out as a work folder. Keep `dev/` in step with every release that is published;
@@ -947,48 +947,23 @@ the history.
   was made anew for 10.4: its history holds no setup file older than 10.3 (they held the owner's PC name) and the
   owner's commits carry the GitHub no-reply address. The tree, the docs and the tests hold made-up names (`devuser`,
   `DevPC`, `Dev_Main`) where the owner's Perforce user, PC name, and workspace name stood.
-- **Version:** 10.41 (after 10.4; the next one is 10.42). Every merge to `main` bumps `+0.01` with two decimal places
-  (`10.41` -> ... -> `10.49` -> `10.50`; `11.00` -> `11.01`). Larger minor bumps require `--owner-approved-bump`, and
-  major bumps (`X.00`) are always the owner's decision (`BUNDLE_FLAGS=--owner-approved-major`) with no breaking change
-  to project updates. The kit's version is its own number, not an engine version: `CHECKED_ENGINE` is still 5.8.
-- **What changed in 10.41:**
-  - Merged the full `dev/` audit pass fixing every rating 5, 4, and 3 issue across runtime hooks, setup/sealing,
-    `AgentKitBridge` and `AgentKitGraph` plugins, Windows installer/launcher, dev/test tools, and manuals/docs.
-  - Merged PR #1 (`feat/perforce-submission-format`): plain, team-facing Perforce submission description format in
-    `vcs-perforce.md`, `director.md`, `uak-task/SKILL.md`, and `digest.md`, plus clean `uak cl` changelist
-    descriptions without AgentKit boilerplate (tests `t_p4_submit_format` in `test54_r3tx.py` and section `G` in
-    `integration_test.sh`).
-  - Added the owner's standing `+0.01` two-decimal merge-to-`main` versioning rule across root `AGENTS.md`,
-    `.agents/rules/development-rules.md`, `dev/AGENTS.md`, `dev/MAINTAINING.md`, `docs/CONTRIBUTING.md`,
-    `tools/bundle.py`, `tools/package.sh`, `tools/build_installer.sh`, `tools/installer/installer.nsi`, and the
-    versioning tests (`test57_handoff.py`, `test_60.py`).
-  - Earlier maintainer handoff notes (releases 6.1 through 10.3) are archived in `dev/HISTORY.md` (user-facing notes
-    remain in `dev/CHANGELOG.md`).
-- **Fixed:**
-  - [5] tests failed in a fresh git checkout and wrote into `.git` - `dev/tools/testpaths.py` - default scratch folder
-    now stays outside any enclosing `.git` repository (check H104-6)
-  - [4] agents could overwrite setup launchers `AgentKit/agentkit`, `agentkit.cmd`, and `ue_agentkit_setup.cmd` -
-    `uak.py` - setup launchers are now denied for edit and shell writes (check H104-3a)
-  - [4] fresh CLI-only setups left rules unsealed when `app_home()` did not exist yet - `cli.py` (`seal_new_rules`) -
-    setup now creates `app_home()` and seals default rules on every OS (check H104-2)
-  - [4] Goose plugin hook configs, `~/.qwen`/`~/.factory`/`~/.config/goose`, `apply_patch` `Move to`, and
-    `ue_graph_compile(save=true)` had policy gaps - `uak.py` - all guarded and tested (check H104-3a)
-  - [4] installer unconditionally deleted `runtime` and `app` in any chosen install directory - `installer.nsi` -
-    deletions are now guarded on AgentKit-owned markers, and `launcher.c` bounds-checks paths and command length
-  - [4] `run_setup.sh` and `package.sh` allowed output targets inside a git repository - `dev/tools/` - both refuse
-    targets inside `.git`, and `package.sh`/`run_tests.sh` fall back to `../releases/ue_agentkit_setup.cmd`
-  - [3] a typo in `--agents` silently removed agents and hooks - `cli.py` - explicit unknown agent IDs now abort
-    cleanly while stale saved IDs still warn and filter (checks H104-1a..c)
-  - [3] `state.version_tuple` used integer tuples instead of decimal ordering - `state.py` - aligned with the decimal
-    versioning rule (`7.911 < 7.92`, `10.4 < 10.41 < 10.50 < 11.00 < 11.01`; checks M-2, H104-4)
-  - [3] 9.9 hook detection missed `f="..."` lines, Codex `commandWindows`, Qwen `disableAllHooks`, and Goose
-    `disabledPlugins`, and `uak doctor` crashed on Qwen Code projects reading `.qwen/settings.json` - `writer.py`,
-    `generate.py`, `uak.py` (checks F-07, H104-4)
-  - [3] `loads_jsonc` could strip commas inside string literals, bridge `_coerce`/`read_lines_from`/`_op_int` had
-    parsing and UTF-16/oversized-line bugs, and `AgentKitGraphLibrary` mutated before full validation - `util.py`,
-    `agentkit_bridge`, `AgentKitGraphLibrary.cpp` (checks H104-4, H104-5)
-  - [3] `uak backup --restore` showed "Saving a backup copy", and session-start / agent texts missed project rules,
-    Live Coding without editor link, and `AgentKitGraph` - `uak.py`, content templates (check H104-3b)
+- **Version:** 10.42 (after 10.41; the next one is 10.43). Every merge to `main` bumps `+0.01` with two decimal places
+  (`10.41` -> `10.42` -> ... -> `10.49` -> `10.50`; `11.00` -> `11.01`). Larger minor bumps require
+  `--owner-approved-bump`, and major bumps (`X.00`) are always the owner's decision
+  (`BUNDLE_FLAGS=--owner-approved-major`) with no breaking change to project updates. The kit's version is its own
+  number, not an engine version: `CHECKED_ENGINE` is still 5.8.
+- **What changed in 10.42:**
+  - Standardized git commit and pull request descriptions in `rules/vcs-git.md` (with `AgentKit/.local/commit.txt`,
+    no AI/agent/AgentKit/role/user/`Co-Authored-By:` lines) and Plastic SCM / Unity Version Control checkin and merge
+    request descriptions in `rules/vcs-plastic.md` (with `AgentKit/.local/checkin.txt` and `-commentsfile=`), matching
+    `rules/vcs-perforce.md`, with pointers in `roles/director.md` and `instructions/digest.md`.
+  - Standardized the approval plan format in `roles/director.md` and `rules/reporting.md` (`# Plan:`, `## Goal`,
+    `## Steps`, `## Affected (not changed)`, `## Verification`, optional `## Risks and decisions`, `## Revision notes`),
+    aligned with `uak.py`'s `plan_steps()` and `plan_to_report()` overlay parsers.
+  - Added automated checks (`t_vcs_and_plan_formats`) in `dev/tools/test54_r3tx.py`.
+  - Earlier maintainer handoff notes (releases 6.1 through 10.3) are archived in `dev/HISTORY.md`; 10.41's full fix list
+    is in `dev/CHANGELOG.md`.
+- **Fixed:** none known
 - **Open bugs:** kept in their own file, `OPEN_BUGS.md` next to this one (in the tree:
   `tree/content/kit/OPEN_BUGS.md`), as a severity list. A bug that is fixed moves from there to "Fixed" above.
 - **Questions for the owner:** none open (the 6.0 report answers are archived in `dev/HISTORY.md`).

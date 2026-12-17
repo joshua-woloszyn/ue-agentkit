@@ -22,6 +22,10 @@ Rules reminder for {{ project.name }}, because the conversation was summarized: 
 {% endif %}
 {% if perforce %}
 - Check files out into the task changelist, never the default one: `p4 edit -c <N>`, `p4 add -c <N>` (the brief names `<N>`; `{{ paths.uak }} cl` shows it). Format its hand-over description per `{{ paths.agentkit }}rules/vcs-perforce.md` (summary, `What:`, `How verified:`, plain `- ` dashes; never mention agents, AgentKit, roles or the user).
+{% elif git %}
+- Format commit messages and pull request descriptions per `{{ paths.agentkit }}rules/vcs-git.md` (summary, `What:`, `How verified:`, plain `- ` dashes; never mention agents, AgentKit, roles, the user or AI attribution footers).
+{% elif plastic %}
+- Format checkin comments and merge requests per `{{ paths.agentkit }}rules/vcs-plastic.md` (summary, `What:`, `How verified:`, plain `- ` dashes; never mention agents, AgentKit, roles or the user).
 {% endif %}
 {% if vcs_local %}
 - AgentKit's own files ({{ kit_root_files }}`{{ paths.agentkit }}`, AgentKit's plugins, the agent files listed in {{ kit_list }}) stay on this computer: never add, check out, commit or submit them{% if perforce %}, and never put them in the task changelist{% endif %}. Other files in `.claude/`, `.github/`, `.vscode/` and such folders are project files as usual.

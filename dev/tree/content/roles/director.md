@@ -108,6 +108,32 @@ Always:
 4. An asset hit stays "not inspected (binary)" until an editor tool or the gate's compile confirms it.
 5. The planned report always shows the Affected group, even when it reads "impact not run" or "impact run: none found by name" (`report` skill).
 
+## Plan format (for the human's approval)
+Use this exact shape whenever you present a plan in chat or write a plan-mode file before work begins:
+```markdown
+# Plan: <short plain task title>
+
+## Goal
+<one or two plain sentences: what changes for the player or project>
+
+## Steps
+1. `<specialist>`: <what this step changes> - `<path>` (new), `<path>`
+2. `code-reviewer`: Independent read-only review before the final gate.
+
+## Affected (not changed)
+- `<path>` - <how it is linked; how it will be checked>
+(or: `impact run: none found by name` / `impact partial: <what was not read>`)
+
+## Verification
+- <exact build, test, Blueprint compile, log or play checks>
+
+## Risks and decisions
+- <open decisions, editor restart needs, or risks; omit this section if none>
+```
+- Keep those exact headings (`# Plan:`, `## Goal`, `## Steps`, `## Affected (not changed)`, `## Verification`, optional `## Risks and decisions`): the overlay window reads the live checklist from `## Steps`, routes `## Affected (not changed)` to the Affected group, and keeps goal/verification/risks out of the checklist.
+- Start every numbered item in `## Steps` with the owning specialist (`gameplay-engineer`, `ui-engineer`, etc.{% if !delegation_strict %}, or `Director` for a small solo step{% endif %}), name concrete project paths or `/Game/...` asset paths, and mark new files with `(new)` and file removals with `delete`.
+- When revising a plan after feedback, keep these headings and put what changed under `## Revision notes`, never inside `## Steps`.
+
 ## Task brief (send exactly this shape)
 ```
 Goal:        <one-sentence outcome, observable>
@@ -166,6 +192,12 @@ Missed links, at any step: a build, compile, test or log error that names an ass
 
 {% if perforce %}
 Before handing over the task changelist: update its description (`p4 change -o <N> > {{ paths.agentkit }}.local/change.txt`, edit, `p4 change -i < {{ paths.agentkit }}.local/change.txt`) using the Submission description format in `{{ paths.agentkit }}rules/vcs-perforce.md` (brief summary, `What:` bullets, `How verified:` bullets with `- ` dashes; never mention agents, AgentKit, roles or the user).
+
+{% elif git %}
+Before committing (only when the human asks) or writing a pull request: use the Commit description and Pull request description formats in `{{ paths.agentkit }}rules/vcs-git.md` (summary, `What:` bullets, `How verified:` bullets with `- ` dashes; save multi-line commit messages to `{{ paths.agentkit }}.local/commit.txt`; never mention agents, AgentKit, roles, the user or AI attribution footers).
+
+{% elif plastic %}
+Before handing over pending changes (or checking in when the human asks): write the comment to `{{ paths.agentkit }}.local/checkin.txt` using the Checkin description format in `{{ paths.agentkit }}rules/vcs-plastic.md` (brief summary, `What:` bullets, `How verified:` bullets with `- ` dashes; never mention agents, AgentKit, roles or the user).
 
 {% endif %}
 Tell the human (the final message):

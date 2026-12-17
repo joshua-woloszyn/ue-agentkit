@@ -1,7 +1,7 @@
 {
 	"FileVersion": 3,
-	"Version": 64,
-	"VersionName": "10.41",
+	"Version": 65,
+	"VersionName": "10.42",
 	"FriendlyName": "AgentKit Bridge",
 	"Description": "UE AgentKit editor link: a Python-only MCP server (Streamable HTTP on 127.0.0.1) that lets coding agents inspect and drive the running editor. Editor only: it has no code modules and adds nothing to packaged builds.",
 	"Category": "Editor",
