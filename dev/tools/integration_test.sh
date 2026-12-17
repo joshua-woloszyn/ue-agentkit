@@ -713,6 +713,7 @@ check "G Perforce setup exit 0" "[ $rc = 0 ]"
 UGP="$P4ENV python3 -I -X utf8 $G/AgentKit/tools/uak.py"
 check "G uak start creates the task changelist" "cd '$G' && $UGP start 'fix weapon damage' > st.log 2>&1 && grep -q 'Task changelist 4321 created' st.log && python3 -c 'import json;d=json.load(open(\"$G/AgentKit/.local/session.json\"));assert d[\"task_cl\"][\"number\"]==\"4321\"'"
 check "G the new changelist never takes the human's default-changelist files" "grep -q 'fix weapon damage' '$G/p4fake/change_i.txt' && ! grep -q 'HumanWork.h' '$G/p4fake/change_i.txt' && ! grep -q '^Files:' '$G/p4fake/change_i.txt'"
+check "G the new changelist description never mentions AgentKit or agents" "! grep -qiE 'agentkit|agent' '$G/p4fake/change_i.txt'"
 check "G uak cl shows it" "cd '$G' && $UGP cl | grep -q 'Task changelist 4321: fix weapon damage'"
 ( cd "$G" && printf '%s' '{"session_id":"p1","cwd":"'"$G"'","agent_id":"g1","agent_type":"uak-gameplay-engineer","tool_name":"Edit","tool_input":{"file_path":"'"$G"'/Source/MyGame/Public/MyCharacter.h"},"tool_response":{}}' | $UGP hook post-tool --agent claude > /dev/null 2>&1 )
 printf '... clientFile %s\n... action edit\n... change default\n\n' "$G/Source/MyGame/Public/MyCharacter.h" > "$G/p4fake/fstat.txt"

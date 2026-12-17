@@ -162,7 +162,7 @@ def t_lists():
 
 
 # ------------------------------------------------------------------------------------------------ rendered
-def _build(agents, link="none"):
+def _build(agents, link="none", vcs="none"):
     sys.path.insert(0, os.path.join(SRC, "src"))
     from agentkit import detect, profile, generate, adapters
     registry = adapters.load_registry()
@@ -171,7 +171,7 @@ def _build(agents, link="none"):
         testpaths.copy_fixture(TEMPLATE, tpl)
     proj = detect.Project(os.path.join(tpl, "MyGame.uproject"), "game")
     det = detect.detect(proj, E57)
-    det.vcs, det.vcs_root = "none", ""
+    det.vcs, det.vcs_root = vcs, (tpl if vcs != "none" else "")
     answers = profile.default_answers(det)
     answers.update({"editor_link": link, "editor_consent": link != "none", "agents": list(agents)})
     enabled = OrderedDict((a, registry[a]) for a in agents)
@@ -346,8 +346,67 @@ def t_docs():
           "Neither plugin's code changed: no rebuild is needed after this update" in sec)
 
 
+def t_p4_submit_format():
+    p4_rule = src("rules", "vcs-perforce.md")
+    ess, det = p4_rule.split("<!-- details -->", 1)
+    check("p4 submit format: vcs-perforce description mentions changelist descriptions",
+          "changelist descriptions" in p4_rule.splitlines()[3], p4_rule.splitlines()[:6])
+    check("p4 submit format: Essentials summarizes format and no-agent/no-user rule",
+          "Submission description format below" in ess and "`What:`" in ess and "`How verified:`" in ess
+          and "plain `- ` dashes" in ess and "never mention agents, AgentKit, roles or the user" in ess, ess)
+    check("p4 submit format: Details replaces old Stacking fix example and defines Submission description",
+          "### Submission description" in det and "[Inventory] Stacking fix" not in det
+          and "Never run `p4 submit` without explicit confirmation" in det, det[:1200])
+    sub = det.split("### Submission description", 1)[1].split("\n### ", 1)[0]
+    ex_match = re.search(r"```text\n(.*?)\n```", sub, re.S)
+    ex = ex_match.group(1) if ex_match else ""
+    check("p4 submit format: example has summary, What:, How verified:, plain dashes, no agent/owner mentions",
+          bool(ex) and "\nWhat:\n  - " in ex and "\nHow verified:\n  - " in ex and "•" not in ex
+          and not re.search(r"\b(agent|agents|agentkit|uak|director|human|owner|claude|codex|cursor|antigravity)\b",
+                            ex, re.I)
+          and "as requested" not in ex.lower(), ex)
+
+    outs_p4 = _build(["claude"], link="bridge", vcs="perforce")
+    r_p4 = outs_p4.get("AgentKit/rules/vcs-perforce.md", "")
+    r_dir = outs_p4.get("AgentKit/roles/director.md", "")
+    r_task = outs_p4.get(".claude/skills/uak-task/SKILL.md", "")
+    r_dig = outs_p4.get("AgentKit/tools/digest.md", "")
+    r_guide = outs_p4.get("AGENTS.md", "")
+    check("p4 submit format: rendered vcs-perforce.md has full format and no leftover templates",
+          "### Submission description" in r_p4 and "AgentKit/.local/change.txt" in r_p4
+          and "{{" not in r_p4 and "{%" not in r_p4)
+    check("p4 submit format: rendered director, uak-task and digest point to vcs-perforce.md format",
+          "Submission description format in `AgentKit/rules/vcs-perforce.md`" in r_dir
+          and "AgentKit/rules/vcs-perforce.md` (\"Submission description\"" in r_task
+          and "Format its hand-over description per `AgentKit/rules/vcs-perforce.md`" in r_dig
+          and all("{{" not in t and "{%" not in t for t in (r_dir, r_task, r_dig)))
+    check("p4 submit format: Perforce AGENTS.md stays within ROOT_BUDGET with expanded specialists",
+          len(r_guide.encode("utf-8")) <= 11700 and "- `uak-gameplay-engineer`: " in r_guide
+          and "changelist descriptions in this Perforce workspace." in r_guide,
+          (len(r_guide.encode("utf-8")), [l for l in r_guide.splitlines() if "vcs-perforce" in l]))
+
+    outs_none = _build(["claude"], link="bridge", vcs="none")
+    check("p4 submit format: non-Perforce director and digest omit Perforce changelist description lines",
+          "Submission description format" not in outs_none.get("AgentKit/roles/director.md", "")
+          and "hand-over description" not in outs_none.get("AgentKit/tools/digest.md", ""))
+
+    u_src = read(UAK)
+    check("p4 submit format: uak.py no longer embeds AgentKit/agents placeholder in changelists",
+          "UE AgentKit task changelist" not in u_src and '["AgentKit task"]' not in u_src)
+    uak_mod = load("uak_p4_submit_test", UAK)
+    tpl = "Change:\tnew\n\nClient:\tws\n\nDescription:\n\t<enter>\n\nFiles:\n\t//depot/A.h\t# edit\n"
+    spec_named = uak_mod._changelist_spec(tpl, "Player key rebinding")
+    spec_blank = uak_mod._changelist_spec(tpl, "   ")
+    check("p4 submit format: _changelist_spec writes clean descriptions with no AgentKit/agent text",
+          "\tPlayer key rebinding" in spec_named and "\tPending changes" in spec_blank
+          and "Files:" not in spec_named
+          and not re.search(r"agentkit|agent", spec_named + spec_blank, re.I),
+          (spec_named, spec_blank))
+
+
 def main():
-    for t in (t_skill, t_director, t_reviewer, t_lists, t_rendered, t_runtime_labels, t_forms, t_docs):
+    for t in (t_skill, t_director, t_reviewer, t_lists, t_rendered, t_runtime_labels, t_forms, t_docs,
+              t_p4_submit_format):
         try:
             t()
         except Exception:  # noqa: BLE001

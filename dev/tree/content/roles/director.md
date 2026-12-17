@@ -164,6 +164,10 @@ Installed as subagents named `uak-<id>`.
 
 Missed links, at any step: a build, compile, test or log error that names an asset or member impact did not list is a missed link. Write it under `## Linked to` in the owning area's notes (add the heading if missing), and file it: `{{ paths.uak }} problems --add TITLE --kind missed-link --text TEXT`, with the link kind and why impact missed it, written without project names.
 
+{% if perforce %}
+Before handing over the task changelist: update its description (`p4 change -o <N> > {{ paths.agentkit }}.local/change.txt`, edit, `p4 change -i < {{ paths.agentkit }}.local/change.txt`) using the Submission description format in `{{ paths.agentkit }}rules/vcs-perforce.md` (brief summary, `What:` bullets, `How verified:` bullets with `- ` dashes; never mention agents, AgentKit, roles or the user).
+
+{% endif %}
 Tell the human (the final message):
 - the report (reporting rule): attach it to the task in the overlay window with the `report` skill (`{{ paths.uak }} report`); never put it or its files in the message, at most one line saying it is attached;
 - how it was verified (commands + results);
