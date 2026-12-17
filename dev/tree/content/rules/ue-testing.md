@@ -16,6 +16,9 @@ applies_to: ["Source/**/Tests/**", "Source/**/*Test*.cpp", "Source/**/*Spec.cpp"
 - Unit: `IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMyTest, "{{ project.name }}.Area.Case", EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)`. BDD: `BEGIN_DEFINE_SPEC`/`END_DEFINE_SPEC`.{% if ue5 %} CQTest: `TEST_CLASS`/`TEST_METHOD`/`ASSERT_THAT`.{% endif %}
 - Needs a world or gameplay: functional tests (`AFunctionalTest` in a test map). Multi-process or packaged: Gauntlet.
 {% endif %}
+{% if !plugin_project %}
+- Read the last recorded test run without re-running via `{{ paths.uak }} test --last` (`--last --fresh` fails if project files changed after the run).
+{% endif %}
 - While the editor has this project open, `{{ paths.uak }} test` never starts a second editor beside it: {% if editor_link %}it runs the tests in the open editor through the link{% else %}it stops with exit code 2 (close the editor or pass `--headless`){% endif %}. With the editor closed it runs headless.
 - Deterministic: seeded randomness, no frame-time or order dependence, destroy what you spawn.
 - Unexpected `Error:` log lines fail a test{% if cpp %}; declare expected ones with `AddExpectedError`{% endif %}.

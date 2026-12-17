@@ -292,8 +292,6 @@ class SetupWindow(object):
         for child in self.mid.winfo_children():
             child.destroy()
         self.vars = []
-        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-            self.root.unbind_all(seq)
 
     def _options(self, count):
         """Where a question's options go. More than 8 (the list of coding agents has 22) scroll in a box of their
@@ -312,11 +310,39 @@ class SetupWindow(object):
         canvas.pack(side="left", fill="x", expand=True)
         box = tk.Frame(canvas, bg=BG)
         item = canvas.create_window(0, 0, window=box, anchor="nw")
-        box.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+
+        def scroll_wheel(e):
+            canvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
+            return "break"
+
+        def scroll_dir(step):
+            def _h(_e):
+                canvas.yview_scroll(step, "units")
+                return "break"
+            return _h
+
+        def bind_scroll(w):
+            if getattr(w, "_uak_scroll", False):
+                return
+            w._uak_scroll = True
+            w.bind("<MouseWheel>", scroll_wheel)
+            w.bind("<Button-4>", scroll_dir(-1))
+            w.bind("<Button-5>", scroll_dir(1))
+
+        def bind_tree(root_w):
+            bind_scroll(root_w)
+            for child in root_w.winfo_children():
+                bind_tree(child)
+
+        def on_box_cfg(_e):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            bind_tree(box)
+
+        bind_scroll(outer)
+        bind_scroll(canvas)
+        bind_scroll(box)
+        box.bind("<Configure>", on_box_cfg)
         canvas.bind("<Configure>", lambda e: canvas.itemconfigure(item, width=e.width))
-        self.root.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(-1 if e.delta > 0 else 1, "units"))
-        self.root.bind_all("<Button-4>", lambda e: canvas.yview_scroll(-1, "units"))
-        self.root.bind_all("<Button-5>", lambda e: canvas.yview_scroll(1, "units"))
         return box
 
     def _waiting(self):

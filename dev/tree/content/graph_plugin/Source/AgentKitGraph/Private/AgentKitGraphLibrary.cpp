@@ -430,29 +430,51 @@ FString UAgentKitGraphLibrary::SetNodePositions(UBlueprint* Blueprint, FName Gra
 	{
 		return Fail(TEXT("PositionsJson must be a JSON array of {\"guid\", \"x\", \"y\"}"));
 	}
-	Graph->Modify();
-	int32 Moved = 0;
-	for (const TSharedPtr<FJsonValue>& Item : Items)
+	struct FNodeMove
 	{
+		UEdGraphNode* Node = nullptr;
+		int32 X = 0;
+		int32 Y = 0;
+	};
+	TArray<FNodeMove> Moves;
+	Moves.Reserve(Items.Num());
+	for (int32 Index = 0; Index < Items.Num(); ++Index)
+	{
+		const TSharedPtr<FJsonValue>& Item = Items[Index];
 		const TSharedPtr<FJsonObject>* Object = nullptr;
 		if (!Item.IsValid() || !Item->TryGetObject(Object) || !Object || !Object->IsValid())
 		{
-			continue;
+			return Fail(FString::Printf(TEXT("positions[%d] must be an object {\"guid\", \"x\", \"y\"}"), Index));
 		}
-		UEdGraphNode* Node = FindNode(Graph, (*Object)->GetStringField(TEXT("guid")));
+		FString GuidText;
+		double PosX = 0.0;
+		double PosY = 0.0;
+		if (!(*Object)->TryGetStringField(TEXT("guid"), GuidText) || GuidText.IsEmpty())
+		{
+			return Fail(FString::Printf(TEXT("positions[%d] is missing string field \"guid\""), Index));
+		}
+		if (!(*Object)->TryGetNumberField(TEXT("x"), PosX) || !(*Object)->TryGetNumberField(TEXT("y"), PosY))
+		{
+			return Fail(FString::Printf(TEXT("positions[%d] (%s) must have numeric \"x\" and \"y\""), Index, *GuidText));
+		}
+		UEdGraphNode* Node = FindNode(Graph, GuidText);
 		if (!Node)
 		{
-			return Fail(FString::Printf(TEXT("node %s not found"), *(*Object)->GetStringField(TEXT("guid"))));
+			return Fail(FString::Printf(TEXT("node %s not found"), *GuidText));
 		}
-		Node->Modify();
-		Node->NodePosX = static_cast<int32>((*Object)->GetNumberField(TEXT("x")));
-		Node->NodePosY = static_cast<int32>((*Object)->GetNumberField(TEXT("y")));
-		Node->SnapToGrid(16);
-		Moved++;
+		Moves.Add({Node, static_cast<int32>(PosX), static_cast<int32>(PosY)});
+	}
+	Graph->Modify();
+	for (const FNodeMove& Move : Moves)
+	{
+		Move.Node->Modify();
+		Move.Node->NodePosX = Move.X;
+		Move.Node->NodePosY = Move.Y;
+		Move.Node->SnapToGrid(16);
 	}
 	FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
 	TSharedRef<FJsonObject> Result = Ok();
-	Result->SetNumberField(TEXT("moved"), Moved);
+	Result->SetNumberField(TEXT("moved"), Moves.Num());
 	return ToJson(Result);
 }
 
@@ -465,6 +487,7 @@ FString UAgentKitGraphLibrary::DeleteNodes(UBlueprint* Blueprint, FName GraphNam
 		return Fail(Error);
 	}
 	TArray<UEdGraphNode*> ToDelete;
+	TSet<UEdGraphNode*> Seen;
 	for (const FString& GuidText : NodeGuids)
 	{
 		UEdGraphNode* Node = FindNode(Graph, GuidText);
@@ -472,7 +495,15 @@ FString UAgentKitGraphLibrary::DeleteNodes(UBlueprint* Blueprint, FName GraphNam
 		{
 			return Fail(FString::Printf(TEXT("node %s not found"), *GuidText));
 		}
-		ToDelete.Add(Node);
+		if (!Node->CanUserDeleteNode())
+		{
+			return Fail(FString::Printf(TEXT("node %s (%s) cannot be deleted"), *GuidText, *Node->GetNodeTitle(ENodeTitleType::ListView).ToString()));
+		}
+		if (!Seen.Contains(Node))
+		{
+			Seen.Add(Node);
+			ToDelete.Add(Node);
+		}
 	}
 	Graph->Modify();
 	for (UEdGraphNode* Node : ToDelete)
@@ -610,14 +641,40 @@ FString UAgentKitGraphLibrary::ArrangeGraph(UBlueprint* Blueprint, FName GraphNa
 	}
 	Roots.Sort([](const UEdGraphNode& A, const UEdGraphNode& B) { return A.NodePosY < B.NodePosY || (A.NodePosY == B.NodePosY && A.NodePosX < B.NodePosX); });
 	TSet<UEdGraphNode*> Visited;
+	TFunction<void(UEdGraphNode*, int32, TSet<UEdGraphNode*>&)> ShiftColumns =
+		[&](UEdGraphNode* Node, int32 MinCol, TSet<UEdGraphNode*>& Active)
+	{
+		if (!Node || Active.Contains(Node) || Column.FindRef(Node) >= MinCol)
+		{
+			return;
+		}
+		Active.Add(Node);
+		Column.Add(Node, MinCol);
+		for (UEdGraphPin* Pin : Node->Pins)
+		{
+			if (!IsExecPin(Pin) || Pin->Direction != EGPD_Output)
+			{
+				continue;
+			}
+			for (UEdGraphPin* Linked : Pin->LinkedTo)
+			{
+				if (Linked && Linked->GetOwningNode() && Visited.Contains(Linked->GetOwningNode()))
+				{
+					ShiftColumns(Linked->GetOwningNode(), MinCol + 1, Active);
+				}
+			}
+		}
+		Active.Remove(Node);
+	};
 	TFunction<void(UEdGraphNode*, int32, int32)> Walk = [&](UEdGraphNode* Node, int32 Col, int32 RowIndex)
 	{
 		if (!Node || Visited.Contains(Node))
 		{
-			// a node reached twice sits at the furthest column it is reached from
+			// a node reached twice sits at the furthest column it is reached from, shifting its chain with it
 			if (Node && Column.FindRef(Node) < Col)
 			{
-				Column.Add(Node, Col);
+				TSet<UEdGraphNode*> Active;
+				ShiftColumns(Node, Col, Active);
 			}
 			return;
 		}
@@ -631,16 +688,21 @@ FString UAgentKitGraphLibrary::ArrangeGraph(UBlueprint* Blueprint, FName GraphNa
 			{
 				continue;
 			}
+			bool PinLinked = false;
 			for (UEdGraphPin* Linked : Pin->LinkedTo)
 			{
 				if (!Linked || !Linked->GetOwningNode())
 				{
 					continue;
 				}
+				PinLinked = true;
 				const int32 TargetRow = Branch == 0 ? RowIndex : ++NextRow;
 				Walk(Linked->GetOwningNode(), Col + 1, TargetRow);
 			}
-			Branch++;
+			if (PinLinked)
+			{
+				Branch++;
+			}
 		}
 	};
 	for (UEdGraphNode* Root : Roots)
@@ -653,42 +715,49 @@ FString UAgentKitGraphLibrary::ArrangeGraph(UBlueprint* Blueprint, FName GraphNa
 	}
 
 	// 2. Pure data nodes: one column left of the first node that consumes them, stacked above its row.
+	// Iterate until a fixed point so chained pure nodes (A -> B -> Exec) walk upstream column by column.
 	TMap<UEdGraphNode*, int32> StackAbove;
 	TMap<UEdGraphNode*, int32> PureOffsetY;
-	for (UEdGraphNode* Node : Nodes)
+	bool PlacedAny = true;
+	for (int32 Pass = 0; PlacedAny && Pass < Nodes.Num(); ++Pass)
 	{
-		if (Visited.Contains(Node))
+		PlacedAny = false;
+		for (UEdGraphNode* Node : Nodes)
 		{
-			continue;
-		}
-		UEdGraphNode* Consumer = nullptr;
-		for (UEdGraphPin* Pin : Node->Pins)
-		{
-			if (!Pin || Pin->Direction != EGPD_Output)
+			if (Visited.Contains(Node))
 			{
 				continue;
 			}
-			for (UEdGraphPin* Linked : Pin->LinkedTo)
+			UEdGraphNode* Consumer = nullptr;
+			for (UEdGraphPin* Pin : Node->Pins)
 			{
-				if (Linked && Linked->GetOwningNode() && Visited.Contains(Linked->GetOwningNode()))
+				if (!Pin || Pin->Direction != EGPD_Output)
 				{
-					Consumer = Linked->GetOwningNode();
+					continue;
+				}
+				for (UEdGraphPin* Linked : Pin->LinkedTo)
+				{
+					if (Linked && Linked->GetOwningNode() && Visited.Contains(Linked->GetOwningNode()))
+					{
+						Consumer = Linked->GetOwningNode();
+						break;
+					}
+				}
+				if (Consumer)
+				{
 					break;
 				}
 			}
 			if (Consumer)
 			{
-				break;
+				const int32 Depth = StackAbove.FindRef(Consumer) + 1;
+				StackAbove.Add(Consumer, Depth);
+				Column.Add(Node, Column.FindRef(Consumer) - 1);
+				Row.Add(Node, Row.FindRef(Consumer));
+				PureOffsetY.Add(Node, PureOffsetY.FindRef(Consumer) - Depth * (RowStep / 2));
+				Visited.Add(Node);
+				PlacedAny = true;
 			}
-		}
-		if (Consumer)
-		{
-			const int32 Depth = StackAbove.FindRef(Consumer) + 1;
-			StackAbove.Add(Consumer, Depth);
-			Column.Add(Node, Column.FindRef(Consumer) - 1);
-			Row.Add(Node, Row.FindRef(Consumer));
-			PureOffsetY.Add(Node, -Depth * (RowStep / 2));
-			Visited.Add(Node);
 		}
 	}
 

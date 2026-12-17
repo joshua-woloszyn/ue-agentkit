@@ -1,59 +1,72 @@
 # UE AgentKit
 
-Unreal Engine ready structure, rules, hooks and more for AI coding agents, and an agent overview window for task tracking.
+Unreal Engine ready structure, rules, safety hooks, CLI tooling (`uak`), and a live desktop app / overlay window for AI coding agents.
 
-**Current version: 10.4**
+**Current version: 10.4** (kit version, not an Unreal Engine version; checked on UE 4.26–5.8, preview support for UE 5.9)
+
+## What it sets up
+
+- **Hierarchical agent team:** a **Director** (main chat) that plans and delegates to **15 specialists** (gameplay, Blueprints, networking, UI, QA, code review, build tools, AI, world, tech art, audio, animation, rendering, read-only **Kit Doctor**, and **Housekeeper**).
+- **21 AI coding agents supported:** Claude Code, Codex, GitHub Copilot, Cursor, Google Antigravity (App, IDE, `agy`), Gemini CLI, Qwen Code, Factory Droid, Goose, OpenCode, Windsurf, Cline, Roo Code, Kilo Code, Devin, Kiro, Amp, Augment, Junie, Aider, and Continue.
+- **Safety hooks in 9 agents:** Claude Code, Codex, Copilot, Cursor, Gemini CLI, Google Antigravity, Qwen Code, Factory Droid, and Goose. Per-project rules (`AgentKit/custom/hooks.json` and `AgentKit/custom/hooks/*.json`) are sealed in the app folder so edits behind your back cannot loosen them.
+- **Shared engine CLI (`uak`):** `build`, `test`, `check` (`headers`, `includes`, `analyze`, `assets`, `refs`), `editor`, `py`, `console`, `logs`, `impact`, `backup`, `start`, `cl`, `handoff`, `status`, `doctor`, `rules`, `tidy`, `overlay`, and more.
+- **Live editor & Blueprint graph access:** Epic's native MCP on UE 5.8+, `AgentKitBridge` Python MCP plugin on UE 4.26–5.7, and opt-in C++ `AgentKitGraph` plugin for programmatic Blueprint graph layout and editing on UE 4.26–5.7.
+- **Desktop app, overlay & phone companion:** Windows desktop app (`UE AgentKit.exe`) with project tabs, live task/plan/file-diff overlay, Project rules editor, and optional local-network / Tailscale phone companion.
 
 ## Install
 
-**Windows**
+### Windows (recommended: desktop app)
 
 1. Download [`UE_AgentKit_Setup_10.4.exe`](https://github.com/joshua-woloszyn/ue-agentkit/raw/main/releases/UE_AgentKit_Setup_10.4.exe).
 2. Run it. If Windows says "Windows protected your PC", click **More info**, then **Run anyway**.
 3. Open **UE AgentKit**, pick your Unreal project, and click **Set up AgentKit**.
 
-The app installs for your user only and brings its own Python.
+The app installs for your user only and bundles its own Python.
 
-**macOS / Linux (or without the app)**
+### macOS / Linux (or CLI without the app)
 
 1. Download [`ue_agentkit_setup.cmd`](https://github.com/joshua-woloszyn/ue-agentkit/raw/main/releases/ue_agentkit_setup.cmd).
-2. Put it next to your `.uproject` file.
-3. Run `python3 ue_agentkit_setup.cmd`.
+2. Copy it next to your `.uproject` file.
+3. Run `python3 ue_agentkit_setup.cmd` (or `--app` for the desktop window).
+
+See [dev/QUICKSTART.md](dev/QUICKSTART.md) for the quick guide and [dev/README.md](dev/README.md) for the complete user manual.
 
 ## Updates
 
-The app checks this repository for a newer version each time it starts (or click **...** > **Check for updates**). When one is ready, the home screen shows **Update now**, which downloads and installs it. Your projects are only updated when you click **Update AgentKit to ...** on them.
+The app checks this repository for a newer version each time it starts (or click **...** > **Check for updates**). When one is ready, the banner offers **Update now**, which downloads and installs it. Individual projects are only updated when you click **Update AgentKit to ...** on them.
 
-If your app is 10.3 or older: it still looks for updates at this repository's old address and finds nothing. Install the newest version by hand once (step 1 above); from 10.4 on the app updates itself again.
+If your app is 10.3 or older, it still queries the old repository address (`ue-agentkit-`) and stays silent. Install 10.4 by hand once (step 1 above); from 10.4 onward, in-app updates work again.
 
-## What is in `releases/`
+## Repository layout
 
-- `UE_AgentKit_Setup_<version>.exe`: the Windows installer of the newest version.
-- `ue_agentkit_setup.cmd`: the setup file for one project (any system with Python 3).
-- `latest.json`: the newest version, the installer's name, size and SHA-256. The app reads this.
+- `releases/` — Published user artifacts:
+  - `UE_AgentKit_Setup_<version>.exe`: Windows installer for the current release.
+  - `ue_agentkit_setup.cmd`: single-file setup script (any OS with Python 3).
+  - `latest.json`: version, filename, size, and SHA-256 read by the app's updater.
+- `dev/` — Source tree, test suite, build scripts, and release documentation:
+  - `dev/tree/`: generator/app source (`src/agentkit/`) and project payload (`content/`).
+  - `dev/tools/`: test suite, fake engines/projects (`fixtures/`), art builders, bundler, and Windows installer builder.
+  - `dev/*.md`: full user manual (`README.md`), `QUICKSTART.md`, `CHANGELOG.md`, `MAINTAINING.md`, `HISTORY.md`, and `OPEN_BUGS.md`.
+- `docs/` — Developer guides:
+  - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): system components, bundling, hook/seal security model, and plugins.
+  - [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md): local dev workflow, running tests safely, and release packaging.
 
-## Development files (`dev/`)
+## Development
 
-Everything needed to change the kit itself. Read `dev/MAINTAINING.md` first ("Start here").
+Read [dev/MAINTAINING.md](dev/MAINTAINING.md) and [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) before making changes. Run from the `dev/` directory in bash (on Windows: WSL) with Python 3:
 
-- `dev/tree/`: the source (`src/` is the setup program and the app, `content/` is what goes into a project).
-- `dev/tools/`: the tests, the test projects and fake engines (`fixtures/`), and the scripts that build the setup file and the Windows installer.
-- `dev/*.md`: the full manual (`README.md`), `QUICKSTART.md`, `CHANGELOG.md`, the maintainer notes and the open bugs list.
-
-Run from the `dev/` folder, in bash (on Windows: in WSL), with Python 3:
-
-Run every test:
+Run the full test suite (scratch output is placed outside the repository automatically):
 
 ```bash
 bash tools/run_tests.sh tree
 ```
 
-Build a setup file to try by hand:
+Build a throwaway setup bundle outside the repository to test by hand:
 
 ```bash
-python3 tools/bundle.py tree build/ue_agentkit_setup.cmd --no-record
+python3 tools/bundle.py tree /tmp/ue_agentkit_setup.cmd --no-record
 ```
 
-Building a release (`tools/package.sh`) also needs `nsis`, `gcc-mingw-w64-x86-64` and `msitools`; `dev/MAINTAINING.md` has the steps.
+Packaging a release (`tools/package.sh`) also requires `nsis`, `gcc-mingw-w64-x86-64`, and `msitools` (see [dev/MAINTAINING.md](dev/MAINTAINING.md)).
 
-Personal names in these files (a Perforce user name, a PC name) were replaced with made-up ones (`devuser`, `DevPC`).
+Personal names in test fixtures and docs were replaced with placeholder names (`devuser`, `DevPC`, `Dev_Main`).

@@ -20,6 +20,11 @@ PROJ = os.path.join(PARENT, "MyGame")
 testpaths.copy_fixture(os.path.join(testpaths.FIXTURES, "proj_template"), PROJ)
 E57 = os.path.join(testpaths.FIXTURES, "UE_5.7")
 E58 = os.path.join(testpaths.FIXTURES, "UE_5.8")
+E59 = os.path.join(PARENT, "UE_5.9")
+shutil.copytree(E58, E59)
+with open(os.path.join(E59, "Engine", "Build", "Build.version"), "w", encoding="utf-8") as _f:
+    _f.write('{"MajorVersion": 5, "MinorVersion": 9, "PatchVersion": 0, "Changelist": 0, '
+             '"CompatibleChangelist": 0, "IsLicenseeVersion": 0, "IsPromotedBuild": 1, "BranchName": "++UE5+Release-5.9"}\n')
 
 COMBOS = [
     ("57-bridge-hybrid-multi-perforce", E57, {"editor_link": "bridge", "editor_consent": True, "lang": "hybrid",
@@ -31,6 +36,10 @@ COMBOS = [
     ("58-native-bp-single-git", E58, {"editor_link": "native", "editor_consent": True, "lang": "bp",
                                      "game_mode": "single", "autonomy": "balanced", "delegation": "flexible",
                                      "hooks": True}, "git"),
+    ("59-native-hybrid-multi-git", E59, {"editor_link": "native", "editor_consent": True, "lang": "hybrid",
+                                         "game_mode": "multi", "net_topology": "dedicated", "net_backend": "eos",
+                                         "features": ["gas", "ai", "ui", "world"], "autonomy": "balanced",
+                                         "delegation": "strict", "hooks": True, "graph_plugin": True}, "git"),
     ("57-none-cpp-coop-plastic", E57, {"editor_link": "none", "lang": "cpp", "game_mode": "local_coop",
                                       "autonomy": "autonomous", "delegation": "strict", "hooks": False}, "plastic"),
     ("57-bridge-bp-sponline-none", E57, {"editor_link": "bridge", "editor_consent": True, "lang": "bp",
@@ -57,9 +66,7 @@ for name, engine, extra, vcs in COMBOS:
         det.workspace = PARENT_PROJ
     answers = profile.default_answers(det)
     answers.update(extra)
-    answers["agents"] = ["claude", "codex", "cursor", "gemini", "copilot", "kiro", "opencode", "devin",
-                         "antigravity"]
-    answers["agents"] = [a for a in answers["agents"] if a in registry]
+    answers["agents"] = list(registry)
     enabled = OrderedDict((a, registry[a]) for a in answers["agents"])
     meta = [OrderedDict([("id", a.id), ("name", a.name)]) for a in enabled.values()]
     facts = profile.build_facts(det, answers, meta)

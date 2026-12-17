@@ -83,7 +83,7 @@ WORK_GAP = 3 * 3600.0       # 7.6: words this long after the last news of unfini
 # 7.6: the agents that end their work with a report (the touched-files list). 7.7: every agent with hook lines (the
 # report skill tells the window when a report is sent: `uak touched --summary --for report`), not only Claude Code.
 # A log without an agent's name (an agent without hook lines) counts once a report was seen in it
-REPORTING_AGENTS = ("claude", "cursor", "copilot", "gemini", "antigravity")
+REPORTING_AGENTS = ("claude", "cursor", "copilot", "gemini", "antigravity", "codex", "qwen", "factory", "goose")
 INDEX_VERSION = 3           # 7.6: 2, 7.7: 3: notes made by an older window grouped the history otherwise
 STUCK_AFTER = 300.0         # seconds one step may take before its timer turns amber
 # how many earlier tasks the window keeps to look at: a guard only (6.9; it was 200, and the list of tasks showed
@@ -4667,19 +4667,33 @@ class PassThrough(object):
     window style WS_EX_TRANSPARENT) and X11 (an empty input shape, libXfixes). Elsewhere `ok` is False and set()
     does nothing. The window still gets no mouse news of its own then, so the overlay asks where the pointer is."""
 
-    def __init__(self):
+    def __init__(self, enabled=True):
         self.ok, self.kind, self.on, self.failed, self.tries = False, "", {}, False, 0
+        self.x11, self.dpy = None, None
+        if not enabled:
+            return
         try:
             import ctypes
             import ctypes.util
             if os.name == "nt":
-                self.user32 = ctypes.windll.user32
+                u32 = ctypes.windll.user32
+                u32.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+                u32.GetAncestor.restype = ctypes.c_void_p
+                u32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                u32.GetWindowLongW.restype = ctypes.c_long
+                u32.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
+                u32.SetWindowLongW.restype = ctypes.c_long
+                u32.SetLayeredWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint8,
+                                                           ctypes.c_uint32]
+                u32.SetLayeredWindowAttributes.restype = ctypes.c_int
+                self.user32 = u32
                 self.kind, self.ok = "win", True
             elif sys.platform != "darwin" and os.environ.get("DISPLAY"):
                 x11 = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
                 xf = ctypes.CDLL(ctypes.util.find_library("Xfixes") or "libXfixes.so.3")
                 x11.XOpenDisplay.restype = ctypes.c_void_p
                 x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+                x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
                 x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
                 x11.XQueryTree.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
                                            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p),
@@ -4709,7 +4723,18 @@ class PassThrough(object):
                     x11.XSetErrorHandler(self._handler)
                     self.x11, self.xf, self.dpy = x11, xf, dpy
                     self.kind, self.ok = "x11", True
+                elif dpy:
+                    x11.XCloseDisplay(dpy)
         except Exception:  # noqa: BLE001 - no such library, no such call: clicks simply do not pass through
+            self.ok = False
+
+    def close(self):
+        if self.kind == "x11" and self.dpy is not None and self.x11 is not None:
+            try:
+                self.x11.XCloseDisplay(self.dpy)
+            except Exception:  # noqa: BLE001
+                pass
+            self.dpy = None
             self.ok = False
 
     def _ids(self, win):
@@ -4758,10 +4783,15 @@ class PassThrough(object):
             if self.kind == "win":
                 gwl_exstyle, layered, transparent = -20, 0x80000, 0x20
                 hwnd = ids[0] if ids else 0
+                if not hwnd:
+                    return self.ok
                 style = self.user32.GetWindowLongW(hwnd, gwl_exstyle)
+                was_layered = bool(style & layered)
                 new = (style | layered | transparent) if on else (style & ~transparent)
                 if new != style:
                     self.user32.SetWindowLongW(hwnd, gwl_exstyle, new)
+                    if on and not was_layered:
+                        self.user32.SetLayeredWindowAttributes(hwnd, 0, 255, 2)
                 self.on[key] = bool(on)
             else:
                 done = 0
@@ -4897,7 +4927,7 @@ class Overlay(object):
         self.tidy_note = None       # 7.97: the "Clean up" box's text, once `uak tidy` answered (shown by tick)
         self.tidying = False
         self.started = time.time()
-        self.through = PassThrough()
+        self.through = PassThrough(enabled=not self.embedded)
         self.drag = None
         # 7.1: the window is in the taskbar or dock (the "–" button); never kept in overlay.json, so the next
         # start shows the window
@@ -6827,6 +6857,8 @@ class Overlay(object):
         if getattr(self, "button", None) is not None:   # 8.1: the taskbar button's badge, bar and style
             self.button.destroy()
             self.button = None
+        if getattr(self, "through", None) is not None:
+            self.through.close()
         self.root.destroy()
 
     def ask_status(self, busy):
@@ -7233,6 +7265,7 @@ class Overlay(object):
         xbar.pack(side="bottom", fill="x")
         text.pack(side="left", fill="both", expand=True)
         mono = self.tkfont.Font(family=self._mono(), size=-max(7, int(12 * k)))
+        self._chg_mono = mono
         for tag, opts in (
                 ("path", dict(font=mono, foreground=DIM, spacing3=int(2 * k))),
                 ("sum", dict(font=self.font(12 * k), foreground=DIM, spacing3=int(8 * k))),
@@ -7340,6 +7373,7 @@ class Overlay(object):
         bar.pack(side="right", fill="y")
         text.pack(side="left", fill="both", expand=True)
         mono = self.tkfont.Font(family=self._mono(), size=-max(7, int(12 * k)))
+        self._list_mono = mono
         for tag, opts in (
                 ("sent", dict(font=self.font(11 * k), foreground=FAINT, spacing3=int(4 * k))),
                 ("meta", dict(font=self.font(12 * k), foreground=DIM, spacing3=int(2 * k))),

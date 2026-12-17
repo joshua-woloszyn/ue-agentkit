@@ -397,28 +397,48 @@ def read_lines_from(path, offset, max_lines, max_chars):
     """(lines, stop, more): the non-empty lines that follow byte `offset` in a log, oldest first, at most max_lines
     of them and max_chars characters; `stop` is the byte offset right behind the last line taken (a line the editor
     has not finished writing is left for the next read) and `more` says that lines remain behind it."""
+    chunk = max(4096, min(4 * 1024 * 1024, max_chars * 4))
     try:
         size = os.path.getsize(path)
         if size <= offset:
             return [], max(0, min(offset, size)), False
         with open(path, "rb") as f:
-            f.seek(offset)
-            data = f.read(max(4096, min(4 * 1024 * 1024, max_chars * 4)))
+            encoding, bom = _log_encoding(f)
+            start = max(bom, offset)
+            step = 2 if bom == 2 else 1
+            if step == 2 and (start - bom) % 2:
+                start += 1
+            if size <= start:
+                return [], size, False
+            f.seek(start)
+            data = f.read(chunk)
     except OSError:
         return [], offset, False
+    nl = b"\n\x00" if encoding == "utf-16-le" else (b"\x00\n" if encoding == "utf-16-be" else b"\n")
     out, used, pos, chars = [], 0, 0, 0
     while len(out) < max_lines:
-        end = data.find(b"\n", pos)
+        end = data.find(nl, pos)
+        if end >= 0 and step == 2:
+            # ensure match falls on a 2-byte code-unit boundary
+            while end >= 0 and (end - pos) % 2:
+                end = data.find(nl, end + 1)
         if end < 0:
             break                       # the rest is a line still being written (or more than was read)
-        text = data[pos:end].decode("utf-8", "replace").rstrip("\r")
+        text = data[pos:end].decode(encoding, "replace").rstrip("\r")
         if text.strip():
             if out and chars + len(text) + 1 > max_chars:
                 break
             out.append(text[:max_chars])
             chars += len(text) + 1
-        pos = used = end + 1
-    return out, offset + used, offset + used < size
+        pos = used = end + len(nl)
+    if used == 0 and len(data) >= chunk:
+        # A single line longer than the chunk buffer: emit its prefix and advance so callers never loop forever.
+        usable = len(data) - (len(data) % step)
+        text = data[:usable].decode(encoding, "replace").rstrip("\r")
+        if text.strip():
+            out.append(text[:max_chars])
+        used = usable
+    return out, start + used, start + used < size
 
 
 def is_error_line(line):
@@ -1029,6 +1049,34 @@ _GRAPH_OPS = ("set_positions", "delete", "comment", "comment_around", "arrange",
               "variable_replication")
 
 
+def _op_int(op, key, default, index):
+    val = op.get(key)
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        raise ToolError("ops[%d]: '%s' must be an integer" % (index, key))
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float) and val.is_integer():
+        return int(val)
+    if isinstance(val, str) and re.match(r"^-?[0-9]+$", val.strip()):
+        return int(val.strip())
+    raise ToolError("ops[%d]: '%s' must be an integer" % (index, key))
+
+
+def _op_bool(op, key, default, index):
+    val = op.get(key)
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int) and val in (0, 1):
+        return bool(val)
+    if isinstance(val, str) and val.strip().lower() in ("true", "false", "1", "0"):
+        return val.strip().lower() in ("true", "1")
+    raise ToolError("ops[%d]: '%s' must be a boolean" % (index, key))
+
+
 def tool_graph_edit(bridge, args, call):
     ops = args.get("ops") or []
     if not isinstance(ops, list) or not ops:
@@ -1047,17 +1095,20 @@ def tool_graph_edit(bridge, args, call):
             elif kind == "delete":
                 out = lib.delete_nodes(bp, graph, [str(g) for g in (op.get("node_guids") or [])])
             elif kind == "comment":
-                out = lib.add_comment(bp, graph, str(op.get("text") or ""), int(op.get("x") or 0), int(op.get("y") or 0),
-                                      int(op.get("width") or 400), int(op.get("height") or 200), str(op.get("color") or ""))
+                out = lib.add_comment(bp, graph, str(op.get("text") or ""),
+                                      _op_int(op, "x", 0, index), _op_int(op, "y", 0, index),
+                                      _op_int(op, "width", 400, index), _op_int(op, "height", 200, index),
+                                      str(op.get("color") or ""))
             elif kind == "comment_around":
                 out = lib.add_comment_around_nodes(bp, graph, [str(g) for g in (op.get("node_guids") or [])],
                                                    str(op.get("text") or ""), str(op.get("color") or ""),
-                                                   int(op.get("padding") or 40))
+                                                   _op_int(op, "padding", 40, index))
             elif kind == "arrange":
-                out = lib.arrange_graph(bp, graph, int(op.get("column_spacing") or 0), int(op.get("row_spacing") or 0))
+                out = lib.arrange_graph(bp, graph, _op_int(op, "column_spacing", 0, index),
+                                        _op_int(op, "row_spacing", 0, index))
             elif kind == "event_net_mode":
                 out = lib.set_custom_event_net_mode(bp, str(op.get("event") or ""), str(op.get("mode") or "none"),
-                                                    bool(op.get("reliable")))
+                                                    _op_bool(op, "reliable", False, index))
             else:
                 out = lib.set_variable_replication(bp, str(op.get("variable") or ""), str(op.get("mode") or "none"),
                                                    str(op.get("rep_notify") or "None"))

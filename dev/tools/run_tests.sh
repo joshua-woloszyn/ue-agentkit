@@ -30,6 +30,7 @@
 # the scratch folder, which is then a short folder in the system temp folder, and runs the copy.
 set -u
 export PYTHONDONTWRITEBYTECODE=1          # no __pycache__ folders in the release folder
+unset DISPLAY WAYLAND_DISPLAY             # non-GUI hook tests must not spawn detached overlay windows; GUI tests launch Xvfb
 HERE=$(cd "$(dirname "$0")" && pwd)
 if [ -d "$HERE/fixtures" ]; then
   ARCHIVE=1; FIX="$HERE/fixtures"; RELEASE="$(cd "$HERE/.." && pwd)"                  # release archive: tools/fixtures
@@ -53,8 +54,12 @@ if [ -n "$bad" ]; then
   echo "FAIL settings:$bad does not exist. Fix the path or unset it (an unset one only skips the checks that need it)."
   exit 2
 fi
-if [ -z "${UAK_PREV_RELEASE:-}" ] && [ $ARCHIVE = 1 ] && [ -f "$RELEASE/ue_agentkit_setup.cmd" ]; then
-  export UAK_PREV_RELEASE="$RELEASE/ue_agentkit_setup.cmd"     # release archive: the release you started from
+DEFAULT_SETUP="$RELEASE/ue_agentkit_setup.cmd"
+if [ ! -f "$DEFAULT_SETUP" ] && [ $ARCHIVE = 1 ] && [ -f "$RELEASE/../releases/ue_agentkit_setup.cmd" ]; then
+  DEFAULT_SETUP="$(abspath "$RELEASE/../releases/ue_agentkit_setup.cmd")"
+fi
+if [ -z "${UAK_PREV_RELEASE:-}" ] && [ $ARCHIVE = 1 ] && [ -f "$DEFAULT_SETUP" ]; then
+  export UAK_PREV_RELEASE="$DEFAULT_SETUP"     # release archive or GitHub dev/ layout: the published release
 fi
 
 # a path the shell tests can use as it is: no space, quote or other special character (integration_test.sh pastes
@@ -84,10 +89,12 @@ if [ -z "${UAK_TOOLS_COPY:-}" ] && { ! safe_path "$HERE" || ! safe_path "$FIX"; 
   if [ -n "${1:-}" ]; then
     T="$(cd "$1" 2> /dev/null && pwd)" || { echo "run_tests: no such folder: $1"; exit 2; }; set -- "$T"
   elif [ -z "${UAK_TREE:-}" ]; then
-    export UAK_SETUP="$(abspath "${UAK_SETUP:-$RELEASE/ue_agentkit_setup.cmd}")"
+    export UAK_SETUP="$(abspath "${UAK_SETUP:-$DEFAULT_SETUP}")"
   fi
   C="$WROOT/tools"
   rm -rf "$C" && mkdir -p "$C/fixtures" && cp "$HERE"/*.py "$HERE"/*.sh "$HERE"/*.txt "$C/" && cp -R "$FIX/." "$C/fixtures/" || { echo "run_tests: cannot copy the tools into $C"; exit 2; }
+  [ -d "$HERE/art" ] && { cp -R "$HERE/art" "$C/" || { echo "run_tests: cannot copy art/ into $C"; exit 2; }; }
+  [ -d "$HERE/installer" ] && { cp -R "$HERE/installer" "$C/" || { echo "run_tests: cannot copy installer/ into $C"; exit 2; }; }
   echo "The tools folder's path has a space, a quote or another special character, which the shell tests cannot use:"
   echo "running a copy of it from the scratch folder ($C)."
   export UAK_TEST_WORK="$WROOT" UAK_TOOLS_COPY=1 UAK_MADE_ROOT=$MADE_ROOT UAK_DOCS="$(abspath "${UAK_DOCS:-$RELEASE}")"
@@ -109,7 +116,7 @@ if [ -n "${1:-}" ]; then
 elif [ -n "${UAK_TREE:-}" ]; then
   TREE="$(cd "$UAK_TREE" && pwd)" || exit 2
 else
-  SETUP="${UAK_SETUP:-$RELEASE/ue_agentkit_setup.cmd}"
+  SETUP="${UAK_SETUP:-$DEFAULT_SETUP}"
   [ -f "$SETUP" ] || { echo "run_tests: no source tree given and no setup file at $SETUP"; exit 2; }
   echo "Extracting the source tree from $SETUP"
   ( cd "$WROOT" && "$PY" -I -X utf8 "$SETUP" --extract "$WROOT/tree" > "$LOGS/extract.log" 2>&1 ) || { cat "$LOGS/extract.log"; exit 2; }
@@ -161,7 +168,7 @@ build_check() {
   # --extract never writes into a folder that exists and is not empty (it may hold unfinished work)
   echo "unfinished work" > "$WROOT/build/rt/tree/content/kit/MAINTAINING.md"
   if ( cd "$WROOT/build/rt" && "$PY" -I -X utf8 "$BUNDLE" --extract tree > "$WROOT/build/rt/again.log" 2>&1 ); then
-    echo "FAIL  --extract wrote into a folder that is not empty"; return 1
+    echo "FAIL  --extract wrote into a folder that is not empty"; return 1;
   fi
   grep -q "^unfinished work$" "$WROOT/build/rt/tree/content/kit/MAINTAINING.md" && grep -q "not empty" "$WROOT/build/rt/again.log" &&
     echo "PASS  --extract refuses a folder that is not empty and changes nothing in it" || { echo "FAIL  --extract into a folder that is not empty"; cat "$WROOT/build/rt/again.log"; return 1; }
@@ -192,7 +199,8 @@ if [ $nskip != 0 ]; then
   echo
 fi
 if [ $nfail = 0 ]; then
-  if [ "$ONLY" != "  " ]; then echo "PASSED (only:${ONLY%% }; NOT a full run): $ntests tests, $nskip checks skipped"
+  if [ "$ONLY" != "  " ] || [ -n "${UAK_60_ONLY:-}" ]; then
+    echo "PASSED (only:${ONLY%% }${UAK_60_ONLY:+ UAK_60_ONLY=$UAK_60_ONLY}; NOT a full run): $ntests tests, $nskip checks skipped"
   else echo "ALL PASSED: $ntests tests, $nskip checks skipped"; fi
   if [ "${UAK_KEEP_WORK:-}" != 1 ]; then
     find "$WROOT" -mindepth 1 -maxdepth 1 -exec rm -rf {} +

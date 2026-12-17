@@ -25,7 +25,7 @@
 Builds, tests and editor actions go through `{{ paths.uak }} <command>` (cmd, PowerShell: `{{ paths.uak_cmd }}`): `build`, `test`{% if !plugin_project %}, `check`{% endif %}, `logs`, `editor`, `py`{% if multiplayer %}, `server`, `clients`{% endif %}, `package`{% if plugin_project %} (BuildPlugin){% endif %}, `backup`, `doctor`; `uak --help` lists every command and its options, and the `uak-build` skill covers builds.
 {% else %}
 Builds, tests and editor actions go through the shared `uak` CLI: `{{ paths.uak }} <command>` (POSIX shells, Git Bash) or `{{ paths.uak_cmd }} <command>` (cmd, PowerShell).
-- `uak build`: {% if plugin_project %}compile the plugin with BuildPlugin into a temporary folder (a compile check){% else %}compile the editor target (Live Coding while the editor is open); long builds: `uak build --background`, then `uak jobs`{% endif %}
+- `uak build`: {% if plugin_project %}compile the plugin with BuildPlugin into a temporary folder (a compile check){% else %}compile the editor target ({% if editor_link %}Live Coding while the editor is open{% else %}close the editor first when it is open{% endif %}); long builds: `uak build --background`, then `uak jobs`{% endif %}
 - {% if bp_only %}`uak test "Project.Functional Tests"`: Blueprint functional tests{% else %}`uak test [Filter]`: automation tests{% endif %}
 {% if !plugin_project %}
 - `uak check`: checks

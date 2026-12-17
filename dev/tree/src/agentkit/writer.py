@@ -132,12 +132,17 @@ def _posix_basename(path):
 # the owner changed around it (a timeout, a matcher).
 _HOOK_RUN = re.compile(r"""([^\s"']*AgentKit[/\\]+tools[/\\]+uak(?:\.cmd|\.py)?)\\?["']?\)?\s+hook\s+([a-z][a-z-]*)"""
                        r"""(?:\s+--agent\s+([A-Za-z0-9_-]+))?""")
+# 9.9: Factory Droid, Goose and Qwen Code put the launcher path into a shell variable `f="..."` and run `exec sh "$f"`.
+_HOOK_VAR_RUN = re.compile(
+    r"""f=\\?["']([^"'\n]*AgentKit[/\\]+tools[/\\]+uak(?:\.cmd|\.py)?)\\?["'];[^;\n]*;[^\n]*?"""
+    r"""\\?["']\$f\\?["']\s+hook\s+([a-z][a-z-]*)(?:\s+--agent\s+([A-Za-z0-9_-]+))?"""
+)
 
 
 def hook_command_texts(item, depth=0):
-    """Every command text of a hook entry of any of the five agents' layouts: "command" (with "args", the form that
-    starts Python directly), "bash" and "powershell" (Copilot), and the handlers under "hooks" (Claude Code, Gemini
-    CLI, Antigravity)."""
+    """Every command text of a hook entry of any of the hooked agents' layouts: "command" (with "args", the form that
+    starts Python directly), "commandWindows" (Codex on Windows), "bash" and "powershell" (Copilot), and the handlers
+    under "hooks" (Claude Code, Gemini CLI, Antigravity, Codex, Qwen Code, Factory Droid, Goose)."""
     out = []
     if not isinstance(item, dict) or depth > 3:
         return out
@@ -145,7 +150,7 @@ def hook_command_texts(item, depth=0):
     if isinstance(command, str):
         args = item.get("args")
         out.append(" ".join([command] + [str(a) for a in args]) if isinstance(args, list) else command)
-    for key in ("bash", "powershell"):
+    for key in ("bash", "powershell", "commandWindows"):
         if isinstance(item.get(key), str):
             out.append(item[key])
     inner = item.get("hooks")
@@ -160,8 +165,9 @@ def hook_runs(item):
     that does not run AgentKit's hook. Two entries with the same set run the same hook calls."""
     found = set()
     for text in hook_command_texts(item):
-        for m in _HOOK_RUN.finditer(text):
-            found.add((m.group(1).replace("\\", "/"), m.group(2), m.group(3) or ""))
+        for rx in (_HOOK_RUN, _HOOK_VAR_RUN):
+            for m in rx.finditer(text):
+                found.add((m.group(1).replace("\\", "/"), m.group(2), m.group(3) or ""))
     return frozenset(found)
 
 
@@ -176,16 +182,18 @@ def text_hook_lines(text, prefix=""):
     project that shares the workspace (its launcher sits in another folder) is not counted."""
     count = 0
     want = [part for part in prefix.replace("\\", "/").split("/") if part]
-    for m in _HOOK_RUN.finditer(text or ""):
-        parts = [part for part in m.group(1).replace("\\", "/").split("/") if part]
-        before = parts[:parts.index("AgentKit")] if "AgentKit" in parts else []
-        if want:
-            # a folder name with a space is cut at the space by the pattern: compare the last word of the last part
-            mine = before[-len(want):] == want or (bool(before) and before[-1] == want[-1].split(" ")[-1])
-        else:
-            last = before[-1] if before else ""
-            mine = not last or last[0] in "$.(%" or "}" in last or ":" in last
-        count += 1 if mine else 0
+    body = text or ""
+    for rx in (_HOOK_RUN, _HOOK_VAR_RUN):
+        for m in rx.finditer(body):
+            parts = [part for part in m.group(1).replace("\\", "/").split("/") if part]
+            before = parts[:parts.index("AgentKit")] if "AgentKit" in parts else []
+            if want:
+                # a folder name with a space is cut at the space by the pattern: compare the last word of the last part
+                mine = before[-len(want):] == want or (bool(before) and before[-1] == want[-1].split(" ")[-1])
+            else:
+                last = before[-1] if before else ""
+                mine = not last or last[0] in "$.(%" or "}" in last or ":" in last
+            count += 1 if mine else 0
     return count
 
 

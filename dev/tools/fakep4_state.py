@@ -121,12 +121,14 @@ def main(argv):
     flags = []
     files = []
     change = "default"
+    change_given = False
     i = 0
     while i < len(rest):
         a = rest[i]
-        if a in ("-c", "-t", "-T", "-d", "-F") and i + 1 < len(rest):
+        if (a in ("-c", "-t", "-T", "-F") or (a == "-d" and cmd != "change")) and i + 1 < len(rest):
             if a == "-c":
                 change = rest[i + 1]
+                change_given = True
             i += 2
             continue
         if a.startswith("-") and a != "-":
@@ -300,6 +302,8 @@ def main(argv):
             data["changes"][str(n)] = "pending"
             print("Change %d created." % n)
         elif "-d" in flags or files:
+            if files:
+                data["changes"].pop(str(files[0]), None)
             print("Change %s deleted." % (files[0] if files else ""))
     elif cmd == "sync":
         for arg, hits in expand(data, files):
@@ -338,7 +342,7 @@ def main(argv):
                 out("%s - reopened; change %s" % (p, change))
     elif cmd == "opened":
         for p, o in sorted(data["opened"].items()):
-            if change in ("default", str(o["change"])) and str(o["change"]) == str(change):
+            if not change_given or str(o["change"]) == str(change):
                 print("... depotFile //depot/%s" % p.lstrip("/").replace(os.sep, "/"))
                 print("... clientFile %s" % p)
                 print("... action %s" % o["action"])

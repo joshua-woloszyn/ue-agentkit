@@ -1,0 +1,9 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Local build and test scratch folders
+dev/build/
+dev/work-tests/
+UE_AgentKit_v*/
+UE_AgentKit_v*.zip

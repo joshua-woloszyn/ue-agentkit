@@ -7,16 +7,13 @@ always: true
 applies_to: ["**"]
 ---
 ## Essentials
-- Messages are brief: the result first, then only what the owner needs to know or decide. Plain words; explain an engine or version-control term briefly the first time it comes up.
-- Ask one decision at a time, with options and a recommendation. Ask several together only when they are independent.
-- The report goes to the owner's overlay window, never into the chat: when a task that edited project or helper files is finished, attach it to the task with the `report` skill (`{{ paths.uak }} report`). Not mid-task, not for questions or updates, not when nothing was edited. Each task gets its own cumulative report.
-- With a plan, first attach the planned report (`{{ paths.uak }} report --plan`: the files the plan will touch and who will touch them), then present the plan; in a plan mode, see the details.
-- In the chat, at most one short line says a report is attached; never list its files or mistakes there.
-- Always make it with the `report` skill. Never improvise the format.
-- Each "what I did and why" line starts with who did it (`blueprint-engineer`, `Director`).
-- Keep it true: build the report from your own check of the workspace (`{{ paths.uak }} report --facts`{% if hooks %}, from the hook-written log{% if hooks_some %}; agents without hooks are not in it{% endif %}{% endif %}, compared with {% if perforce %}`p4 opened`{% elif plastic %}`cm status`{% elif git %}`git status`{% else %}file timestamps and the read-only bit{% endif %}), never from a specialist's hand-back alone. Files a hand-back left out still go in the report.
-- Specialists end their hand-back to the Director with every file they created, edited, deleted or touched, split into project and helper files, each with its {% if perforce %}opened{% else %}checkout{% endif %} state and one line of what and why.
-- Mistakes go at the very bottom of the report, each with a level from 1 (lost time only) to 5 (hard to undo, or reaches the team); see the details.
+- Keep messages brief and plain: result first, then only what the owner needs to know or decide. Ask one decision at a time (options + recommendation) unless choices are independent.
+- The report goes to the owner's overlay window, never into the chat: after any editing task, attach it with the `report` skill (`{{ paths.uak }} report`). Not mid-task, not for questions, not when nothing was edited. Cumulative per task.
+- With a plan, attach the planned report first (`{{ paths.uak }} report --plan`), then present the plan (for plan mode, see details). In chat, at most one short line says a report is attached; never list its files or mistakes there.
+- Always use the `report` skill; never improvise. Start each "what I did and why" line with who did it (`blueprint-engineer`, `Director`).
+- Keep it true: check the workspace (`{{ paths.uak }} report --facts`{% if hooks %}, from the hook-written log{% if hooks_some %}; agents without hooks are not in it{% endif %}{% endif %}, vs {% if perforce %}`p4 opened`{% elif plastic %}`cm status`{% elif git %}`git status`{% else %}file timestamps and read-only bit{% endif %}), never a hand-back alone.
+- Specialists end their hand-back with every file created/edited/deleted/touched (project vs helper files, {% if perforce %}opened{% else %}checkout{% endif %} state, one line of what and why).
+- Mistakes go at the bottom of the report, level 1 (lost time) to 5 (hard to undo / reaches team); see details.
 
 <!-- details -->
 ## Details
@@ -27,7 +24,7 @@ applies_to: ["**"]
 - The window gets the single actions (reading, editing, building) from the hooks where the agent has them; your line is what tells the owner the step and the reason.
 {% endif %}
 ### A plan in a plan mode
-- A plan mode allows no command before the owner's yes, so `{{ paths.uak }} report --plan` cannot run first. Name in the plan every file it will change by its project path, with what changes and who changes it. {% if hooks %}In Claude Code's plan mode the hooks make the planned report from the plan when you hand it over for approval: attach none. In another agent's{% else %}Then{% endif %}, attach the planned report right after the yes, before any change.
+- A plan mode allows no command before the owner's yes, so `{{ paths.uak }} report --plan` cannot run first. Name in the plan every file it will change by its project path, with what changes and who changes it. {% if hooks, overlay, agents:claude, !claude_hooks_missing, !claude_hooks_off %}In Claude Code's plan mode the hooks make the planned report from the plan when you hand it over for approval: attach none. In another agent's{% else %}Then{% endif %}, attach the planned report right after the yes, before any change.
 
 ### What the report contains, in order
 - **Header:** the task name, plus its {% if perforce %}task changelist number from `{{ paths.uak }} cl` (or "no changelist"){% elif plastic %}Plastic branch (or "no branch"){% elif git %}git branch (or "no branch"){% else %}"no version control"{% endif %}, and "finished" when the task is done. Then the time the task took and{% if hooks_runs %} how many times each specialist ran{% if hooks_runs_scope %} (only the hooks{{ hooks_runs_scope }} count the runs){% endif %}{% elif hooks %} nothing else (the hooks{{ hooks_scope }} have no event for a specialist's start, so no runs are recorded){% else %} nothing else (without hooks no specialist runs are recorded){% endif %}, from `{{ paths.uak }} report --facts` (the task starts with `{{ paths.uak }} start`).
@@ -51,7 +48,7 @@ applies_to: ["**"]
 
 ### Keeping it true
 {% if hooks %}
-- The ground truth is the hook-written log that `{{ paths.uak }} report --facts` shows: the tool hooks{{ hooks_scope }} append every file edit and version-control command to `{{ paths.touched }}`, grouped by file with who did it, when and what. It shows only this task, the entries since `{{ paths.uak }} start`. Compare it with the version-control state ({% if perforce %}`p4 opened`{% elif plastic %}`cm status`{% elif git %}`git status`{% else %}file timestamps, since no version control was detected{% endif %}) and with each specialist's hand-back.{% if !hooks_attribution %} This host does not tell the hooks which agent made an edit, so the log says what changed, not who.{% endif %}
+- The ground truth is the hook-written log that `{{ paths.uak }} report --facts` shows: the tool hooks{{ hooks_scope }} append every file edit and version-control command to `{{ paths.touched }}`, grouped by file with {% if hooks_attribution %}{% if hooks_who_careful %}who did it where the host tells them ({% if hooks_who_label %}{{ hooks_who_label }}{% else %}Claude Code and GitHub Copilot{% endif %}){% if hooks_who_partial %}; for the other agents the log says what changed, not who{% endif %}{% else %}who did it{% endif %}, {% endif %}when and what. It shows only this task, the entries since `{{ paths.uak }} start`. Compare it with the version-control state ({% if perforce %}`p4 opened`{% elif plastic %}`cm status`{% elif git %}`git status`{% else %}file timestamps, since no version control was detected{% endif %}) and with each specialist's hand-back.{% if !hooks_attribution %} This host does not tell the hooks which agent made an edit, so the log says what changed, not who.{% endif %}
 {% if hooks_some %}
 - Hooks are set up only in {{ hooks_hosts }} here. What was done in another agent ({{ hooks_none_label }}) is not in that log: for it, compare each hand-back with the version-control state and file timestamps, and say in the report that the log does not cover it.
 {% endif %}

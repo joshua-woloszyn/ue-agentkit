@@ -777,8 +777,9 @@ def vcs(start_dir):
         return "perforce", os.path.abspath(start_dir)
     if util.which("p4") and not OFFLINE:
         try:
+            kw = {"creationflags": 0x08000000} if util.IS_WINDOWS else {}
             out = subprocess.run(["p4", "-ztag", "-F", "%clientRoot%", "info"], cwd=start_dir, timeout=4,
-                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **kw).stdout
             out = vcs_mod.decode_output(out).strip()
             if out and os.path.abspath(start_dir).lower().startswith(os.path.abspath(out).lower()):
                 return "perforce", os.path.abspath(out)
@@ -1112,18 +1113,32 @@ def editor_running(project):
     """True if an editor process appears to have this project open (best effort)."""
     try:
         if util.IS_WINDOWS:
+            kw = {"creationflags": 0x08000000}
             out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], stdout=subprocess.PIPE,
-                                 stderr=subprocess.DEVNULL, timeout=8).stdout.decode("utf-8", "replace")
+                                 stderr=subprocess.DEVNULL, timeout=8, **kw).stdout.decode("utf-8", "replace")
             if not re.search(r'"(UnrealEditor|UE4Editor)\.exe"', out):
                 return False
-            # Narrow down via command lines when wmic/powershell is available.
+            # Narrow down via command lines: PowerShell Get-CimInstance first (Win11 24H2 removed wmic), wmic fallback.
             try:
-                cmd = subprocess.run(["wmic", "process", "where", "name like '%Editor.exe'", "get", "CommandLine"],
-                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8).stdout.decode("utf-8", "replace")
-                if cmd.strip():
-                    return project.filename.lower() in cmd.lower() or project.name.lower() in cmd.lower()
+                ps_script = ("Get-CimInstance -ClassName Win32_Process -Filter "
+                             "\"Name='UnrealEditor.exe' OR Name='UE4Editor.exe'\" | "
+                             "Select-Object -ExpandProperty CommandLine")
+                cmd = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8, **kw)
+                text = cmd.stdout.decode("utf-8", "replace")
+                if cmd.returncode == 0 and text.strip():
+                    return project.filename.lower() in text.lower() or project.name.lower() in text.lower()
             except (OSError, subprocess.SubprocessError):
                 pass
+            if util.which("wmic"):
+                try:
+                    cmd = subprocess.run(["wmic", "process", "where", "name like '%Editor.exe'", "get", "CommandLine"],
+                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8,
+                                         **kw).stdout.decode("utf-8", "replace")
+                    if cmd.strip():
+                        return project.filename.lower() in cmd.lower() or project.name.lower() in cmd.lower()
+                except (OSError, subprocess.SubprocessError):
+                    pass
             return True
         out = subprocess.run(["ps", "-ax", "-o", "command"], stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, timeout=8).stdout.decode("utf-8", "replace")

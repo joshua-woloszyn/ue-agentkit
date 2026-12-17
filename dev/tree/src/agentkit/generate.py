@@ -764,7 +764,7 @@ def hooks_switched_off(agent, docs):
             group = d.get(adapters_mod.ANTIGRAVITY_HOOK_NAME)
             if isinstance(group, dict) and group.get("enabled") is False:
                 return '"enabled": false under "%s"' % adapters_mod.ANTIGRAVITY_HOOK_NAME
-    elif agent == "claude":
+    elif agent in ("claude", "qwen"):
         values = [d.get("disableAllHooks") for d in docs if isinstance(d.get("disableAllHooks"), bool)]
         if values and values[-1]:
             return '"disableAllHooks": true'
@@ -783,12 +783,26 @@ def hooks_switched_off(agent, docs):
 
 def hooks_switch_at(agent, docs):
     """The place in `docs` of the file whose setting switches the hooks off (hooks_switched_off), or -1. For Claude
-    Code that is the last of the user's own file, settings.json and settings.local.json that has the key: the file
-    to name to the owner, which is not always the file that holds the hook lines. uak.py has the same function."""
-    if agent == "claude":
+    Code and Qwen Code that is the last file that has the key: the file to name to the owner, which is not always the
+    file that holds the hook lines. uak.py has the same function."""
+    if agent in ("claude", "qwen"):
         at = [i for i, d in enumerate(docs) if isinstance(d, dict) and isinstance(d.get("disableAllHooks"), bool)]
         return at[-1] if at and docs[at[-1]]["disableAllHooks"] else -1
     return next((i for i, d in enumerate(docs) if hooks_switched_off(agent, [d])), -1)
+
+
+def _goose_plugin_disabled(writer):
+    """9.9: check .config/goose/settings.json (project workspace, then user home) for ue-agentkit in disabledPlugins,
+    matching uak.py goose_plugin_off. Returns (why, path, is_user)."""
+    proj_rel = ".config/goose/settings.json"
+    user_path = os.path.join(util.home(), ".config", "goose", "settings.json")
+    for rel_or_abs, raw, is_user in ((proj_rel, writer._read_bytes(proj_rel), False),
+                                     (user_path, _file_bytes(user_path), True)):
+        doc = _json_dict(raw)
+        names = doc.get("disabledPlugins") if isinstance(doc, dict) else None
+        if isinstance(names, list) and adapters_mod.GOOSE_PLUGIN in names:
+            return '"disabledPlugins" names %s' % adapters_mod.GOOSE_PLUGIN, rel_or_abs, is_user
+    return "", "", False
 
 
 def unready_hooks(writer, outputs, old, hook_files, prefix="", skip=()):
@@ -880,6 +894,10 @@ def unready_hooks(writer, outputs, old, hook_files, prefix="", skip=()):
                 at = hooks_switch_at(aid, docs)
                 switch = both[at] if at >= 0 else path
                 user = aid == "claude" and at == 0
+            elif aid == "goose":
+                goff, gwhere, guser = _goose_plugin_disabled(writer)
+                if goff:
+                    kind, why, switch, user = "off", goff, gwhere, guser
         if kind and user:
             if aid in user_said:
                 continue                # said once: it holds for the workspace's file and for the copy
@@ -989,8 +1007,11 @@ def overlay_note(facts, enabled):
     """Setup's note on the overlay window (6.3): how it opens, what feeds it for the agents of this project, and how
     to switch it off."""
     uak = facts["paths"]["uak"]
-    hooked = [short_name(a.name) for a in enabled.values() if a.get("hooks")] if facts.get("hooks") else []
-    others = [short_name(a.name) for a in enabled.values() if not a.get("hooks") or not facts.get("hooks")]
+    missing = set(facts.get("hooks_missing") or [])
+    hooked = [short_name(a.name) for aid, a in enabled.items() if a.get("hooks") and aid not in missing] \
+        if facts.get("hooks") else []
+    others = [short_name(a.name) for aid, a in enabled.items()
+              if not a.get("hooks") or not facts.get("hooks") or aid in missing]
     if hooked:
         feed = "In %s the hooks tell it what each action is%s." % (
             join_names(hooked), "; Claude Code also tells it about reads, searches and hand-offs, through hook "
@@ -1043,25 +1064,31 @@ def hooks_notes(hook_files, written, facts, vcs_name, guessed=False):
                          "its" if len(none) == 1 else "their"))
     claude_hooks = "claude" in ids
     # hosts that read their settings only from the folder they are started in (never from a parent folder)
-    start_only = [name for i, name, path in hook_files if path in written and i in ("claude", "gemini")]
+    start_ids = ("claude", "gemini", "factory", "qwen", "goose")
+    start_only_rows = [(i, name, path) for i, name, path in hook_files if path in written and i in start_ids]
+    start_only = [name for _i, name, _p in start_only_rows]
     if start_only:
         prefix = facts["paths"].get("project") or ""
-        copies = [prefix + path for i, _n, path in hook_files if path in written and i in ("claude", "gemini")]
+        copies = [prefix + path for _i, _n, path in start_only_rows]
         broken = set(r["path"] for r in facts.get("hooks_unready") or [] if r.get("copy"))
         copies = [c for c in copies if c in written and c not in broken] if prefix else []
+        has_line = any(i != "goose" for i, _n, _p in start_only_rows)
+        has_goose = any(i == "goose" for i, _n, _p in start_only_rows)
+        line_note = (" A session with hooks%s begins with the line \"UE AgentKit %s hooks are active\"; without that "
+                     "line, the instructions tell the agent to stop and tell you."
+                     % (" (except Goose)" if has_goose else "",
+                        (facts.get("generator") or {}).get("version") or VERSION)) if has_line else ""
         # what to do first, then why, in short sentences (the owner is no expert)
         notes.append("%s read%s the hooks and deny rules only from the folder %s started in. So start %s in the "
                      "folder named under 'Open your agent in' below%s. Started in any other folder, the agent has no "
                      "hooks. That also goes for an agent another program starts, such as the Unreal Assistant panel "
-                     "of UE 5.9 (Epic does not say which folder it uses). A session with hooks begins with the line "
-                     "\"UE AgentKit %s hooks are active\"; without that line, the instructions tell the agent to "
-                     "stop and tell you." % (
-                         " and ".join(start_only), "s" if len(start_only) == 1 else "",
+                     "of UE 5.9 (Epic does not say which folder it uses).%s" % (
+                         join_names(start_only), "s" if len(start_only) == 1 else "",
                          "it is" if len(start_only) == 1 else "they are",
                          "it" if len(start_only) == 1 else "them",
                          ", or the project folder %s, which has its own copy of them (%s)" % (
                              prefix, ", ".join(copies)) if copies else "",
-                         (facts.get("generator") or {}).get("version") or VERSION))
+                         line_note))
     if util.IS_WINDOWS and claude_hooks:
         if adapters_mod.claude_hook_python(facts):
             notes.append("Claude Code's hook lines start Python directly (%s), so they need no Git Bash; they need "

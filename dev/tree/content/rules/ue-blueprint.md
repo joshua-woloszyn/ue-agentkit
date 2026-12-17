@@ -61,7 +61,7 @@ applies_to: ["Content/**"]
 {% if editor_link %}
 ### Scripting Blueprints
 Full list in `{{ paths.agentkit }}rules/ue-editor-link.md` (Editor Python limits and traps); the short version:
-- Editor Python cannot place nodes, link pins, create overrides, or set RPC (remote procedure call) flags, replication flags or struct members{% if native_mcp %}: graph work goes through the `BlueprintTools` toolset{% else %}: graph work is exact numbered steps for the human{% if cpp %} or a `BlueprintCallable` C++ function{% endif %}{% endif %}.
+- Editor Python cannot place nodes, link pins, create overrides, or set RPC (remote procedure call) flags, replication flags or struct members{% if native_mcp %}: graph work goes through the `BlueprintTools` toolset{% if graph_plugin %} (and `unreal.AgentKitGraphLibrary` for comment boxes and exact positions, `uak-graph-text` skill){% endif %}{% elif graph_plugin %}: graph work goes through the installed AgentKitGraph plugin ({% if bridge %}`ue_graph_*` tools or {% endif %}`unreal.AgentKitGraphLibrary`, `uak-graph-text` skill){% else %}: graph work is paste-able graph text (`uak-graph-text` skill) or exact numbered steps for the human{% if cpp %} or a `BlueprintCallable` C++ function{% endif %}{% endif %}.
 - `BlueprintInternalUseOnly` functions (`Ease`, `BeginDeferredActorSpawnFromClass`) cannot be called from scripts or pasted into graphs.
 - A new override graph carries an automatic "Parent" call wired to its result, and a new child Blueprint gets disabled placeholder events: remove or rewire them.
 - Re-importing a custom event while the compiled class still has the old one drops its RPC flags: remove the old one, compile, then import.

@@ -94,15 +94,23 @@ def check_editor(facts, report, timeout=2.0):
         return
     url = facts["editor"]["url"]
     try:
-        from urllib import request
+        from urllib import error, request
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {},
             "clientInfo": {"name": "agentkit-doctor", "version": "1"}}}).encode("utf-8")
-        req = request.Request(url, data=body, headers={"Content-Type": "application/json",
-                                                       "Accept": "application/json, text/event-stream"})
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        tok = (os.environ.get("UAK_BRIDGE_TOKEN") or "").strip()
+        if tok:
+            headers["Authorization"] = "Bearer " + tok
+        req = request.Request(url, data=body, headers=headers)
         with request.urlopen(req, timeout=timeout) as resp:
             resp.read(200)
         report.ok("editor MCP server answers at %s" % url)
+    except error.HTTPError as exc:
+        if exc.code in (401, 403):
+            report.warn("editor MCP server at %s refused the token (HTTP %d: check UAK_BRIDGE_TOKEN)" % (url, exc.code))
+        else:
+            report.warn("editor MCP server at %s answered HTTP %d" % (url, exc.code))
     except Exception:
         report.warn("editor MCP server not reachable at %s (fine if the editor is closed; start it with `uak editor`)" % url)
 
@@ -119,11 +127,12 @@ def check_codex_trust(workspace, report):
     if trusted:
         report.ok("Codex trusts this project (project .codex/ config will load)")
     else:
-        report.warn("Codex does not trust %s yet, so .codex/config.toml and .codex/agents are ignored. Run `codex` "
-                    "in that folder and accept the trust prompt." % workspace)
+        report.warn("Codex does not trust %s yet, so .codex/config.toml, .codex/agents and .codex/hooks.json are "
+                    "ignored. Run `codex` in that folder and accept the trust prompt." % workspace)
 
 
 def check_versions(enabled, report):
+    kw = {"creationflags": 0x08000000} if util.IS_WINDOWS else {}
     for a in enabled.values():
         cmds = (a.get("detect") or {}).get("commands", [])
         found = next((c for c in cmds if util.which(c)), None)
@@ -131,7 +140,7 @@ def check_versions(enabled, report):
             continue
         try:
             out = subprocess.run([util.which(found), "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                 timeout=8).stdout.decode("utf-8", "replace").strip().splitlines()
+                                 timeout=8, **kw).stdout.decode("utf-8", "replace").strip().splitlines()
             ver = out[0] if out else "?"
         except (OSError, subprocess.SubprocessError):
             ver = "?"

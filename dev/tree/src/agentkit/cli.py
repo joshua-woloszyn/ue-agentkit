@@ -356,7 +356,7 @@ class Session(object):
                 before = (self.state.load_manifest() or {}).get("generator_version")
             except StateError:
                 before = None
-            if before and version_tuple(before) < (6, 4, 0):
+            if before and version_tuple(before) < version_tuple("6.4"):
                 return ("Delegation stays flexible, as this project has it saved. New setups use strict since 6.4 "
                         "(the Director changes no project file itself). To switch this project, run setup with "
                         "--delegation strict.")
@@ -424,16 +424,22 @@ class Session(object):
         self.detected = profile.detected_snapshot(self.det)
         if saved is not None and not self.args.uninstall:
             answers = self.redetect(answers, saved, extra)
+        explicit_agents = set()
         if extra is not None:
             answers = profile.merge_answers(answers, extra)
+            if isinstance(extra.get("agents"), list):
+                explicit_agents.update(a for a in extra["agents"] if isinstance(a, str))
             if extra.get("editor_port") is not None:
                 self.port_follows_link = False
         if not answers.get("agents") and saved is None:
             installed = [aid for aid, a in self.registry.items() if a.installed(self.det.workspace)]
             answers["agents"] = installed or list(TIER_A_DEFAULT)
         if self.args.agents is not None:
-            answers["agents"] = [a.strip() for a in self.args.agents.split(",") if a.strip()]
+            parsed = [a.strip() for a in self.args.agents.split(",") if a.strip()]
+            answers["agents"] = parsed
+            explicit_agents.update(parsed)
         for a in self.args.add_agent:
+            explicit_agents.add(a)
             if a not in answers["agents"]:
                 answers["agents"].append(a)
         for a in self.args.remove_agent:
@@ -495,6 +501,10 @@ class Session(object):
             answers["editor_port"] = profile.link_port(self.det, answers.get("editor_link"))
         unknown = [a for a in answers["agents"] if a not in self.registry]
         if unknown:
+            explicit_unknown = [a for a in unknown if a in explicit_agents]
+            if explicit_unknown:
+                raise StateError("unknown agent id(s): %s (see --list-agents). Nothing was changed."
+                                 % ", ".join(explicit_unknown))
             self.console.warn("unknown agent id(s): %s (see --list-agents)" % ", ".join(unknown))
             answers["agents"] = [a for a in answers["agents"] if a in self.registry]
         return answers, saved is None
@@ -1902,13 +1912,13 @@ class Session(object):
 
     def seal_new_rules(self, plan):
         """10.3: a setup that has just made ALL of the project's rule files (the 15 switches, each on, and the empty
-        lists) keeps them as the accepted copy in the app's folder, when the app is on this computer and has no copy
-        for this project yet. From then on a change to those files that the owner did not make in the app (or
-        accept with `uak rules --accept`) cannot make the rules looser. Rule files that were there before are the
-        owner's to look at first: the app keeps the copy when its Project rules page is opened."""
+        lists) keeps them as the accepted copy in the app's folder when no copy exists for this project yet (creating
+        the folder if needed so CLI-only Windows, macOS and Linux setups get the same wall). From then on a change to
+        those files that the owner did not make in the app (or accept with `uak rules --accept`) cannot make the rules
+        looser. Rule files that were there before are the owner's to look at first."""
         try:
             home = projects.app_home()
-            if not os.path.isdir(home) or os.path.isfile(hookrules.seal_path(self.project.dir, home)):
+            if os.path.isfile(hookrules.seal_path(self.project.dir, home)):
                 return
             made = set(a.path.replace("\\", "/").lower() for a in plan.actions if a.op == "create")
             want = ["agentkit/custom/%s/%s.json" % (hookrules.RULES_DIR, r) for r in hookrules.RULE_IDS] + \

@@ -35,8 +35,8 @@ Brief `housekeeper` with exactly what the human chose: the groups, the files, an
 
 ## 4. The kit's own records
 These are not the Housekeeper's: run the command yourself, only for what the human chose:
-- overlay history: `{{ paths.uak }} overlay --clear-history 30d` (or the time the human gave){% if hooks %}; the hooks ask the human once more{% endif %};
-- touched-files log: `{{ paths.uak }} touched --clear` (the overlay's history keeps the earlier tasks){% if hooks %}; the hooks ask the human once more{% endif %};
+- overlay history: `{{ paths.uak }} overlay --clear-history 30d` (or the time the human gave){% if hooks %}; the hooks{{ hooks_scope }} ask the human once more{% endif %};
+- touched-files log: `{{ paths.uak }} touched --clear` (the overlay's history keeps the earlier tasks){% if hooks %}; the hooks{{ hooks_scope }} ask the human once more{% endif %};
 - hand-off note: `{{ paths.uak }} handoff --done N` for each item the human says is done.
 Snapshots are never cleaned here: `{{ paths.uak }} backup` keeps the newest ones by itself, and deleting older ones is the human's own job.
 

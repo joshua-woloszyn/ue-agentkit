@@ -173,10 +173,6 @@ Keeping this file up to date (in the tree: `tree/content/kit/OPEN_BUGS.md`):
 - [2] the overlay's checklist needs Claude Code - `activity_event` - no other agent passes its step list to a
   hook, so the part is not drawn there; and the shape of TaskCreate's answer was not seen in a real session (if
   the number is not found, states go to the steps from the top down)
-- [2] the overlay's touched-files icon needs Claude Code and was not tried in a real session -
-  `touched_list_widget`, `touched_list_text` - that the desktop app's visual tool passes the PreToolUse line with
-  its `widget_code`, and that `last_assistant_message` holds the whole last message, rest on the documentation; if
-  either is not so, no icon appears and nothing else changes
 - [2] the overlay's history was not run on Windows or a Mac - `overlay.py` (`_wheel`, `_drag_bar`) - Tk reports
   the mouse wheel differently there (`<MouseWheel>` with a delta; the code reads it and the X11 buttons 4 and 5);
   only the X11 form was run, with a simulated mouse. The same holds for the History menu and the question before
@@ -199,8 +195,6 @@ Keeping this file up to date (in the tree: `tree/content/kit/OPEN_BUGS.md`):
 - [2] `cd "$CLAUDE_PROJECT_DIR/Source"` and then a write passes for the strict Director - `uak hook` (folder
   tracking) - a `cd` to a folder named through a variable the line does not set is not followed (bug check of 6.8;
   the other half, plain file names after `cd AgentKit/tools`, is fixed in 7.1)
-- [2] agents may overwrite the setup launchers `AgentKit/agentkit` and `agentkit.cmd` - `classify_path` (bug check
-  of 6.8)
 - [2] harmless commands refused - `uak hook` - the code reviewer's `git branch --contains`, `git config user.name`
   and `uak overlay --text`; a specialist's `rm -rf Intermediate/Build`, a `.dll` under
   `Plugins/<Name>/.../ThirdParty/`, a source file in a folder named `Saved` inside `Source/` (bug checks of 6.8
@@ -218,7 +212,6 @@ Keeping this file up to date (in the tree: `tree/content/kit/OPEN_BUGS.md`):
   while setup reports the new version (bug check of 6.8)
 - [2] `AgentKit` as a link to a folder outside the project - setup - "Done" with 44 files refused, and the hook
   lines point at a missing program (bug check of 6.8)
-- [2] a typo in `--agents` (`cusor`) only warns - setup - it goes on without that agent (bug check of 6.8)
 - [2] `--json` output is not JSON for many commands - `uak` - `build` (also `--background`), `report`, `start`
   without a name, `gen-project-files`, `clangdb`, `package`, `server`, `editor`, `clients`, `touched --new-task`
   and `--clear`, and the engine commands with `--dry-run` (bug checks of 6.8 and 7.0)
@@ -228,14 +221,7 @@ Keeping this file up to date (in the tree: `tree/content/kit/OPEN_BUGS.md`):
 - [2] `--dry-run` messages say the work was done ("cleared", "Filed item 1") - `uak` (bug check of 6.8)
 - [2] the editor bridge gives no answer or a wrong error for some malformed requests - bridge plugin; from reading
   and a stand-in only (bug check of 6.8)
-- [2] graph edits can be partly applied while the answer is only an error, and a function's entry node can be
-  deleted - graph plugin, bridge; from reading only (bug check of 6.8)
 - [2] two projects' overlay windows open in the same spot, one hiding the other - `overlay.py` (bug check of 6.8)
-- [2] QUICKSTART and setup's last lines name `AgentKit/agentkit.cmd` where macOS and Linux need
-  `AgentKit/agentkit` - docs, setup - "Preview first with `AgentKit/agentkit.cmd --dry-run`", the "Re-run" line
-  and the note on Windows commands (bug checks of 6.8 and 7.0)
-- [2] QUICKSTART says uninstall keeps "backups", but `uak backup` snapshots go with `AgentKit/.local/` - docs (bug
-  check of 6.8)
 - [2] four test checks fail on Python 3.8 - `tools/` - two expect a crash 3.8 handles, one compares bytes too
   strictly, one is a one-second timing edge; a maintainer on 3.8 cannot ship (bug check of 6.8)
 - [2] a custom rule with the id of a built-in one replaces its text, and setup does not name it - setup -
@@ -290,8 +276,6 @@ Keeping this file up to date (in the tree: `tree/content/kit/OPEN_BUGS.md`):
   AgentKitGraph" (bug check of 7.0)
 - [2] `uak test --help` gives 3600 s as the time limit; in the open editor a run stops at 1800 - `uak test` (bug
   check of 7.0)
-- [2] the replication audit's script step cannot be done by the code reviewer - skill `uak-replication-audit` - it
-  has no tool to write the script (bug check of 7.0)
 - [2] with the game in a subfolder, concrete paths in the texts lose the project folder after the first list item
   - generated texts (bug check of 7.0)
 - [2] with the bridge on UE 5.8 and newer, `AGENTS.md` says editor Python cannot place nodes while other texts
@@ -312,9 +296,6 @@ Keeping this file up to date (in the tree: `tree/content/kit/OPEN_BUGS.md`):
   odd file name - `uak hook` - a PowerShell call is judged right since 7.1 (found in 7.1)
 - [1] entries that mean "every file" are taken on the Project rules page - `hookrules.clean_entry` - `?*`, `*/*`
   (only `.`, `*`, `**`, `/`, `*.*` are refused) (review of 10.2)
-- [1] older texts in the docs - `QUICKSTART.md`, README "New in 9.6" - "the five agents that have hook lines", "at
-  most once a day", the More menu's old entries; a project that was updated keeps its old
-  `AgentKit/custom/README.md` (review of 10.2)
 - [1] with "Role limits" off the Housekeeper's delete of a leftover setup file is asked about - `_decide_stock`
   (review of 10.2)
 - [1] touched-files lists sent before 6.7 are not in the overlay's history - `note_touched_list` - the log carries
@@ -359,16 +340,10 @@ Keeping this file up to date (in the tree: `tree/content/kit/OPEN_BUGS.md`):
 - [1] an interrupted earlier task's time counts up to the next request - `Feed` (bug check of 6.8)
 - [1] in a task of more than 4000 actions the first ones are dropped - `STEPS_MAX` (bug check of 6.8)
 - [1] files with odd names in the history folder survive "delete all of it" - `history_files` (bug check of 6.8)
-- [1] the README says old projects get flexible delegation on update; they get strict, with a note - README (bug
-  check of 6.8)
-- [1] the read-only roles' Perforce text tells them to `p4 edit`, which they may not do - role texts (bug check of
-  6.8)
 - [1] `p4 move` is asked about with a message about submit and delete - `_VCS_ASK_RULES` (bug check of 6.8)
 - [1] two different Editor Preferences paths are given for the MCP settings - texts (bug check of 6.8)
 - [1] an older README section gives an outdated menu label, and one still says hooks take a quarter second -
   README (bug check of 6.8)
-- [1] an agent text says the safety rules live in `tools/uak.py` (since 6.8 in `uak_main.py`) - texts (bug check
-  of 6.8)
 - [1] no Python version check in `uak.cmd`, and a double-clicked setup with a too old Python closes at once -
   `uak.cmd`, setup's cmd part (bug check of 6.8)
 - [1] reaching the project through a folder link loses the fast start - `uak_start.py` (`_key` compares the
@@ -386,11 +361,7 @@ Keeping this file up to date (in the tree: `tree/content/kit/OPEN_BUGS.md`):
 - [1] the kit and the window still count tasks differently for a few orders of lines - `_task_starts`, `Feed` (bug
   check of 7.0)
 - [1] a search action's detail shows the start of the full path - `overlay.py` (bug check of 7.0)
-- [1] read-only roles are told to write files or to run `uak now` where they have no tool for it, and the asset
-  audit names hooks in projects without them - generated texts (bug check of 7.0)
 - [1] roles that were switched off are still named in some texts - generated texts (bug check of 7.0)
 - [1] agents without subagents are told the specialists are subagents - generated texts (bug check of 7.0)
-- [1] the editor link rule for the bridge says two things about a graph plugin - `ue-editor-link.md` (bug check of
-  7.0)
 - [1] small slips in the docs - where the custom README says a file goes and what `applies_to` takes; "commit" in
   a Perforce text; setup's `--help` does not list `--extract` (bug check of 7.0)

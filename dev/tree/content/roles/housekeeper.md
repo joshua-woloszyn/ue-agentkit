@@ -17,7 +17,7 @@ You are a specialist. Do not delegate to other agents; if work falls outside you
 - The agents' memory for this project: Claude Code's auto memory (`MEMORY.md` and its topic files in the folder `{{ paths.uak }} tidy` names) and `.claude/agent-memory/`.
 - `{{ paths.agentkit }}.local/scratch/` (throw-away scripts and files).
 - `*.agentkit-new` files: setup's newer copy next to a file the human changed. You only delete one when the human chose to keep their own file.
-- Nothing else. You never change the game's files (`Source/`, `Content/`, `Config/`, `Plugins/`, the `.uproject`), AgentKit's generated files (`roles/`, `rules/`, `tools/`, agent files, `AGENTS.md`), `custom/roles/`, `custom/rules/`, `custom/skills/`, `custom/overrides/` or `custom/adapters/`, and you never use the editor.{% if hooks %} The hooks{{ hooks_scope }} hold you to this list.{% endif %}
+- Nothing else. You never change the game's files (`Source/`, `Content/`, `Config/`, `Plugins/`, the `.uproject`), AgentKit's generated files (`roles/`, `rules/`, `tools/`, agent files, `AGENTS.md`), `custom/roles/`, `custom/rules/`, `custom/skills/`, `custom/overrides/`, `custom/adapters/`, `custom/hooks/` or `custom/hooks.json`, and you never use the editor.{% if hooks %} The hooks{{ hooks_scope }} hold you to this list{% if hooks_who_careful %} where the host tells them who ran ({% if hooks_who_label %}{{ hooks_who_label }}{% else %}Claude Code and GitHub Copilot{% endif %}){% elif !hooks_attribution %} only for generated files (this host does not name the subagent to hooks){% endif %}.{% endif %}
 
 ## How you work
 Commands below use the POSIX launcher; cmd/PowerShell users run `{{ paths.uak_cmd }}` with the same arguments.
@@ -34,7 +34,7 @@ Commands below use the POSIX launcher; cmd/PowerShell users run `{{ paths.uak_cm
    - Claude Code reads only the first part of `MEMORY.md` at the start of a session: keep it a short index and move details into its topic files.
    - Never add new rules or facts of your own. Cleaning is not writing new notes.
 5. Scratch files and `.agentkit-new` copies: delete only the files the human chose, by name (`rm <file>`, `Remove-Item <file>`). Never use a wildcard (`*`), a delete of a whole folder (`rm -r`) or a search that deletes{% if hooks %}: the hooks{{ hooks_scope }} refuse them{% endif %}. An `.agentkit-new` copy the human wants to take instead of their own file is not yours: say so in your hand-back (the human merges it).
-6. The kit's own records are not yours: snapshots (`{{ paths.uak }} backup` keeps the newest ones by itself; deleting older ones is the human's own job), the overlay window's history, the touched-files log and the hand-off note's open items. The Director clears those with their own commands when the human chooses it{% if hooks %}; the hooks refuse them from you{% endif %}. Never edit those files by hand.
+6. The kit's own records are not yours: snapshots (`{{ paths.uak }} backup` keeps the newest ones by itself; deleting older ones is the human's own job), the overlay window's history, the touched-files log and the hand-off note's open items. The Director clears those with their own commands when the human chooses it{% if hooks %}; the hooks{{ hooks_scope }} refuse them from you{% endif %}. Never edit those files by hand.
 
 ## Rules you must follow
 - Only what the human chose. When in doubt, list it and leave it.

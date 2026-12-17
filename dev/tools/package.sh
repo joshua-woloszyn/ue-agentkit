@@ -59,6 +59,7 @@ VERSION=$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' "$TREE/src/agentkit/__init__.
 [ "$NAME" = "UE_AgentKit_v$VERSION" ] || refuse "NAME must be exactly UE_AgentKit_v$VERSION, the tree's version (got '$NAME')"
 case "${BUNDLE_FLAGS:-}" in ""|--owner-approved-major) ;; *) refuse "BUNDLE_FLAGS may only be --owner-approved-major (got '$BUNDLE_FLAGS'): a release is always a real, recorded build" ;; esac
 [ -z "${UAK_ONLY_TESTS:-}" ] || refuse "UAK_ONLY_TESTS is set: a release runs every test (unset it)"
+[ -z "${UAK_60_ONLY:-}" ] || refuse "UAK_60_ONLY is set: a release runs every test (unset it)"
 # 9.0: a release ships the Windows installer of the UE AgentKit app (tools/build_installer.sh): its tools must be here
 # before the tests run, not after
 INSTALLER=0
@@ -87,6 +88,17 @@ if same_version:
                                                                                      name[len("UE_AgentKit_v"):]))
     print("Nothing was built, changed or deleted.")
     sys.exit(2)
+cur = os.path.realpath(out)
+while True:
+    if os.path.exists(os.path.join(cur, ".git")):
+        print("package: REFUSED: %s sits inside a git repository (%s). Package into a folder outside the repository "
+              "(for example /tmp/ue-agentkit-out) so release archives are never written into git." % (dest, cur))
+        print("Nothing was built, changed or deleted.")
+        sys.exit(2)
+    parent = os.path.dirname(cur)
+    if parent == cur:
+        break
+    cur = parent
 labels = ("the folder that holds tools/ (your work folder)", "the tools folder", "the source tree", "the docs folder")
 for label, path in zip(labels, sys.argv[3:]):
     real = os.path.realpath(path)
@@ -113,7 +125,13 @@ if [ -n "$(find "$FIX" -name '*.uproject' 2> /dev/null)" ]; then
   refuse "the fixtures hold a .uproject file; ship it as <name>.uproject.fixture (setup would find it as another project)"
 fi
 # the previous release: the same-files check must run before a release ships
-if [ -z "${UAK_PREV_RELEASE:-}" ] && [ $ARCHIVE = 1 ]; then UAK_PREV_RELEASE="$WORKDIR/ue_agentkit_setup.cmd"; fi
+if [ -z "${UAK_PREV_RELEASE:-}" ] && [ $ARCHIVE = 1 ]; then
+  if [ -f "$WORKDIR/ue_agentkit_setup.cmd" ]; then
+    UAK_PREV_RELEASE="$WORKDIR/ue_agentkit_setup.cmd"
+  elif [ -f "$WORKDIR/../releases/ue_agentkit_setup.cmd" ]; then
+    UAK_PREV_RELEASE="$WORKDIR/../releases/ue_agentkit_setup.cmd"
+  fi
+fi
 [ -n "${UAK_PREV_RELEASE:-}" ] || refuse "UAK_PREV_RELEASE is not set: set it to the previous release's ue_agentkit_setup.cmd (the check that projects get the same files as before must run before a release ships)"
 [ -f "$UAK_PREV_RELEASE" ] || refuse "UAK_PREV_RELEASE=$UAK_PREV_RELEASE does not exist"
 UAK_PREV_RELEASE="$(cd "$(dirname "$UAK_PREV_RELEASE")" && pwd)/$(basename "$UAK_PREV_RELEASE")"

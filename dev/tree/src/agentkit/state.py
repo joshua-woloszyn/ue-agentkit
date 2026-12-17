@@ -43,11 +43,14 @@ def _hostname():
 
 
 def version_tuple(text):
-    out = []
-    for piece in str(text or "0").split("."):
-        digits = "".join(ch for ch in piece if ch.isdigit())
-        out.append(int(digits or 0))
-    return tuple(out + [0] * (3 - len(out)))
+    """Order kit versions as decimal numbers (7.9 < 7.91 < 7.911 < 7.92 < 7.99 < 7.991 < 8.0), matching
+    projects.version_tuple and updates.version_key."""
+    parts = str(text or "0").split(".")
+    digits = lambda s: "".join(ch for ch in s if ch.isdigit())
+    major = int(digits(parts[0]) or 0) if parts else 0
+    minor = (digits(parts[1]) if len(parts) > 1 else "").rstrip("0")
+    patch = int(digits(parts[2]) or 0) if len(parts) > 2 else 0
+    return (major, minor, patch)
 
 
 # --------------------------------------------------------------------------- migrations

@@ -129,7 +129,7 @@ check "A rules/reporting.md generated" "test -f '$A/AgentKit/rules/reporting.md'
 check "A report skill in claude + agents dirs (7.8: no touched-files-list)" "test -f '$A/.claude/skills/report/SKILL.md' && test -f '$A/.agents/skills/report/SKILL.md' && ! test -e '$A/.claude/skills/touched-files-list'"
 check "A agent-safety: every agent of this project has hooks (9.9: Codex too), so the sentence names no agent and none is called hook-less" "grep -q 'Tool hooks enforce part of this' '$A/AgentKit/rules/agent-safety.md' && ! grep -q 'No hooks in' '$A/AgentKit/rules/agent-safety.md' && ! grep -q 'No hooks in' '$A/AGENTS.md'"
 check "A editor-link rule has scripting traps" "grep -qi 'Editor Python limits' '$A/AgentKit/rules/ue-editor-link.md'"
-check "A vcs/git ignore block present" "grep -q 'agentkit-new' '$A/.ignore' || true"
+check "A search .ignore written and no VCS ignore file created" "test -f '$A/.ignore' && ! test -f '$A/.gitignore' && ! test -f '$A/.p4ignore'"
 check "A area notes seeded per specialist, not for the Director" "test -f '$A/AgentKit/custom/notes/gameplay-engineer.md' && test -f '$A/AgentKit/custom/notes/code-reviewer.md' && ! test -f '$A/AgentKit/custom/notes/director.md' && grep -q '## Gotchas here' '$A/AgentKit/custom/notes/qa-engineer.md'"
 check "A specialist footer names its own area notes" "grep -q 'Your area notes: .AgentKit/custom/notes/gameplay-engineer.md' '$A/.claude/agents/uak-gameplay-engineer.md' && grep -q 'custom/notes/gameplay-engineer.md' '$A/.codex/agents/uak-gameplay-engineer.toml'"
 check "A read-only footer asks for notes in the report" "grep -q 'you are read-only' '$A/.claude/agents/uak-code-reviewer.md'"
@@ -346,7 +346,8 @@ hook pre-tool '{"session_id":"s1","cwd":"'"$A"'","agent_id":"b1","agent_type":"u
 check "A cp of an asset into a folder is denied" "grep -q 'deny' '$A/hook.out'"
 hook pre-tool '{"session_id":"s1","cwd":"'"$A"'","agent_id":"b1","agent_type":"uak-qa-engineer","tool_name":"Bash","tool_input":{"command":"mv AgentKit/.local/touched.jsonl /tmp/t.jsonl"}}'
 check "A mv of the touched log away is denied" "grep -q 'deny' '$A/hook.out'"
-hook pre-tool '{"session_id":"s1","cwd":"'"$A"'","agent_id":"b1","agent_type":"uak-qa-engineer","tool_name":"Bash","tool_input":{"command":"cp /tmp/x.json AgentKit/.local"}}'
+hook pre-tool '{"session_id":"s1","cwd":"'"$A"'","agent_id":"b1","agent_type":"uak-qa-engineer","tool_name":"Bash","tool_input":{"command":"cp /tmp/session.json AgentKit/.local"}}'
+check "A cp into the existing .local folder (no slash) resolves the target file and denies" "grep -q 'deny' '$A/hook.out'"
 mkdir -p "$A/Content/MapsR2"; printf x > "$A/Content/MapsR2/Arena.umap"
 hook pre-tool '{"session_id":"s1","cwd":"'"$A"'","agent_id":"b1","agent_type":"uak-qa-engineer","tool_name":"Bash","tool_input":{"command":"cp -r Content/MapsR2 Content/MapsR2Copy"}}'
 check "A recursive copy of a folder holding assets is denied" "grep -q 'deny' '$A/hook.out' && grep -q 'Arena.umap' '$A/hook.out'"
@@ -357,7 +358,6 @@ check "A moving a source file out of the project asks (a delete there)" "grep -q
 hook pre-tool '{"session_id":"s1","cwd":"'"$A"'","agent_id":"b1","agent_type":"uak-qa-engineer","tool_name":"Bash","tool_input":{"command":"mv Content/MapsR2 /tmp/"}}'
 check "A moving an asset folder out of Content asks or denies" "grep -q 'deny\|ask' '$A/hook.out'"
 rm -rf "$A/Content/MapsR2"
-check "A cp into the existing .local folder (no slash) is checked as the file" "grep -q 'deny\|ask' '$A/hook.out' || ! test -s '$A/hook.out'"
 hook pre-tool '{"session_id":"s1","cwd":"'"$A"'","agent_id":"b1","agent_type":"uak-qa-engineer","tool_name":"Write","tool_input":{"file_path":"'"$A"'/AgentKit/.local/session.json","content":"{}"}}'
 check "A hook denies writing session.json" "grep -q 'deny' '$A/hook.out'"
 hook pre-tool '{"session_id":"s1","cwd":"'"$A"'","agent_id":"b1","agent_type":"uak-qa-engineer","tool_name":"Bash","tool_input":{"command":"echo {} > AgentKit/.local/session.json"}}'
