@@ -18618,7 +18618,8 @@ def _changelist_spec(template, description):
             skipping = field in ("Description", "Files", "Jobs")
             if field == "Description":
                 out.append("Description:")
-                for text_line in description.splitlines() or ["AgentKit task"]:
+                lines = description.splitlines() if description.strip() else ["Pending changes"]
+                for text_line in lines:
                     out.append("\t" + text_line)
                 continue
         if not skipping and not line.startswith("#"):
@@ -18632,7 +18633,7 @@ def create_task_changelist(project, description):
     rc, template, err = _p4(project, ["change", "-o"])
     if rc != 0 or "Change:" not in template:
         raise UakError("p4 change -o failed: %s" % (err.strip() or template.strip())[:300], EXIT_ENV)
-    text = "%s\n\n(UE AgentKit task changelist: files the agents check out for this task.)" % description.strip()
+    text = description.strip() or "Pending changes"
     rc, out, err = _p4(project, ["change", "-i"], stdin=_changelist_spec(template, text))
     m = re.search(r"Change (\d+) created", out + err)
     if rc != 0 or not m:

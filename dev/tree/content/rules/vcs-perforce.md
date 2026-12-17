@@ -1,7 +1,7 @@
 ---
 id: vcs-perforce
 title: Perforce (Helix Core)
-description: "Read before modifying, adding, moving or deleting any file in this Perforce workspace: checkout, exclusive locks, changelists and what never to revert or submit."
+description: "Read before working with files or changelist descriptions in this Perforce workspace: checkout, exclusive locks, changelists, submission description format and what never to revert or submit."
 requires: [perforce]
 placement: root
 all_roles: true
@@ -15,6 +15,7 @@ applies_to: ["**"]
 - Never `p4 submit`, `p4 delete`, `p4 obliterate` or `p4 sync` without the human's confirmation (sync while the editor is open can swap assets under it).
 - Rename or move source files with `p4 move`; rename assets in the editor (source control enabled there) so redirectors are created.
 - First `p4 login -s` (`{{ paths.uak }} start` checks it), `p4 info` (right `P4CLIENT`, workspace root), `p4 opened` (what is open). Expired session or invalid ticket: stop and ask the human to run `p4 login` (agents cannot).
+- Changelist descriptions follow the Submission description format below (brief summary, `What:` bullets, `How verified:` bullets, plain `- ` dashes) and never mention agents, AgentKit, roles or the user.
 
 <!-- details -->
 ## Details
@@ -24,8 +25,38 @@ applies_to: ["**"]
 3. `p4 edit -c <N> Source/MyGame/Private/Inventory.cpp` before editing; `p4 add -c <N> <new files>` after creating.
 4. After scripted editor saves (editor link or `{{ paths.uak }} py`, new or existing assets): what the editor checked out or added for them is in the default changelist{% if hooks %}, never in the touched-files log{% endif %}. `{{ paths.uak }} cl` lists every file there{% if hooks %} (the task's files from that log first, with the exact fix){% endif %}; some may be the human's. Move only the files this task changed: `{{ paths.uak }} cl --reopen <file>...` (`p4 reopen -c <N> <file>`; depot paths work too).
 5. After work: `p4 opened -c <N>`, `p4 diff -du` to review; `p4 reconcile -n <paths>` previews files changed outside Perforce.
-6. Set the description for the hand-over: `p4 change -o <N> > {{ paths.agentkit }}.local/change.txt`, replace the Description text in that file with your file tool (for example `[Inventory] Stacking fix: what and why, how verified`), then `p4 change -i < {{ paths.agentkit }}.local/change.txt` (PowerShell: `Get-Content {{ paths.agentkit }}.local/change.txt | p4 change -i`).
+6. Set the description for the hand-over in the Submission description format below: `p4 change -o <N> > {{ paths.agentkit }}.local/change.txt`, replace the entire `Description:` text in that file with your file tool, then `p4 change -i < {{ paths.agentkit }}.local/change.txt` (PowerShell: `Get-Content {{ paths.agentkit }}.local/change.txt | p4 change -i`).
 7. Hand the changelist number to the human; they submit.
+
+### Submission description
+Use this format whenever you write or update a Perforce changelist description (before handing a pending changelist to the human, or if submitting with their confirmation). Never run `p4 submit` without explicit confirmation (`agent-safety`).
+
+Structure (plain text, `- ` dashes, indented under each heading):
+1. **Summary line:** one brief sentence stating what changed overall.
+2. **`What:`** followed by one brief indented `- ` bullet per step or area changed (name the concrete config, C++, data, UI or asset changes).
+3. **`How verified:`** followed by indented `- ` bullets listing only the checks actually run and their real results (builds, automated tests with pass counts, Blueprint compiles, play checks, code review outcomes).
+
+Voice and exclusions:
+- Write as plain, team-facing change notes. Never mention the agent, AI, model, AgentKit, `uak`, hooks, subagents, briefs, specialist role names (`gameplay-engineer`, `code-reviewer`, etc.) or `Director`.
+- Never mention the user, owner, human, "as requested", or first/second-person pronouns (`I`, `we`, `you`).
+- Replace the whole `Description:` block in `{{ paths.agentkit }}.local/change.txt` (leave no placeholder note behind). In the `p4 change` spec, every line under `Description:` must start with a tab (indent bullets with spaces after that tab, e.g. `<tab>  - ...`), and use plain ASCII `- ` dashes so non-Unicode Perforce servers never garble them.
+
+Example:
+```text
+Player key rebinding (keyboard and mouse) with Enhanced Input user settings.
+What:
+  - Config: Enhanced Input user settings on, IMC_Gameplay and IMC_UI registered (DefaultInput.ini); EnhancedInput added as a private module dependency (MyGame.Build.cs).
+  - C++: UMyKeybindLibrary (list rows, rebind with swap, reset one, reset all, apply and save, short key names for hints) and 20 automation tests MyGame.Keybinds.*.
+  - Data: 26 input actions player-mappable; DT_Keybinds (31 rebindable rows, 9 reserved keys).
+  - Pause menu: Input tab key list (WBP_UserSettings, new WBP_KeybindRow), reset per row, Reset all keybinds.
+  - Start menu: Settings > Controls key rows (WBP_SettingsControls), keyboard and mouse capture, Reset this tab also resets keys.
+  - HUD hints: interaction prompts show the bound key and update on a rebind; text at default keys unchanged.
+How verified:
+  - Full editor build, no warnings. Headless automation MyGame.*: 38 of 38 pass (20 keybind tests).
+  - 37 linked Blueprints compile with 0 errors, 0 warnings.
+  - Play checks: both menus rebind and reset; HUD hints update; two players stay separate; rebinds persist.
+  - Code review, two passes: no blockers; accepted findings fixed.
+```
 
 ### Login and tickets
 - A Perforce login is a ticket that expires (by default after 12 hours), also in the middle of a task. `{{ paths.uak }} start` checks it when a task begins. Re-check with `p4 login -s` before a batch of checkouts or adds; on `Your session has expired` or `Perforce password (P4PASSWD) invalid or unset`, stop and ask the human to run `p4 login`. Do not retry in a loop. `{{ paths.uak }} doctor` reports the login state too.
