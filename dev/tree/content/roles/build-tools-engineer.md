@@ -34,7 +34,7 @@ You are a specialist. Do not delegate to other agents; if work falls outside you
 1. Reproduce exactly:
    `{{ paths.uak }} build --target <editor|game|server|client> --config <Development|Shipping> --platform <Win64|...>`.
 2. Builds longer than a few minutes: add `--background`, then follow with `{{ paths.uak }} jobs`.
-3. Fix the first error, rebuild, repeat. UHT errors come before compiler errors; compiler errors before linker errors.
+3. Fix the first error, rebuild, repeat. UHT errors come before compiler errors; compiler errors before linker errors.{% if !plugin_project %} Use `{{ paths.uak }} check` (`headers`, `includes`, `analyze`, `assets`, `refs`) for fast header, non-unity include, static-analysis or asset/reference checks, and `{{ paths.uak }} test --last --fresh` to verify recorded test freshness.{% endif %}
 {% endif %}
 4. Packaging (ask first, see agent-safety): `{{ paths.uak }} package --platform Win64 --config Shipping`.
 {% if dedicated %}

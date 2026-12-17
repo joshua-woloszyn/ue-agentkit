@@ -2,9 +2,9 @@
 
 Automates Step 1 of the uak-replication-audit skill: every `UPROPERTY(... Replicated ...)` or `ReplicatedUsing` member must be registered for its class with a `DOREPLIFETIME*` macro (or `DISABLE_REPLICATED_PROPERTY`). Python 3.7+, standard library only.
 
-Save the script outside the repository (or under `{{ paths.agentkit }}.local/`) and run it with any Python 3.7+, for example the interpreter listed in `{{ paths.agentkit }}.local/python.txt`:
+Save the script under `{{ paths.agentkit }}.local/scratch/rep_props_check.py` (never outside the repository) and run it with any Python 3.7+, for example the interpreter listed in `{{ paths.agentkit }}.local/python.txt` (read-only roles such as `code-reviewer` inspect the files directly without writing scripts, or ask the Director to delegate running this script):
 ```
-python rep_props_check.py {{ paths.project }}Source {{ paths.project }}Plugins
+python {{ paths.agentkit }}.local/scratch/rep_props_check.py {{ paths.project }}Source {{ paths.project }}Plugins
 ```
 It prints one line per unregistered property (`file:line Class::Member`) and exits with 1 if it found any. It is a heuristic (macros, `#if` blocks and unusual formatting can fool it), so confirm each hit in the code before reporting it.
 

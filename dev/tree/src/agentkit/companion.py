@@ -254,7 +254,8 @@ def feed_doc(ovmod, feed, now):
     v = feed.view(now)
     label = getattr(ovmod, "role_label", lambda w: str(w or "Director"))
     colors = getattr(ovmod, "KIND_COLORS", {})
-    doc = {"title": _text(feed.title() if hasattr(feed, "title") else "", 160), "task": _text(feed.task, 400),
+    doc = {"id": _text(getattr(feed, "sid", "") or "", 80),
+           "title": _text(feed.title() if hasattr(feed, "title") else "", 160), "task": _text(feed.task, 400),
            "started": _num(feed.task_started),
            "head": {"kind": str(v.get("kind") or ""), "who": label(v.get("who")), "what": _text(v.get("what"), 300),
                     "sub": _text(v.get("sub"), 300), "why": _text(v.get("why"), 400), "since": _num(v.get("since")),
@@ -317,7 +318,9 @@ def tab_doc(ovmod, name, board, now):
                 feeds.append(f)
         except Exception:  # noqa: BLE001
             continue
-    return {"name": _text(name, 120), "state": state,
+    proj_id = getattr(board, "project_dir", None) or getattr(board, "dir", None) or getattr(board, "log_path", None)
+    return {"id": _text(proj_id if isinstance(proj_id, str) else "", 200),
+            "name": _text(name, 120), "state": state,
             "color": _hex(ovmod.STATE_COLORS.get(state, (128, 134, 148))),
             "waiting_else": bool(waiting), "sessions": [feed_doc(ovmod, f, now) for f in feeds[:8]]}
 
@@ -564,40 +567,56 @@ class TailscaleSetup(object):
         end = time.time() + self.limit
         waiting_text = ("Sign in to Tailscale in the browser page that opened (you can create a free account "
                         "there). This window goes on by itself when that is done.")
-        while time.time() < end:
-            info = tailscale_info(self.places) or info
-            if info.get("running"):
-                self.info = info
-                return self._say("done", "Tailscale is on. This PC is %s." % (info.get("name") or info.get("ip")))
-            url = info.get("auth_url") or ""
-            if not url:
-                text = "".join(said)
-                at = text.find("To authenticate, visit:")
-                m = _AUTH_URL_RX.search(text, at) if at >= 0 else None
-                url = m.group(0) if m else ""
-            if url and _AUTH_URL_RX.match(url):
-                first = url not in self.opened
-                self._open(url)
-                if first or self.text != waiting_text:
-                    self._say("signin", waiting_text)
-            elif info.get("state") == "NeedsMachineAuth" and "approv" not in self.text:
-                self._say("signin", "Signed in. Your Tailscale network wants this PC approved by its "
-                                    "administrator (the Machines page of Tailscale's admin console).")
-            if proc.poll() is not None and proc.returncode != 0 and not url:
-                time.sleep(self.poll)
+        try:
+            while time.time() < end:
                 info = tailscale_info(self.places) or info
                 if info.get("running"):
-                    continue
-                last = [x.strip() for x in said if x.strip()][-1:] or ["no message"]
-                return self._say("failed", "Tailscale did not start its sign-in (%s). Open Tailscale from the "
-                                           "Start menu, sign in, then click \"Look again\"." % last[0][:200])
-            time.sleep(self.poll)
-        try:
-            proc.kill()
-        except OSError:
-            pass
-        self._say("failed", "Tailscale's sign-in was not finished in time. Click \"Set up Tailscale on this PC\" to "
-                            "try again.")
+                    self.info = info
+                    return self._say("done", "Tailscale is on. This PC is %s." % (info.get("name") or info.get("ip")))
+                url = info.get("auth_url") or ""
+                if not url:
+                    text = "".join(said)
+                    at = text.find("To authenticate, visit:")
+                    m = _AUTH_URL_RX.search(text, at) if at >= 0 else None
+                    url = m.group(0) if m else ""
+                if url and _AUTH_URL_RX.match(url):
+                    first = url not in self.opened
+                    self._open(url)
+                    if first or self.text != waiting_text:
+                        self._say("signin", waiting_text)
+                elif info.get("state") == "NeedsMachineAuth" and "approv" not in self.text:
+                    self._say("signin", "Signed in. Your Tailscale network wants this PC approved by its "
+                                        "administrator (the Machines page of Tailscale's admin console).")
+                if proc.poll() is not None and proc.returncode != 0 and not url:
+                    time.sleep(self.poll)
+                    info = tailscale_info(self.places) or info
+                    if info.get("running"):
+                        continue
+                    last = [x.strip() for x in said if x.strip()][-1:] or ["no message"]
+                    return self._say("failed", "Tailscale did not start its sign-in (%s). Open Tailscale from the "
+                                               "Start menu, sign in, then click \"Look again\"." % last[0][:200])
+                time.sleep(self.poll)
+            self._say("failed", "Tailscale's sign-in was not finished in time. Click \"Set up Tailscale on this PC\" to "
+                                "try again.")
+        finally:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except (OSError, subprocess.SubprocessError):
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+            else:
+                try:
+                    proc.wait(timeout=1)
+                except (OSError, subprocess.SubprocessError):
+                    pass
 
 
 def base_private(base):
@@ -605,7 +624,16 @@ def base_private(base):
     the owner's own networks (a home network's, Tailscale's, a name without a dot or in .local/.lan/.ts.net)."""
     if base.startswith("https://"):
         return True
-    host = base.split("//", 1)[-1].rsplit(":", 1)[0].lower() if not base.split("//", 1)[-1].startswith("[") else ""
+    rest = base.split("//", 1)[-1]
+    if rest.startswith("["):
+        host = rest[1:].split("]", 1)[0].lower()
+        try:
+            import ipaddress
+            ip = ipaddress.ip_address(host)
+            return bool(ip.is_loopback or ip.is_private or ip.is_link_local)
+        except ValueError:
+            return False
+    host = rest.rsplit(":", 1)[0].lower()
     if re.match(r"^\d+\.\d+\.\d+\.\d+$", host):
         return ip_kind(host) in ("home", "tailscale", "local")
     return bool(host) and ("." not in host or host.endswith((".local", ".lan", ".ts.net", ".home.arpa")))
@@ -729,10 +757,11 @@ class Hub(object):
                     self.wfile.write(body)
 
             def _key_ok(self, query):
+                from urllib.parse import unquote
                 given = ""
                 for part in query.split("&"):
                     if part.startswith("k="):
-                        given = part[2:]
+                        given = unquote(part[2:])
                 given = given or (self.headers.get("X-UAK-Key") or "")
                 return hmac.compare_digest(given.encode("utf-8", "replace"), hub.token.encode("utf-8"))
 
@@ -748,16 +777,18 @@ class Hub(object):
                                                     "'none'; form-action 'none'"),))
                 if path == "/state":
                     if not self._key_ok(query):
-                        hub.refused += 1
+                        with hub.lock:
+                            hub.refused += 1
                         time.sleep(0.3)             # a guess costs time
                         return self._send(403, "application/json", b'{"error":"code"}')
                     hub.seen = time.time()
                     with hub.lock:
                         data, tag = hub.state, hub.tag
+                    from urllib.parse import unquote
                     have = ""
                     for part in query.split("&"):
                         if part.startswith("h="):
-                            have = part[2:]
+                            have = unquote(part[2:])
                     if tag and have == tag:     # the phone has this picture: only the time is new
                         data = ('{"same":true,"tag":"%s","t":%.3f}' % (tag, time.time())).encode("ascii")
                     return self._send(200, "application/json; charset=utf-8", data)
@@ -1037,8 +1068,8 @@ function render() {
     if (p.state === "wait") { name.appendChild(el("em", "", "waiting for you")); }
     box.appendChild(name);
     if (p.error) { box.appendChild(el("div", "empty", "This tab cannot be shown (" + p.error + ").")); }
-    var ss = p.sessions || [];
-    for (j = 0; j < ss.length; j++) { box.appendChild(sessionCard(p, ss[j], p.name + "\u0000" + j, now)); }
+    var ss = p.sessions || [], pid = p.id || (p.name + "#" + i);
+    for (j = 0; j < ss.length; j++) { box.appendChild(sessionCard(p, ss[j], pid + "\u0000" + (ss[j].id || j), now)); }
     main.appendChild(box);
   }
   document.getElementById("foot").textContent = "UE AgentKit " + (doc.version || "") + (doc.pc ? " · " + doc.pc : "") + " · experimental";
@@ -1047,13 +1078,17 @@ function render() {
 function live(cls, text) {
   var n = document.getElementById("live"); n.className = cls; n.lastChild.textContent = text;
 }
+var busy = false;
 function poll() {
   if (!KEY) { render(); live("off", "No code"); return; }
+  if (busy) { return; }
+  busy = true;
   var x = new XMLHttpRequest();
   x.open("GET", "state?k=" + encodeURIComponent(KEY) + (last && last.tag ? "&h=" + encodeURIComponent(last.tag) : "") + "&_=" + Date.now(), true);
   x.timeout = 6000;
   x.onreadystatechange = function () {
     if (x.readyState !== 4) { return; }
+    busy = false;
     if (x.status === 200) {
       var got;
       try { got = JSON.parse(x.responseText); } catch (e) { return; }
@@ -1061,6 +1096,7 @@ function poll() {
       lastOk = Date.now(); offset = last && last.t ? (Date.now() / 1000 - last.t) : 0;
       live("on", "Live"); render();
     } else if (x.status === 403) {
+      stop();
       last = null; live("off", "Code not valid");
       var main = document.getElementById("main");
       while (main.firstChild) { main.removeChild(main.firstChild); }
@@ -1071,7 +1107,7 @@ function poll() {
       live("off", lastOk ? "PC not reachable" : "Connecting");
     }
   };
-  x.send();
+  try { x.send(); } catch (e) { busy = false; }
 }
 function start() { if (!timer) { poll(); timer = setInterval(poll, 2000); } }
 function stop() { if (timer) { clearInterval(timer); timer = null; } }

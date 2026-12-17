@@ -43,7 +43,9 @@ static void fail(const wchar_t *why)
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
 {
-    static wchar_t self[LONGPATH], dir[LONGPATH], python[LONGPATH], kit[LONGPATH], cmd[LONGPATH * 3];
+#define CMDMAX 32767
+
+    static wchar_t self[LONGPATH], dir[LONGPATH], python[LONGPATH], kit[LONGPATH], cmd[CMDMAX + 1];
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     DWORD n;
@@ -62,6 +64,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
         slash--;
     *slash = 0;
 
+    if (lstrlenW(dir) + 32 >= LONGPATH) {
+        fail(L"UE AgentKit's install folder path is too long.");
+        return 3;
+    }
     lstrcpyW(python, dir);
     lstrcatW(python, L"\\runtime\\pythonw.exe");
     lstrcpyW(kit, dir);
@@ -72,7 +78,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
         return 2;
     }
     rest = after_program_name(GetCommandLineW());
-    if (lstrlenW(dir) * 2 + lstrlenW(self) + lstrlenW(rest) + 120 >= LONGPATH * 3) {
+    if (lstrlenW(python) + lstrlenW(kit) + lstrlenW(self) + lstrlenW(rest) + 64 >= CMDMAX) {
         fail(L"UE AgentKit's command line is too long.");
         return 3;
     }

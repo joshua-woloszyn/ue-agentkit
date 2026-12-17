@@ -456,6 +456,7 @@ def build_facts(det, answers, agents_meta=None):
     # status_who: what a specialist's footer adds to that command (adapters set it per role).
     facts["overlay"] = answers.get("overlay") is True
     facts.setdefault("status_who", "")
+    facts.setdefault("housekeeper", False)
     # generate.build sets these: hooks_write (hook lines are written), and the text facts that say which agents
     # have hooks when not every enabled agent does (generate.hook_text_facts); hooks_missing: local mode, the agents
     # whose hook file is in version control and is left alone (localmode.LocalRun.local_facts)

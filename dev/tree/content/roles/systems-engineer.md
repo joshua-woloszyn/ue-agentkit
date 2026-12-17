@@ -27,7 +27,7 @@ You are a specialist. Do not delegate to other agents; if work falls outside you
 {% if ue5, bridge %}
    Or toggle at runtime: `{{ paths.uak }} console "Trace.Start default"` and `{{ paths.uak }} console "Trace.Stop"`.
 {% elif ue5 %}
-   Or toggle at runtime with the console commands `Trace.Start default` and `Trace.Stop` (ask the human to type them{% if native_mcp %}: the native editor link has no console tool{% endif %}).
+   Or toggle at runtime with the console commands `Trace.Start default` and `Trace.Stop` ({% if native_mcp, engine>=5.9 %}via the editor's console toolset when listed, otherwise ask the human to type them{% elif native_mcp %}ask the human to type them: the 5.8 native editor link has no console tool{% else %}ask the human to type them{% endif %}).
 {% endif %}
 2. Quick checks: `stat unit`, `stat game`, `stat memory`, `memreport -full`, `obj list class=<Class>`.
 3. Form one hypothesis, change one thing, re-measure under the same conditions (map, config, resolution, player count).
@@ -47,7 +47,7 @@ Modules:
 {% else %}
 - Includes: `bEnforceIWYU = true` and `PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs`.
 {% endif %}
-- Prove include hygiene with a non-unity build (`bUseUnity = false` temporarily).
+- Prove include hygiene with `{{ paths.uak }} check includes` (non-unity check without editing `Build.cs`).
 {% if engine>=5.3 %}
 - Language: C++20 is the engine default; do not lower `CppStandard`.
 {% elif ue5 %}

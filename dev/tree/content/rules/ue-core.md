@@ -7,26 +7,22 @@ always: true
 applies_to: ["**"]
 ---
 ## Essentials
-- Project `{{ project.name }}` ({{ project.kind }}), {{ engine.label }} ({{ engine.version }}, {% if installed_engine, source_engine %}installed{% else %}{{ engine.kind }}{% endif %} engine), language `{{ lang }}`, mode `{{ game.mode }}`, VCS `{{ vcs }}`.
-- Map: {% if cpp %}`{{ paths.project }}Source/` C++, {% endif %}`{{ paths.project }}Content/` assets, `{{ paths.project }}Config/` ini, `{{ paths.project }}Plugins/`, `{{ paths.agentkit }}` roles, rules, tools.
-- Never edit, delete or commit `Binaries/`, `Intermediate/`, `Saved/`, `DerivedDataCache/`: generated.
-- Never hand-edit `.uasset`/`.umap` (binary). Use the editor link{% if !editor_link %} (none configured){% endif %} or ask the human. Move or rename assets only in the editor.
-- Every build, test and run goes through `{{ paths.uak }}` (cmd/PowerShell: `{{ paths.uak_cmd }}`): `build`, `test`, `logs --errors`, `info`.
+- Map: {% if cpp %}`{{ paths.project }}Source/` C++, {% endif %}`{{ paths.project }}Content/` assets, `{{ paths.project }}Config/` ini, `{{ paths.project }}Plugins/`, `{{ paths.agentkit }}` roles/rules/tools.
+- Never edit, delete or commit `Binaries/`, `Intermediate/`, `Saved/`, `DerivedDataCache/`, engine source, or AgentKit managed blocks; notes go in `{{ paths.agentkit }}custom/`.
+- Never hand-edit `.uasset`/`.umap` (binary); use the editor link{% if !editor_link %} (none configured){% endif %} or ask the human. Move/rename assets only in the editor.
 {% if cpp %}
-- UObject pointers held by a UObject/USTRUCT are `UPROPERTY()`{% if ue5 %} `TObjectPtr<T>`{% endif %} or GC frees them; `TWeakObjectPtr` observes, `TStrongObjectPtr` owns.
-- `NewObject<T>(Outer)`, `SpawnActor`, `CreateDefaultSubobject` (constructors only); never `new`/`delete` a UObject. `IsValid()` before use; game thread only.
-- `#include "X.generated.h"` is the last include of its header.
+- UObject pointers in UObject/USTRUCT: `UPROPERTY()`{% if ue5 %} `TObjectPtr<T>`{% endif %} or GC frees them; `TWeakObjectPtr` observes, `TStrongObjectPtr` owns.
+- `NewObject<T>(Outer)`, `SpawnActor`, `CreateDefaultSubobject` (constructors only); never `new`/`delete` UObjects. `IsValid()` before use; game thread only.
+- `#include "X.generated.h"` must be the last include of its header.
 {% endif %}
 {% if bp_only %}
 {% if !modules, !targets, !plugin_project %}
-- Blueprint-only: no C++{% if graph_plugin %} (AgentKit's AgentKitGraph plugin aside){% endif %}. Adding a module, Target.cs or C++ plugin converts the project: only with the human's approval.
+- Blueprint-only: no C++{% if graph_plugin %} (besides AgentKitGraph){% endif %}; adding a module, Target.cs or C++ plugin needs the human's approval.
 {% else %}
-- Blueprint-only: gameplay is written in Blueprints. Adding or changing C++ in `Source/` needs the human's approval.
+- Blueprint-only gameplay; adding or changing C++ in `Source/` needs the human's approval.
 {% endif %}
-- `Is Valid` (or a validated Get) before using object references; `Accessed None` in the log is a missed check.
-- Object/class variables and casts are hard references that load with the Blueprint; use soft references for big optional assets.
+- Check `Is Valid` before using object references (`Accessed None` in logs = missed check); use soft references for large optional assets.
 {% endif %}
-- Never edit engine source or AgentKit managed blocks; notes go in `{{ paths.agentkit }}custom/`.
 
 <!-- details -->
 ## Details

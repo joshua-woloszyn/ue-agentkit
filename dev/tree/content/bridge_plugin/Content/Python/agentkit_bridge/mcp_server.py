@@ -30,6 +30,7 @@ import functools
 import hmac
 import json
 import os
+import re
 import socket
 import socketserver
 import sys
@@ -161,7 +162,7 @@ def _coerce(name, spec, value):
             return None, "'%s' must be an integer" % name
         if isinstance(value, float) and value.is_integer():
             value = int(value)
-        elif isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        elif isinstance(value, str) and re.match(r"^-?[0-9]+$", value.strip()):
             value = int(value.strip())
         if not isinstance(value, int):
             return None, "'%s' must be an integer" % name

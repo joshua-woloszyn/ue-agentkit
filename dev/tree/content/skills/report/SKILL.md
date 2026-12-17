@@ -23,7 +23,7 @@ Commands below use the POSIX launcher; cmd/PowerShell users run `{{ paths.uak_cm
 
 ## 2. Gather the facts first
 Before writing, check the workspace yourself; a specialist's hand-back alone is not enough.
-- `{{ paths.uak }} report --facts`: the task (its name and start{% if perforce %}, its task changelist{% endif %}), the time since it started{% if hooks_runs %}, how many times each specialist ran{% if hooks_runs_scope %} (only the hooks{{ hooks_runs_scope }} see a specialist start, so only the runs there are counted){% endif %}{% endif %}{% if hooks %}, and the files the tool hooks{{ hooks_scope }} logged in this task (every file edit and version-control command, grouped by file, with who did it, when and what){% endif %}. The header takes the time{% if hooks_runs %} and the runs{% endif %} from it.{% if hooks, !hooks_runs %} Its `runs:` part says `none recorded` here: the hooks{{ hooks_scope }} have no event for a specialist's start, so no runs are recorded.{% endif %}
+- `{{ paths.uak }} report --facts`: the task (its name and start{% if perforce %}, its task changelist{% endif %}), the time since it started{% if hooks_runs %}, how many times each specialist ran{% if hooks_runs_scope %} (only the hooks{{ hooks_runs_scope }} see a specialist start, so only the runs there are counted){% endif %}{% endif %}{% if hooks %}, and the files the tool hooks{{ hooks_scope }} logged in this task (every file edit and version-control command, grouped by file, with {% if hooks_attribution %}{% if hooks_who_careful %}who did it where the host tells them ({% if hooks_who_label %}{{ hooks_who_label }}{% else %}Claude Code and GitHub Copilot{% endif %}){% if hooks_who_partial %}; for the other agents the log says what changed, not who{% endif %}{% else %}who did it{% endif %}, {% endif %}when and what){% endif %}. The header takes the time{% if hooks_runs %} and the runs{% endif %} from it.{% if hooks, !hooks_runs %} Its `runs:` part says `none recorded` here: the hooks{{ hooks_scope }} have no event for a specialist's start, so no runs are recorded.{% endif %}
 {% if hooks %}
   Never clear the hooks' log to start a task: `{{ paths.uak }} touched --clear` deletes it, and the hooks{{ hooks_scope }} ask the human first.
 {% endif %}
@@ -94,15 +94,15 @@ Task: ...
 ...
 '@ | {{ paths.uak_cmd }} report
 ```
-Where neither works, write the report into a file outside the project (your system's temp folder) and run
-`{{ paths.uak }} report --file PATH`. `uak report` answers that the report is attached; then end the message with at
+Where neither works, write the report into `{{ paths.agentkit }}.local/scratch/report.txt` (inside the kit's scratch folder, never outside the project) and run
+`{{ paths.uak }} report --file {{ paths.agentkit }}.local/scratch/report.txt`. `uak report` answers that the report is attached; then end the message with at
 most one line saying so. When it refuses (not a report, empty, too long), fix the text and run it again.
 
 ## 5. Planned report (with a plan)
 Attach the planned report with `{{ paths.uak }} report --plan` first (the files the plan will touch and who will touch
 them, before anything changes), then present the plan in the chat as usual (its steps, for the owner to approve), in
 the same turn. In a plan mode that lets you run no command before the owner's yes, follow the reporting rule: the plan
-names every file it will change by its project path{% if hooks %}, and in Claude Code's plan mode the hooks make the
+names every file it will change by its project path{% if hooks, overlay, agents:claude, !claude_hooks_missing, !claude_hooks_off %}, and in Claude Code's plan mode the hooks make the
 planned report from it{% endif %}. Same template; only these parts change:
 - **First line (no time or runs yet):** `Task: TASK NAME | planned {% if perforce %}changelist{% elif plastic %}branch{% elif git %}branch{% else %}work{% endif %} "NAME" | plan, nothing changed yet`.
 - **Summary heading:** `What I will do and why`, in the future tense, each step starting with who will do it.

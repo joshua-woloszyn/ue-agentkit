@@ -1705,7 +1705,7 @@ def t_companion():
         except ValueError:
             bases[t] = None
     fake = os.path.join(WORK, "fake_tailscale")
-    write(fake, "#!/bin/sh\necho '{\"BackendState\": \"Running\", \"Self\": {\"DNSName\": \"josh-pc.tail1.ts.net.\", "
+    write(fake, "#!/bin/sh\necho '{\"BackendState\": \"Running\", \"Self\": {\"DNSName\": \"pc.tail1.ts.net.\", "
                 "\"TailscaleIPs\": [\"100.101.102.103\", \"fd7a:115c:a1e0::1\"]}}'\n")
     os.chmod(fake, 0o755)
     ts = co.tailscale_info(places=(os.path.join(WORK, "no_such_program"), fake))
@@ -1737,13 +1737,14 @@ def t_companion():
                     "host:9000": "http://host:9000", "http://a/b": None, "a b": None, "https://x.y?z": None,
                     "javascript:alert(1)": None, "": None} and
           ts is not None and (ts["ip"], ts["name"], ts["running"], ts["state"], ts["exe"]) ==
-          ("100.101.102.103", "josh-pc.tail1.ts.net", True, "Running", fake) and none is None and
+          ("100.101.102.103", "pc.tail1.ts.net", True, "Running", fake) and none is None and
           first.get("tag") and same == {"same": True, "tag": first["tag"], "t": same.get("t")} and
           changed.get("projects") == [{"name": "B"}] and changed.get("tag") != first["tag"] and
           url_away == "https://abc.trycloudflare.com/?k=" + hub2.token and
           [co.base_private(b) for b in ("https://x.example", "http://192.168.1.5:8787", "http://100.101.102.103:8787",
-                                        "http://pc.tail1.ts.net:8787", "http://my.example.com:8787", "http://pc:8787")]
-          == [True, True, True, True, False, True], (kinds, bases, ts, none, same, url_away))
+                                        "http://pc.tail1.ts.net:8787", "http://my.example.com:8787", "http://pc:8787",
+                                        "http://[::1]:8787", "http://[fd7a:115c:a1e0::1]:8787")]
+          == [True, True, True, True, False, True, True, True], (kinds, bases, ts, none, same, url_away))
     # the automatic setup of Tailscale, with stand-ins for Windows' installer (winget) and for Tailscale
     lab = os.path.join(WORK, "ts_lab")
     os.makedirs(lab)
@@ -1751,7 +1752,7 @@ def t_companion():
 d=$(dirname "$0")
 [ -f "$d/installed" ] || exit 127
 if [ "$1" = "status" ]; then
-  if [ -f "$d/signed" ]; then echo '{"BackendState": "Running", "AuthURL": "", "Self": {"DNSName": "josh-pc.tail1.ts.net.", "TailscaleIPs": ["100.101.102.103"]}}'
+  if [ -f "$d/signed" ]; then echo '{"BackendState": "Running", "AuthURL": "", "Self": {"DNSName": "pc.tail1.ts.net.", "TailscaleIPs": ["100.101.102.103"]}}'
   else echo '{"BackendState": "NeedsLogin", "AuthURL": "", "Self": {"DNSName": "", "TailscaleIPs": null}}'; fi
 elif [ "$1" = "up" ]; then
   printf '\\nTo authenticate, visit:\\n\\n\\thttps://login.tailscale.com/a/1a2b3c4d5e\\n\\n'

@@ -758,6 +758,7 @@ READONLY_WALLS = {
     ".junie/agents": [("tools", "only", ["Read", "Glob", "Grep"])],
     ".factory/droids": [("tools", "is", "read-only")],
     ".augment/agents": [("disabled_tools", "has", ["edit", "write", "bash"])],
+    ".qwen/agents": [("tools", "only", ["read_file", "grep_search", "glob"])],
 }
 NO_DELEGATION_WALLS = {
     ".claude/agents": [("disallowedTools", "has", ["Agent", "Task"])],
@@ -854,6 +855,16 @@ def t_walls():
     for r in READONLY_ROLES:
         check("4 walls: the %s role is read-only in the tree" % r,
               re.search(r"^readonly: true\s*$", read(os.path.join(roles_dir, r + ".md")), re.M) is not None)
+    sys.path.insert(0, os.path.join(SRC, "src"))
+    try:
+        from agentkit import adapters as _adapters
+        reg_dirs = sorted(set((a.get("agents") or {}).get("dir") for a in _adapters.load_registry().values()
+                              if (a.get("agents") or {}).get("dir")))
+    finally:
+        sys.path.remove(os.path.join(SRC, "src"))
+    uncovered = [d for d in reg_dirs if d not in READONLY_WALLS and d not in PROMPT_ONLY_AGENT_DIRS]
+    check("4 walls: every adapter with an agents.dir is checked in READONLY_WALLS or PROMPT_ONLY_AGENT_DIRS",
+          not uncovered, uncovered)
     agents = ",".join(agent_ids(BUNDLE))
     for flavour in ("hybrid", "bp"):
         proj, env = new_project("walls_%s" % flavour)

@@ -8,6 +8,7 @@ SetCompressor /SOLID lzma
 RequestExecutionLevel user
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
+!include "LogicLib.nsh"
 
 !ifndef VERSION
   !error "VERSION is not set (makensis -DVERSION=9.0 ...)"
@@ -63,6 +64,15 @@ VIAddVersionKey "LegalCopyright" "UE AgentKit"
 !macroend
 
 Section "Install"
+  ; Refuse to wipe unrelated user folders named "runtime" or "app" if $INSTDIR is not already a UE AgentKit install.
+  ${IfNot} ${FileExists} "$INSTDIR\${APP}.exe"
+    ${AndIfNot} ${FileExists} "$INSTDIR\Uninstall ${APP}.exe"
+    ${If} ${FileExists} "$INSTDIR\runtime\*.*"
+    ${OrIf} ${FileExists} "$INSTDIR\app\*.*"
+      MessageBox MB_OK|MB_ICONSTOP "The chosen folder ($INSTDIR) already has a 'runtime' or 'app' folder that does not belong to ${APP}.$\r$\n$\r$\nChoose an empty folder or the default ${APP} folder so your files are not deleted."
+      Abort
+    ${EndIf}
+  ${EndIf}
   !insertmacro CloseApp
   SetOutPath "$INSTDIR"
   ; an older version's Python and kit go first: a file it had and this one has not must not stay behind
@@ -96,8 +106,12 @@ Section "Uninstall"
   !insertmacro CloseApp
   Delete "$SMPROGRAMS\${APP}.lnk"
   Delete "$DESKTOP\${APP}.lnk"
-  RMDir /r "$INSTDIR\runtime"
-  RMDir /r "$INSTDIR\app"
+  ; Only remove runtime/ and app/ when $INSTDIR looks like our own install folder.
+  ${If} ${FileExists} "$INSTDIR\${APP}.exe"
+  ${OrIf} ${FileExists} "$INSTDIR\Uninstall ${APP}.exe"
+    RMDir /r "$INSTDIR\runtime"
+    RMDir /r "$INSTDIR\app"
+  ${EndIf}
   Delete "$INSTDIR\${APP}.exe"
   Delete "$INSTDIR\app.ico"
   Delete "$INSTDIR\Uninstall ${APP}.exe"

@@ -67,13 +67,24 @@ def safe_path(path):
     return bool(SAFE_PATH.match(path))
 
 
+def _in_git_repo(path):
+    """True when `path` or any of its ancestors contains a `.git` entry (dir or worktree file)."""
+    cur = os.path.abspath(path)
+    while True:
+        if os.path.exists(os.path.join(cur, ".git")):
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+
+
 def default_work_root():
-    """work-tests/ next to the scripts' folder. When that path is long (the folder sits deep in other folders) or
-    holds a space, a quote or another special character, a short folder of its own in the system temp folder instead
-    (uak-work-tests-<tag>, one per scripts' folder), so the test projects inside it never meet a path-length limit
-    and the shell tests can use their paths."""
+    """work-tests/ next to the scripts' folder, unless that sits inside a git repository, is too long, or holds a
+    space/special character: in those cases use a short folder of its own in the system temp folder
+    (uak-work-tests-<tag>, one per scripts' folder), so test projects never pollute a git checkout or hit path limits."""
     near = os.path.join(PARENT, "work-tests")
-    if len(near) <= WORK_NEAR_MAX and safe_path(near):
+    if not _in_git_repo(near) and len(near) <= WORK_NEAR_MAX and safe_path(near):
         return near
     import hashlib
     tag = hashlib.sha1(os.path.realpath(PARENT).encode("utf-8", "replace")).hexdigest()[:10]
@@ -170,10 +181,16 @@ def old_release(version):
 
 def prev_release():
     """The previous release's ue_agentkit_setup.cmd: UAK_PREV_RELEASE, else (release archive) the setup file in the
-    folder that holds tools/, the release you started from until you ship ("" when there is none)."""
+    folder that holds tools/, or (GitHub dev/ layout) ../releases/ue_agentkit_setup.cmd ("" when there is none)."""
     path = os.environ.get("UAK_PREV_RELEASE") or ""
     if not path and ARCHIVE_LAYOUT:
-        path = os.path.join(PARENT, "ue_agentkit_setup.cmd")
+        cand = os.path.join(PARENT, "ue_agentkit_setup.cmd")
+        if os.path.isfile(cand):
+            path = cand
+        else:
+            repo_cand = os.path.join(os.path.dirname(PARENT), "releases", "ue_agentkit_setup.cmd")
+            if os.path.isfile(repo_cand):
+                path = repo_cand
     return os.path.abspath(path) if path and os.path.isfile(path) else ""
 
 

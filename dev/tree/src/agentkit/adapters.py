@@ -1357,6 +1357,7 @@ def adapter_outputs(adapter, ctx):
             rctx = _role_ctx(role, ctx.roster)
             footer_ctx = dict(area_notes.get(role.id) or {})
             footer_ctx["readonly"] = rctx["readonly"]
+            footer_ctx["housekeeper"] = role.id == "housekeeper"
             # 6.3: a specialist names itself in its status line for the overlay (`uak now ... --who uak-<id>`)
             footer_ctx["status_who"] = "" if is_director else " --who uak-%s" % role.id
             # a read-only role that keeps a shell the hook keeps read-only (Claude): never `uak editor` or `uak py`

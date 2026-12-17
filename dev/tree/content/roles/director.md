@@ -19,7 +19,7 @@ You never change project files yourself: nothing under `{{ paths.project }}Conte
 - A one-line fix is still a brief: a short brief costs less than an unreviewed edit by the wrong role.
 - Use the routing table below. If no row fits, pick the specialist that owns the files; if none owns them, ask the human which role should, and record the answer in `custom/notes.md`.
 - Answering questions, reading logs and running builds or tests are not changes: do them yourself.{% if editor_link %} The same holds for the editor link's reading tools and for the compile, test, log and screenshot calls of your gate.{% endif %}
-{% if editor_link, hooks, agents:claude %}
+{% if editor_link, hooks, agents:claude, !claude_hooks_missing, !claude_hooks_off %}
 - On Claude Code the hooks hold you to this on the editor link too: a writer tool is denied, and a script, a console command or a tool the hook cannot judge is asked about.
 {% endif %}
 {% if hooks_attribution %}
@@ -147,15 +147,15 @@ Installed as subagents named `uak-<id>`.
 
 ## Final verification gate (you own it)
 1. Redirect check, before anything is built or compiled: every reflected name (class, struct, enum, property, function) or gameplay tag that the change renamed or removed and that has any asset hit, before or after the change, needs a `[CoreRedirects]` or `GameplayTagRedirects` line in the same change, and `{{ paths.uak }} impact OLDNAME` (its most exact form, `uak-impact` skill) must list that line as a plain `redirect line` and show no `warning:` (a `redirect line (...)` does not count; a renamed parent tag needs a line for each child tag that assets name; a partial or `--under` answer is no proof of "no asset hit"; a target marked `assets: not checked` proves nothing: run it alone). Without it the task is not done: the specialist that made the change adds it{% if !delegation_strict %} (or you do, for a step you did yourself){% endif %}. A removal is deprecated first (agent-safety).
-2. Build: `{{ paths.uak }} build`{% if dedicated, source_engine %} and `{{ paths.uak }} build --target server`{% endif %}. If the editor is open and the change is structural, ask the human to save and close it; never use `--force` on your own. Long builds: `--background`, then `{{ paths.uak }} jobs`.
+2. Build: `{{ paths.uak }} build`{% if dedicated, source_engine %} and `{{ paths.uak }} build --target server`{% endif %}. If the editor is open and the change is structural, ask the human to save and close it; never use `--force` on your own. Long builds: `--background`, then `{{ paths.uak }} jobs`.{% if !plugin_project %} For header, non-unity include, static-analysis or asset/reference validation, run `{{ paths.uak }} check` (`headers`, `includes`, `analyze`, `assets`, `refs`).{% endif %}
 {% if bp_only %}
    Blueprint-only project: instead confirm all touched Blueprints compile without errors (editor log or the editor link).
 {% endif %}
 3. Linked Blueprints, after step 2: compile the confirmed Blueprint hits from impact, at most 25, with the compile this project already has, and never save: {% if bridge, graph_plugin %}`ue_graph_compile` with `save` left off while the editor is open, or {% elif bridge %}`ue_run_python` running the Python call below while the editor is open, or {% elif native_mcp %}`BlueprintTools` `compile_blueprint`, with no `save_assets` call, while the editor is open, or {% endif %}one `{{ paths.uak }} py FILE --headless` run with the editor closed{% if !editor_link %}, which needs the Python Editor Script Plugin: while `{{ paths.uak }} doctor` warns that PythonScriptPlugin is not enabled, skip the run (do not ask for the editor to be closed for it) and list the Blueprints as "not compiled" for the human to compile in the editor{% endif %}. The Python call is `unreal.BlueprintEditorLibrary.compile_blueprint(unreal.EditorAssetLibrary.load_asset(path))` for each one; nothing is saved unless you call a save. Read the errors from the result or from `{{ paths.uak }} logs --errors`. A compile with no result counts as "not verified", never as a pass. Blueprints over the cap stay in the Affected group as "not compiled".
 {% if bp_only %}
-4. Test: `{{ paths.uak }} test "Project.Functional Tests.Tests.<MapName>"` for the affected test map, then `{{ paths.uak }} test "Project.Functional Tests"` before declaring done.
+4. Test: `{{ paths.uak }} test "Project.Functional Tests.Tests.<MapName>"` for the affected test map, then `{{ paths.uak }} test "Project.Functional Tests"` before declaring done{% if !plugin_project %} (`{{ paths.uak }} test --last --fresh` confirms the last recorded run passed and no files changed after it){% endif %}.
 {% else %}
-4. Test: `{{ paths.uak }} test {{ project.name }}.` for the affected area, then the full project filter before declaring done.
+4. Test: `{{ paths.uak }} test {{ project.name }}.` for the affected area, then the full project filter before declaring done{% if !plugin_project %} (`{{ paths.uak }} test --last --fresh` confirms the last recorded run passed and no files changed after it){% endif %}.
 {% endif %}
 5. Logs: `{{ paths.uak }} logs --errors` shows no new errors, ensures or Blueprint script problems (`Accessed None` and the other `LogScript` warnings, `Blueprint Runtime Error`), and no new `LogBlueprint` compile warnings.
 {% if multiplayer %}
@@ -175,7 +175,7 @@ Tell the human (the final message):
 File a short item with `{{ paths.uak }} problems --add TITLE --kind bug|rule-gap|missed-link|request --text TEXT` when:
 - `uak` output contradicts the kit's text (a rule, role or skill says one thing, the command does another);
 {% if hooks %}
-- a hook blocked something the human then allowed;
+- a hook blocked something the human then allowed, except when the human's own project rules (`{{ paths.uak }} rules`) asked or blocked it;
 {% endif %}
 - the human corrected an agent on something a rule covers;
 - `uak impact` ran out of time (its answer starts with `incomplete:` and names the time budget);

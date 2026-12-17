@@ -1038,6 +1038,18 @@ class App(object):
         if p is None:
             return
         kind, _words = p.status()
+        if kind == "newer":
+            from tkinter import messagebox
+            ok = messagebox.askyesno(
+                "Downgrade AgentKit?",
+                "This project was set up with UE AgentKit %s, which is newer than this app (%s).\n\n"
+                "Downgrade it to %s anyway?" % (p.kit_version, VERSION, VERSION),
+                parent=self.root,
+            )
+            if not ok:
+                return
+            self.run_setup(p, ["--force"], "Downgrading AgentKit")
+            return
         self.run_setup(p, ["--yes"] if kind == "older" else [], "Updating AgentKit" if kind == "older" else
                        "Setting up AgentKit")
 
@@ -1061,7 +1073,8 @@ class App(object):
         run.start()
 
     def _forget_page(self, page):
-        self.spacers = [sp for sp in self.spacers if str(sp).startswith(str(page)) is False]
+        p_s = str(page)
+        self.spacers = [sp for sp in self.spacers if str(sp) != p_s and not str(sp).startswith(p_s + ".")]
 
     def setup_done(self, run, code):
         if self.setup_run is run:
@@ -1104,6 +1117,7 @@ class App(object):
     def output_done(self, run):
         if self.output_run is run:
             self.output_run = None
+        run.stop()
         self._forget_page(run.page)
         try:
             run.page.destroy()
@@ -1265,7 +1279,15 @@ class App(object):
         return ov._zc(self.zoom) if self.zoom else ov.zoom
 
     def _tab_font(self, s, bold):
-        return self.tkfont.Font(family=self.fam, size=-max(7, int(round(10 * s))), weight="bold" if bold else "normal")
+        cache = getattr(self, "_tab_fonts", None)
+        if cache is None:
+            cache = self._tab_fonts = {}
+        key = (-max(7, int(round(10 * s))), bool(bold))
+        f = cache.get(key)
+        if f is None:
+            f = self.tkfont.Font(family=self.fam, size=key[0], weight="bold" if key[1] else "normal")
+            cache[key] = f
+        return f
 
     def _tab_boxes(self, width=None):
         """[(what, tab, x0, x1)] of the strip, left to right: the house icon, then one per project tab; and where the
@@ -2279,11 +2301,12 @@ class App(object):
     b_update = property(lambda self: self._bar()["b_update"])
     b_update_close = property(lambda self: self._bar()["b_close"])
 
-    def _update_say(self, text, button=None, color=None):
+    def _update_say(self, text, button=None, color=None, reopen=True):
         """The update's line: `text` ("" takes it away) and its button ("update", "page" or None). It shows on the
         page of the home tab that is open (the projects, the Project rules, a setup, a check-up)."""
         self.update_state = {"text": text, "button": button, "color": color} if text else None
-        self.update_closed = False
+        if reopen:
+            self.update_closed = False
         self._update_render()
 
     def _update_close(self):
@@ -2378,7 +2401,8 @@ class App(object):
             got, size = self.updater.progress
             self._update_say("Downloading UE AgentKit %s... %s" % (
                 (self.update_release or {}).get("version", ""),
-                ("%d%%" % (100 * got // size)) if size else ("%d MB" % (got // (1024 * 1024)))))
+                ("%d%%" % (100 * got // size)) if size else ("%d MB" % (got // (1024 * 1024)))),
+                reopen=False)
         for kind, result in self.updater.take():
             if kind == "check":
                 if result.get("ok"):
@@ -2674,6 +2698,7 @@ class App(object):
         for step in (self._save_at_quit, lambda: [t.close() for t in list(self.tabs)],
                      lambda: self.hub is not None and self.hub.stop(),
                      lambda: self.setup_run is not None and self.setup_run.stop(),
+                     lambda: self.output_run is not None and self.output_run.stop(),
                      lambda: self.button is not None and self.button.destroy()):
             try:
                 step()
@@ -3439,6 +3464,7 @@ class OutputRun(object):
         row.pack(fill="x", padx=int(16 * k), pady=(0, int(12 * k)))
         app.make_button(row, "Back to projects", lambda: app.output_done(self), primary=True).pack(side="right")
         self.done = False
+        self.proc = None
 
     def start(self):
         kw = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "cwd": self.cwd,
@@ -3449,6 +3475,7 @@ class OutputRun(object):
         def work():
             try:
                 proc = subprocess.Popen(self.cmd, **kw)
+                self.proc = proc
                 for line in proc.stdout:
                     self.lines.put(line.rstrip("\n"))
                 self.lines.put((proc.wait(),))
@@ -3458,6 +3485,21 @@ class OutputRun(object):
 
         threading.Thread(target=work, daemon=True).start()
         self.app.root.after(60, self.pump)
+
+    def stop(self):
+        proc = self.proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=1.5)
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
 
     def pump(self):
         try:

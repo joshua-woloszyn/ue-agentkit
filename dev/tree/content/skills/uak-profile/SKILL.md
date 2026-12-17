@@ -13,7 +13,7 @@ Commands below use the POSIX launcher; cmd/PowerShell users run `{{ paths.uak_cm
 - Engine root: `{{ paths.uak }} info`. `<EditorBinary>` below = `<EngineRoot>/Engine/Binaries/Win64/{% if ue4 %}UE4Editor.exe{% else %}UnrealEditor.exe{% endif %}`.
 
 ## 1. Quick look: stat commands
-Type them in the game/editor console{% if bridge %}, or send them with `{{ paths.uak }} console "stat unit"` over the editor link{% elif native_mcp %} (ask the human: the native editor link has no console tool){% endif %}.
+Type them in the game/editor console{% if bridge %}, or send them with `{{ paths.uak }} console "stat unit"` over the editor link{% elif native_mcp, engine>=5.9 %} (or via the editor's console toolset when listed; otherwise ask the human){% elif native_mcp %} (ask the human: the 5.8 native editor link has no console tool){% endif %}.
 - `stat unit`: Frame, Game (game thread), Draw (render thread), GPU{% if ue5 %}, RHIT{% endif %} in ms. Whichever is close to Frame is the bottleneck.
 - Then narrow down: `stat game` (ticks), `stat gpu`, `stat scenerendering` (draw calls, primitives), `stat anim`, `stat streaming`, `stat memory`{% if multiplayer %}, `stat net`{% endif %}; `stat unitgraph` to see hitches; `stat none` clears.
 

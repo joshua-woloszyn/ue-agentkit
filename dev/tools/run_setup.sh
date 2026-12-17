@@ -22,6 +22,19 @@ while :; do case "$BARE" in */) BARE="${BARE%/}" ;; */.) BARE="${BARE%/.}" ;; *)
 if [ -L "$OUT" ] || { [ -n "$BARE" ] && [ -L "$BARE" ]; } || { [ -e "$OUT" ] && [ ! -d "$OUT" ]; }; then
   refuse "$OUT exists and is not a plain folder (a file or a link): pick a new folder"
 fi
+# Refuse an output folder inside a git checkout (setup would detect that repo and write agent/hook files to its root).
+PROBE="$BARE"
+case "$PROBE" in /*) ;; *) PROBE="$(pwd -P)/$PROBE" ;; esac
+while [ ! -d "$PROBE" ] && [ "$PROBE" != "/" ]; do PROBE="$(dirname "$PROBE")"; done
+PROBE="$(cd -P "$PROBE" 2>/dev/null && pwd -P)" || PROBE="/"
+CHECK_GIT="$PROBE"
+while :; do
+  if [ -e "$CHECK_GIT/.git" ]; then
+    refuse "$OUT sits inside a git repository ($CHECK_GIT): pick a folder outside the repo (for example /tmp/uak-try) so test files never land at the repo root"
+  fi
+  [ "$CHECK_GIT" = "/" ] && break
+  CHECK_GIT="$(dirname "$CHECK_GIT")"
+done
 if [ -d "$OUT" ]; then
   LISTING=$(ls -A "$OUT") || refuse "cannot list $OUT: pick a new folder"
   if [ -n "$LISTING" ]; then

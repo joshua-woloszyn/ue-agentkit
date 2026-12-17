@@ -19,19 +19,18 @@ applies_to: ["**"]
 - Routine edits inside your task, builds, tests, editor launch and local server/client runs need no confirmation.
 {% endif %}
 {% if !perforce, !git, !plastic %}
-- Backups: this project has no version control, so `{{ paths.uak }} backup <file>` snapshots are the only safety net. Snapshot every existing file before you change it, and every asset before the editor link rewrites it (kept in `{{ paths.agentkit }}.local/backups/`, never in `Content/`; `--restore` brings it back; `--restore --task` undoes the whole task, only on the human's yes). Never copy assets or source files anywhere else as a backup: a copied `.uasset` in `Content/` is a second asset. Tell the human that version control would protect their work.
+- Backups: this project has no version control, so snapshot every existing file/asset with `{{ paths.uak }} backup <file>` before editing (`{{ paths.agentkit }}.local/backups/`, never in `Content/`; `--restore` brings it back; `--restore --task` needs the human's yes). Never copy `.uasset`/source as backups; advise putting the project in version control.
 {% else %}
-- Backups: version control holds submitted work; a checked-out file that you or the human already changed has no copy anywhere. Before changing such a file again, snapshot it with `{{ paths.uak }} backup <file>` (kept in `{{ paths.agentkit }}.local/backups/`, ignored by version control, never in `Content/`; `--restore` brings it back; `--restore --task` undoes the whole task, only on the human's yes). Never copy assets or source files anywhere else as a backup: a copied `.uasset` in `Content/` is a second asset, and `.bak` files clutter the changelist.
+- Backups: VCS holds submitted work, not local unsubmitted edits. Snapshot already-modified files with `{{ paths.uak }} backup <file>` before editing again (`{{ paths.agentkit }}.local/backups/`, never in `Content/`; `--restore` brings it back; `--restore --task` needs the human's yes). Never copy `.uasset`/`.bak` backups in the workspace.
 {% endif %}
-- Before you rename, remove, retype or change a default that assets, data or config may use: `{{ paths.uak }} impact <name|file>`.
+- Before renaming, removing, retyping or changing a default that assets, data or config may use: `{{ paths.uak }} impact <name|file>`.
 - When asking, state the action, why, the files affected and how to undo it.
-- Never: `--force` a build while the editor runs, discard the human's unsaved editor work, delete `Saved/` user data, or disable tests to pass a gate.
-- Never start a second editor process on this project (headless tests or Python) while the editor has it open: `{{ paths.uak }} test` and `{{ paths.uak }} py` refuse, and so should you.
+- Never: `--force` a build while the editor runs, discard the human's unsaved editor work, delete `Saved/` user data, disable tests to pass a gate, or start a second editor process (`uak test`/`uak py --headless`) while the editor is open.
 {% if delegation_strict %}
 - Delegation is strict: only specialists change project files; the Director plans, briefs, verifies and reports.
 {% endif %}
 {% if hooks %}
-- Tool hooks{{ hooks_scope }} enforce part of this: edits to binary assets, build products and AgentKit's generated files are denied, and VCS submit/push/revert commands ask the human first. A denied call is a stop sign, not a puzzle: do not work around it with another tool or a shell command.
+- Tool hooks{{ hooks_scope }} enforce part of this: edits to binary assets, build products and AgentKit's generated files are denied, VCS submit/push/revert commands ask first, and `{{ paths.uak }} rules` lists active/custom project rules. A denied call is a stop sign, not a puzzle: do not work around it.
 {% if hooks_announce %}
 {% if hooks_line %}
 - Hooks that run say so: a main session starts with `UE AgentKit ... hooks are active` (subagents get no such line). No such line{% if hooks_some %} in an agent that has hooks{% endif %}: no hooks ran, tell the human first.{% if hooks_no_line_label %} Not in {{ hooks_no_line_label }}, which cannot show that line: there `{{ paths.uak }} doctor` (line `hooks seen`) says when the hooks last ran.{% endif %}
@@ -54,6 +53,10 @@ applies_to: ["**"]
 - Engine source: changes force full engine rebuilds and diverge from the team's engine.
 - VCS submit/push: other people's work and CI depend on it; the human owns what lands.
 - The agents' MCP servers (`.mcp.json` and the like, Epic's MCP proxy installer, `claude mcp add`): a new, renamed or swapped server changes what every agent can reach, the live editor included. The human decides{% if hooks %}; the hooks{{ hooks_scope }} ask first{% endif %}, and `{{ paths.uak }} doctor` shows the result.
+
+### Project rules (custom/hooks)
+- The owner can tune individual safety checks in `{{ paths.agentkit }}custom/hooks/<rule>.json` (15 switches) and add their own extra deny/ask/allow path or command lists in `{{ paths.agentkit }}custom/hooks.json`, either in the UE AgentKit desktop app (More > Project rules) or by hand followed by `{{ paths.uak }} rules --accept`.
+- Those files are the owner's alone: agents never edit them{% if hooks %} (the hooks{{ hooks_scope }} deny edits to `custom/hooks/` and `custom/hooks.json`, and any unaccepted loosening is ignored against the accepted copy){% endif %}. Run `{{ paths.uak }} rules` to inspect what is currently active or switched off: an owner-configured ask or deny is a project rule, not a kit bug.
 
 ### Scratch files
 - Scripts, exports and notes you make for yourself (a check script, a comparison, a dump of a graph) go in `{{ paths.agentkit }}.local/scratch/`: it is inside the project, never in version control, and writing there needs nobody's yes. Make the folder when it is not there.

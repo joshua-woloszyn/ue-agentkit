@@ -3929,9 +3929,22 @@ def _check_code(ctx, a, p, kind):
     if kind == "headers":
         tool = e.ubt_tool()
         e.require(tool[-1], "UnrealBuildTool script")
-        # Epic's form (Unreal Header Tool, "UHT Command-Line"): the target and the project in ONE argument
-        cmd = tool + ["-Mode=UnrealHeaderTool", '-Target=%s %s %s -Project="%s"' % (tname, plat, config, p.uproject),
-                      "-WarningsAsErrors", "-NoOutput", "-NoLog", "-WaitMutex"]
+        # Epic's form (Unreal Header Tool, "UHT Command-Line"): the target and the project in ONE argument.
+        # On Windows, cmd.exe mangles embedded quotes inside an argument passed to RunUBT.bat when the project path
+        # holds a space: invoke UnrealBuildTool.exe directly when present, else pass -Project as its own argument.
+        if IS_WINDOWS:
+            ubt_exe = os.path.join(e.dir, "Binaries", "DotNET", "UnrealBuildTool", "UnrealBuildTool.exe")
+            if os.path.isfile(ubt_exe):
+                tool = [ubt_exe]
+                target_args = ['-Target=%s %s %s -Project="%s"' % (tname, plat, config, p.uproject)]
+            elif " " in p.uproject:
+                target_args = ["-Target=%s %s %s" % (tname, plat, config), "-Project=" + p.uproject]
+            else:
+                target_args = ['-Target=%s %s %s -Project="%s"' % (tname, plat, config, p.uproject)]
+        else:
+            target_args = ['-Target=%s %s %s -Project="%s"' % (tname, plat, config, p.uproject)]
+        cmd = tool + ["-Mode=UnrealHeaderTool"] + target_args + [
+            "-WarningsAsErrors", "-NoOutput", "-NoLog", "-WaitMutex"]
     else:
         e.require(e.build_script(), "Build script")
         if not modules and not e.installed:
@@ -4250,8 +4263,13 @@ else:
         pkg = str(ad.package_name)
         target, known = None, False
         try:
-            target = ad.get_tag_value("DestinationObject")
-            known = target is not None
+            raw_tag = ad.get_tag_value("DestinationObject")
+            if isinstance(raw_tag, (tuple, list)) and len(raw_tag) >= 2:
+                known = bool(raw_tag[0])
+                target = raw_tag[1] if known else None
+            else:
+                target = raw_tag
+                known = target is not None
         except Exception:
             target = None
         target_pkg = package_of(target) if target else ""
@@ -4263,7 +4281,11 @@ else:
                             "referencer_count": len(users), "referencers": users[:20]})
     redirectors.sort(key=lambda r: (r["target_exists"] is not False, -r["referencer_count"], r["path"]))
     packages = set()
-    for ad in reg.get_assets_by_path(ROOT, recursive=True) or []:
+    try:
+        path_assets = reg.get_assets_by_path(ROOT, recursive=True) or []
+    except TypeError:
+        path_assets = reg.get_assets_by_path(ROOT, True) or []
+    for ad in path_assets:
         packages.add(str(ad.package_name))
     redirector_names = set(r["path"] for r in redirectors)
     missing = []
@@ -6013,8 +6035,19 @@ def _doctor_kit(checks, p):
         _doctor_gemini_hooks(checks, p)
     if any(f.startswith("antigravity") for f in found):
         _doctor_antigravity_hooks(checks, p)
-    sh_hosts = [n for a, n in (("qwen", "Qwen Code"), ("factory", "Factory Droid"), ("goose", "Goose"))
-                if any(f.startswith(a + " ") for f in found)]
+    sh_hosts = []
+    for a, n in (("qwen", "Qwen Code"), ("factory", "Factory Droid"), ("goose", "Goose")):
+        if not any(f.startswith(a + " ") for f in found):
+            continue
+        if a == "qwen":
+            qraw = ""
+            try:
+                qraw = read_text(os.path.join(p.workspace, ".qwen", "settings.json"))
+            except (OSError, IOError):
+                pass
+            if qraw and "exec sh " not in qraw and "sh \"" not in qraw:
+                continue        # Qwen Code on local/no-VCS Windows runs Python directly without sh
+        sh_hosts.append(n)
     if IS_WINDOWS and sh_hosts and not which("sh"):
         # 9.9: their hook lines are `sh` lines (Qwen Code's own file on Windows starts Python directly instead)
         _check(checks, "hook shell", "warn", "the hook lines of %s are `sh` lines, and no `sh` is on PATH on this "
@@ -6240,9 +6273,10 @@ def cmd_rules(ctx, a):
             raise UakError("`uak rules --accept` is your own step: run it yourself in a terminal window, in the "
                            "project folder (it does not run from an agent, a script or a pipe). In the UE AgentKit "
                            "app the Project rules page does the same.", EXIT_FAIL)
-        if rules["unreadable"]:
+        bad = rules["unreadable"] or rules.get("file_unreadable")
+        if bad:
             raise UakError("AgentKit/custom/%s cannot be read (%s): put the file right first."
-                           % (CUSTOM_RULES_FILE, rules["unreadable"]), EXIT_FAIL)
+                           % (CUSTOM_RULES_FILE, bad), EXIT_FAIL)
         full = write_seal(p, rules["file_states"], rules["file_lists"])
         OUT.text("Accepted: the rule files of this project as they are now.")
         OUT.text("The copy is kept in %s" % full)
@@ -7131,6 +7165,7 @@ class McpProxy(object):
         self.stdout = stdout if stdout is not None else sys.stdout
         self.lock = threading.Lock()
         self.reinit_lock = threading.Lock()
+        self.state_lock = threading.Lock()
         self.init_params = None
         self.threads = []
 
@@ -7177,22 +7212,26 @@ class McpProxy(object):
 
     def _reinitialize(self, stale_session):
         with self.reinit_lock:
-            if self.client.session_id != stale_session:
+            with self.state_lock:
+                cur = self.client.session_id
+            if cur != stale_session:
                 return True  # another request already started a new session
             return self._reinitialize_locked()
 
     def _reinitialize_locked(self):
         rid = "uak-proxy-reinit-%s" % uuid.uuid4().hex[:6]
-        self.client.session_id = None
-        self.client.protocol_version = None
+        with self.state_lock:
+            self.client.session_id = None
+            self.client.protocol_version = None
         try:
             status, hdrs, msgs = self.client.post({"jsonrpc": "2.0", "id": rid, "method": "initialize",
                                                    "params": self.init_params or {}}, expect_ids=[rid])
             resp = _find_response(msgs, rid)
             if resp is None or "error" in resp:
                 return False
-            self.client.session_id = hdrs.get("mcp-session-id") or None
-            self.client.protocol_version = (resp.get("result") or {}).get("protocolVersion") or None
+            with self.state_lock:
+                self.client.session_id = hdrs.get("mcp-session-id") or None
+                self.client.protocol_version = (resp.get("result") or {}).get("protocolVersion") or None
             self.client.post({"jsonrpc": "2.0", "method": "notifications/initialized"})
             sys.stderr.write("uak mcp-proxy: session expired; re-initialized\n")
             return True
@@ -7208,10 +7247,11 @@ class McpProxy(object):
                 answered.add(m.get("id"))
             self.emit(m)
 
-        if initialize:
-            self.client.session_id = None
-            self.client.protocol_version = None
-        session_used = self.client.session_id
+        with self.state_lock:
+            if initialize:
+                self.client.session_id = None
+                self.client.protocol_version = None
+            session_used = self.client.session_id
         try:
             status, hdrs, msgs = self.client.post(msg, on_message=on_message, expect_ids=ids)
         except McpUnreachable as e:
@@ -7225,10 +7265,14 @@ class McpProxy(object):
                     self._error(rid, -32001, "unreal-mcp: %s" % e.message)
             return
         if initialize and 200 <= status < 300:
-            self.client.session_id = hdrs.get("mcp-session-id") or None
+            new_ver = None
             for m in msgs:
                 if _is_response(m) and isinstance(m.get("result"), dict):
-                    self.client.protocol_version = m["result"].get("protocolVersion") or None
+                    new_ver = m["result"].get("protocolVersion") or None
+            with self.state_lock:
+                self.client.session_id = hdrs.get("mcp-session-id") or None
+                if new_ver is not None:
+                    self.client.protocol_version = new_ver
         if status >= 300:
             if (status == 404 and session_used and not initialize and _retry
                     and self.init_params is not None and self._reinitialize(session_used)):
@@ -8064,7 +8108,7 @@ GENERATED_DIR_NAMES = ("binaries", "intermediate", "deriveddatacache")
 PROJECT_DIR_NAMES = ("content", "config", "source", "plugins")
 # AgentKit paths setup regenerates (edits there are lost or conflict): changes belong in AgentKit/custom/
 KIT_GENERATED_DIRS = ("roles", "rules", "tools", "setup", ".backup", "folders")
-KIT_GENERATED_FILES = ("readme.md", "manifest.json", "project.json", "agents.local.md")
+KIT_GENERATED_FILES = ("readme.md", "manifest.json", "project.json", "agents.local.md", "agentkit", "agentkit.cmd")
 BRIDGE_PLUGIN_NAME = "AgentKitBridge"
 KIT_PLUGIN_NAMES = ("agentkitbridge", "agentkitgraph", "agentkitmcp")      # plugins setup generates (lower case)
 
@@ -9992,8 +10036,20 @@ def patch_targets(text, strip=None):
             return
         seen[path] = len(out)
         out.append((path, verb))
+    cur_update = None
     for m in _PATCH_OP_RX.finditer(text):
-        add(m.group(2), "rm" if m.group(1) == "Delete File" else None)
+        op, p_arg = m.group(1), m.group(2)
+        if op == "Update File":
+            cur_update = p_arg
+            add(p_arg)
+        elif op == "Move to":
+            if cur_update:
+                add(cur_update, "mv-from>" + p_arg.strip())
+            add(p_arg)
+            cur_update = None
+        else:
+            cur_update = None
+            add(p_arg, "rm" if op == "Delete File" else None)
     raw = (lambda x: x.split("\t")[0].strip().strip('"')) if strip else _diff_name
     for m in _DIFF_GIT_RX.finditer(text):
         add(("a/" + m.group("a")) if strip else m.group("a"))
@@ -11289,7 +11345,8 @@ HOOK_CONFIG_FILES = (".claude/settings.json", ".claude/settings.local.json", ".c
                      ".gemini/settings.json", ".github/hooks/uak-agentkit.json", ".agents/hooks.json",
                      # 9.9: the files the four newer agents read their hooks (and the switches for them) from
                      ".codex/hooks.json", ".qwen/settings.json", ".factory/hooks.json", ".factory/settings.json",
-                     ".config/goose/settings.json")
+                     ".config/goose/settings.json", ".agents/plugins/ue-agentkit/hooks/hooks.json",
+                     ".agents/plugins/ue-agentkit/plugin.json")
 
 # ---- the MCP client files setup writes, and which of their entries reach the Unreal editor --------------------------
 # (agent, path relative to the folder agents are opened in, format, key of the table that holds the servers). The same
@@ -11809,7 +11866,7 @@ def claude_temp_dirs():
 # 6.2: places outside the project where a shell write is asked about (everywhere else outside the project a shell
 # write passes, because agents keep scratch files there). Kept short on purpose: the folders where the agent
 # programs keep their own settings, hooks and MCP servers, the files a shell or git runs at every start, and /etc.
-_AGENT_HOME_DIRS = (".claude", ".gemini", ".cursor", ".copilot", ".codex")
+_AGENT_HOME_DIRS = (".claude", ".gemini", ".cursor", ".copilot", ".codex", ".qwen", ".factory")
 _AGENT_HOME_FILES = (".claude.json",)
 _SHELL_START_FILES = (".bashrc", ".bash_profile", ".bash_login", ".profile", ".zshrc", ".zprofile", ".zshenv",
                       ".zlogin", ".gitconfig")
@@ -11848,7 +11905,8 @@ def outside_guarded(full):
             continue
         parts = norm[len(home) + 1:].split(os.sep)
         first = parts[0].lower()
-        if first in _AGENT_HOME_DIRS or (len(parts) == 1 and first in _AGENT_HOME_FILES):
+        goose_home = len(parts) >= 2 and first == ".config" and parts[1].lower() == "goose"
+        if first in _AGENT_HOME_DIRS or goose_home or (len(parts) == 1 and first in _AGENT_HOME_FILES):
             return ("in an agent program's own settings (its hooks, permissions and MCP servers are there, and a "
                     "change can switch AgentKit's hooks off)")
         if len(parts) == 1 and first in _SHELL_START_FILES:
@@ -11933,7 +11991,10 @@ KIT_LOCAL_FILES = ("touched.jsonl", "hooks.log", "hooks.log.1", "machine.json", 
                    "changes.jsonl", "changes.1.jsonl",     # 9.8: what each edit changed, for the overlay
                    # 7.8: the last report and planned report (`uak report`), for the overlay; until 7.7 the
                    # touched-list.json and planned-list.json `uak hook` copied from the chat
-                   "report.json", "planned-report.json", "touched-list.json", "planned-list.json")
+                   "report.json", "planned-report.json", "touched-list.json", "planned-list.json",
+                   # 9.9-10.3: Qwen subagent role attribution, unreadable-patch bounce counter, rules-diff marker,
+                   # and last-test pass record (`uak test --last`)
+                   "subagent-names.jsonl", "patch-bounces.json", "rules-diff.json", "last-test.json")
 # 6.8: the program's compiled form, kept by AgentKit/tools/uak.py (uak_start.py) as uak-code-<python>.bin: whoever
 # writes it decides what every hook does, like python.txt
 KIT_CODE_PREFIX = "uak-code-"
@@ -12149,8 +12210,8 @@ def effective_rules(project):
     problems = problems + more
     seal, seal_problem = read_seal(project)
     out = {"states": dict(file_states), "lists": file_lists, "problems": problems, "sealed": seal is not None,
-           "diff": [], "ignored_off": [], "unreadable": unreadable, "file_states": file_states,
-           "file_lists": file_lists}
+           "diff": [], "ignored_off": [], "unreadable": unreadable, "file_unreadable": unreadable,
+           "file_states": file_states, "file_lists": file_lists}
     if seal is None:
         return out
     if seal_problem:
@@ -12249,11 +12310,36 @@ def custom_path_holds(pattern, rel, full, disk):
     of it in time. A wildcard without a folder (*.pem) is looked for on disk. 10.3: 10.2 stopped at 4000 names and
     then said "it holds one", so no large folder could be deleted any more (rm -rf Intermediate) and the reason was
     false; now the whole folder is read, and past HOLDS_BUDGET the answer is "not known" (a question, not a refusal)."""
-    p, wild, absolute, rx, _below = pattern
+    p, wild, absolute, rx, below = pattern
     path = full if absolute else rel
-    if not wild or "/" in p:
-        stem = re.split(r"[*?]", p)[0] if wild else p
-        return stem.startswith(path.rstrip("/") + "/") or (path in ("", ".") and not absolute)
+    if not wild:
+        return p.startswith(path.rstrip("/") + "/") or (path in ("", ".") and not absolute)
+    if "/" in p:
+        stem = re.split(r"[*?]", p)[0]
+        prefix = path.rstrip("/") + "/"
+        if stem.startswith(prefix) or (path in ("", ".") and not absolute):
+            return True
+        if stem and not prefix.startswith(stem):
+            return False
+        # The wildcard spans into `path` (e.g. Source/*/Secret.h when deleting Source/MyModule): check entries on disk
+        if not os.path.isdir(disk):
+            return False
+        base = path.rstrip("/")
+        seen, until = 0, time.time() + HOLDS_BUDGET
+        try:
+            for root, dirs, files in os.walk(disk):
+                sub = os.path.relpath(root, disk).replace(os.sep, "/")
+                sub = "" if sub == "." else sub
+                for name in dirs + files:
+                    child = "/".join(x for x in (base, sub, name) if x).lower()
+                    if rx.match(child) or below.match(child):
+                        return True
+                seen += len(dirs) + len(files)
+                if seen > HOLDS_MAX or time.time() > until:
+                    return None
+        except (OSError, IOError, ValueError):
+            return None
+        return False
     seen, until = 0, time.time() + HOLDS_BUDGET
     try:
         for _root, dirs, files in os.walk(disk):
@@ -12440,6 +12526,9 @@ class HookPolicy(object):
             parts = [x.lower() for x in self.rel(full).split("/")]
             if parts[:2] == ["agentkit", "tools"]:
                 return "part of AgentKit's own program, which every hook runs from"
+            if parts in (["agentkit", "agentkit"], ["agentkit", "agentkit.cmd"]) or (
+                    len(parts) == 1 and parts[0].startswith("ue_agentkit_setup") and parts[0].endswith(".cmd")):
+                return "an AgentKit setup launcher that the human runs directly"
             if parts[:2] == ["agentkit", ".local"] and len(parts) == 3 and (
                     parts[2] == "python.txt" or parts[2].startswith(KIT_CODE_PREFIX)):
                 return "what AgentKit's hooks start with"
@@ -13300,6 +13389,12 @@ class HookPolicy(object):
             return "deny", ("%s belongs to the %s plugin, which AgentKit setup generates; never edit it (a change "
                             "there is a kit change: report it)." % (rel, parts[1]))
         ws_rel = self.rel_ws(full)
+        if kit_on and ((inside and len(parts) == 1 and lower_parts[0].startswith("ue_agentkit_setup") and
+                        lower_parts[0].endswith(".cmd")) or
+                       (ws_rel is not None and "/" not in ws_rel and ws_rel.lower().startswith("ue_agentkit_setup") and
+                        ws_rel.lower().endswith(".cmd"))):
+            return "deny", ("%s is the UE AgentKit setup program that the human runs directly; agents never modify, "
+                            "delete or move it." % (rel if inside else ws_rel))
         hook_files = [x.lower() for x in HOOK_CONFIG_FILES]
         # in the folder agents are opened in, and its copy in the project folder when that is a subfolder of it
         if ((ws_rel is not None and ws_rel.lower() in hook_files) or (inside and rel.lower() in hook_files)) and \
@@ -13758,6 +13853,11 @@ class HookPolicy(object):
         if tool in READONLY_EDITOR_TOOLS or tool in EDITOR_META_READ_TOOLS:
             return "read", label
         if tool in EDITOR_GATE_TOOLS:
+            if tool == "ue_graph_compile":
+                sv = call.input.get("save") if isinstance(call.input, dict) else False
+                saves = (sv.strip().lower() not in ("", "0", "false", "no", "off")) if isinstance(sv, str) else bool(sv)
+                if saves:
+                    return "write", label
             return "gate", label
         if tool in EDITOR_WRITE_TOOLS:
             return "write", label
@@ -14402,7 +14502,8 @@ class HookPolicy(object):
             if unread_on and encoded_powershell(call.command):
                 return "ask", ("This command runs an encoded PowerShell command (-EncodedCommand), which the hook "
                                "cannot read: write the command out instead, or get the human's yes (agent-safety).")
-            if self.on("snapshots") and _undoes_task(call.command):
+            unq_texts = [_unquoted(_join_continued(t)) for t in texts]
+            if self.on("snapshots") and any(_undoes_task(u) for u in unq_texts):
                 return "ask", ("This command puts back every file snapshotted during the current task, throwing away "
                                "the task's work on them: that is the human's call (agent-safety). Show them "
                                "`uak backup --restore --task --dry-run` first.")
@@ -14424,18 +14525,18 @@ class HookPolicy(object):
                 verdict, why = self.classify_path(target, call.cwd)
                 if verdict in ("deny", "ask"):
                     return verdict, "`uak backup --restore` would put an older copy over it. " + why
-            if self.on("snapshots") and _BACKUP_KEEP_RX.search(call.command):
+            if self.on("snapshots") and any(_BACKUP_KEEP_RX.search(u) for u in unq_texts):
                 return "ask", ("This command sets how many snapshots `uak backup` keeps (--keep): with a small number "
                                "it deletes the older snapshots, the way back when a change goes wrong, so it needs "
                                "the human's yes (agent-safety).")
-            if self.on("kit-files") and _CLEAR_LOG_RX.search(call.command):
+            if self.on("kit-files") and any(_CLEAR_LOG_RX.search(u) for u in unq_texts):
                 return "ask", ("This command deletes the touched-files log, the hooks' record of what every agent "
                                "changed: that is the human's call (`uak touched --new-task` starts a new task and "
                                "keeps the log).")
-            if self.on("kit-files") and _CLEAR_HISTORY_RX.search(call.command):
+            if self.on("kit-files") and any(_CLEAR_HISTORY_RX.search(u) for u in unq_texts):
                 return "ask", ("This command deletes the history of earlier tasks that the overlay window keeps for "
                                "the human: that is the human's call.")
-            if self.vcs_kind == "perforce" and READONLY_BIT_RULE[1].search(call.command) and \
+            if self.vcs_kind == "perforce" and any(READONLY_BIT_RULE[1].search(u) for u in unq_texts) and \
                     self.on("version-control"):
                 return "ask", ("This command does %s, which always needs the human's yes first (agent-safety)."
                                % READONLY_BIT_RULE[0])
@@ -14528,9 +14629,9 @@ def goose_plugin_off(project):
 
 def hooks_switch_at(agent, docs):
     """The place in `docs` of the file whose setting switches the hooks off (hooks_switched_off), or -1. For Claude
-    Code that is the last of the user's own file, settings.json and settings.local.json that has the key: the file
-    to name to the owner, which is not always the file that holds the hook lines."""
-    if agent == "claude":
+    Code and Qwen Code that is the last file that has the key: the file to name to the owner, which is not always
+    the file that holds the hook lines."""
+    if agent in ("claude", "qwen"):
         at = [i for i, d in enumerate(docs) if isinstance(d, dict) and isinstance(d.get("disableAllHooks"), bool)]
         return at[-1] if at and docs[at[-1]]["disableAllHooks"] else -1
     return next((i for i, d in enumerate(docs) if hooks_switched_off(agent, [d])), -1)
@@ -14971,9 +15072,19 @@ def _session_context(project, session=None, crashes=None, cwd=None):
     else:
         lines.append("Delegation: %s. Autonomy: %s. Read AGENTS.md and %s before non-trivial work."
                      % (delegation, autonomy, os.path.join("AgentKit", "custom", "notes.md")))
-    lines.append("Hooks deny edits to binary assets, build products, Saved/, engine files and AgentKit's generated "
-                 "files, ask before a version control command that publishes or throws work away (and before one "
-                 "they do not know to be harmless), and log touched files (`uak touched`).")
+    rules = effective_rules(project)
+    off = [r for r in HOOK_RULE_IDS if not rules["states"].get(r, True)]
+    if not off:
+        lines.append("Hooks deny edits to binary assets, build products, Saved/, engine files and AgentKit's generated "
+                     "files, ask before a version control command that publishes or throws work away (and before one "
+                     "they do not know to be harmless), and log touched files (`uak touched`).")
+    else:
+        lines.append("Hooks enforce the project's active rules and log touched files (`uak touched`); switched off "
+                     "for this project: %s (`uak rules` lists what is active)."
+                     % ", ".join(hook_rule_name(r) for r in off))
+    if any(rules["lists"].get(k) for k in CUSTOM_RULE_LISTS):
+        lines.append("Owner project rules are active (`uak rules` lists never-touch/ask-first paths and commands; "
+                     "prompts from them are intentional, not kit bugs).")
     if project.config_error:
         # 7.1: said at the start, not only when the first change is asked about
         lines.append("AgentKit/project.json cannot be read (%s): until the human re-runs AgentKit setup, the hooks "
@@ -16240,7 +16351,11 @@ def describe_shell(command):
             sub = next((a for a in args if not a.startswith("-")), "")
             if sub in ("now", "overlay"):
                 return None
-            kind, what = _UAK_PLAIN.get(sub, ("shell", "Checking the project's state"))
+            if sub == "backup" and "--restore" in args:
+                kind = "shell"
+                what = "Undoing the task" if "--task" in args else "Restoring a backup copy"
+            else:
+                kind, what = _UAK_PLAIN.get(sub, ("shell", "Checking the project's state"))
             rest = [a for a in args[args.index(sub) + 1:] if not a.startswith("-")] if sub in args else []
             return kind, what, _plain(" ".join(rest), 60) if sub in ("test", "impact", "build", "console", "py") else ""
         for names, subs, default in _SHELL_PLAIN:
@@ -18247,8 +18362,10 @@ def name_subagent(project, call):
                         with open(path, "rb") as f:
                             f.seek(-SUBAGENT_NAMES_MAX, os.SEEK_END)
                             keep = f.read().split(b"\n", 1)[-1]
-                        with open(path, "wb") as f:
+                        tmp = "%s.tmp.%d.%d" % (path, os.getpid(), threading.get_ident())
+                        with open(tmp, "wb") as f:
                             f.write(keep)
+                        os.replace(tmp, path)
                 except (OSError, IOError):
                     pass
                 with open(path, "a", encoding="utf-8") as f:

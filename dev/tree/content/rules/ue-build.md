@@ -19,7 +19,7 @@ applies_to: ["Source/**", "Plugins/**/Source/**", "*.uproject", "**/*.Build.cs",
 - UE4: never use Hot Reload (the editor Compile button without Live Coding); it corrupts Blueprints.
 {% endif %}
 {% else %}
-- Build only with `{{ paths.uak }} build` (`--target editor|game|server|client`, `--config`, `--platform`). With the editor open it uses Live Coding.
+- Build only with `{{ paths.uak }} build` (`--target editor|game|server|client`, `--config`, `--platform`). {% if editor_link %}With the editor open it uses Live Coding.{% else %}With no live editor link configured, it stops when the editor is open: save and close the editor first.{% endif %}
 - Live Coding: `.cpp` function bodies only. Full build, editor closed, for: changed `UCLASS`/`USTRUCT`/`UENUM`/`UPROPERTY`/`UFUNCTION`, class layout, constructor defaults, new files/modules, `Build.cs`/`Target.cs`/`.uproject`/`.uplugin`. This holds whatever another tool's skill says (Epic's `unreal-mcp` and `create-toolset` skills reach for Live Coding after any C++ edit).
 - Never build the Editor target while the editor is open (DLLs locked: "Unable to build while Live Coding is active"). Ask the human to save and close it; do not pass `--force` on your own.
 - Long builds: `{{ paths.uak }} build --background`, then `{{ paths.uak }} jobs` to follow. One build at a time.
@@ -41,7 +41,7 @@ applies_to: ["Source/**", "Plugins/**/Source/**", "*.uproject", "**/*.Build.cs",
 - `Class 'X' must have a prefix`: reflected types need `U`/`A`/`F`/`E`/`I` prefixes matching their base.
 - `Unable to find module 'X'` / plugin missing: wrong dependency name, or the plugin providing it is not enabled.
 - `Expected an include at the top of the header`: the `.generated.h` include is missing or not last.
-- Builds pass in unity mode but fail in others: missing includes hidden by unity batching. Reproduce with `bUseUnity = false` in the module temporarily.
+- Builds pass in unity mode but fail in others: missing includes hidden by unity batching. Run `{{ paths.uak }} check includes` (non-unity check without editing `Build.cs`).
 - C4668/C4005 macro warnings as errors: check `#if` on undefined macros (use `#if defined(X)` or `#ifdef`).
 
 ### Logs

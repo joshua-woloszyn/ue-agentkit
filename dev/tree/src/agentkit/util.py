@@ -272,7 +272,7 @@ def dump_json(data, indent=2):
 
 
 _JSONC_COMMENT = re.compile(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/', re.S)
-_JSONC_TRAILING_COMMA = re.compile(r",(\s*[}\]])")
+_JSONC_TRAILING_COMMA = re.compile(r'("(?:\\.|[^"\\])*")|,(\s*[}\]])')
 
 
 def has_json_comments(text):
@@ -282,7 +282,7 @@ def has_json_comments(text):
 
 def loads_jsonc(text):
     stripped = _JSONC_COMMENT.sub(lambda m: m.group(1) or "", text)
-    stripped = _JSONC_TRAILING_COMMA.sub(r"\1", stripped)
+    stripped = _JSONC_TRAILING_COMMA.sub(lambda m: m.group(1) or m.group(2), stripped)
     return json.loads(stripped, object_pairs_hook=OrderedDict)
 
 
