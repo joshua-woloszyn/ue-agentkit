@@ -2,6 +2,24 @@
 
 Versioning rule (see `MAINTAINING.md`): every merge to `main` bumps the version by `+0.01` with two decimal places (`10.4` -> `10.41` -> ... -> `10.49` -> `10.50` -> `10.51`; `11.00` -> `11.01`), or more when the owner asks. Versions are ordered as decimal numbers. Larger minor bumps need `--owner-approved-bump` and major bumps (`X.00`) need `--owner-approved-major` (without approval, `X.99` steps to `X.991`).
 
+## 10.43
+
+Adds drag-and-dock overlay layouts with moveable borders and named presets, themed dark borders on Plan and File Inspect windows, multiple concurrent tabs for the same project, a remembered Home filter and drag-to-reorder project list, and fixes missing Antigravity file diffs.
+
+What generated projects get that differs from 10.42: updated `AgentKit/tools/uak.py` (Antigravity `write_file`/`edit_file` diff capture, `rootConversationId` grouping, non-Claude shell session attribution, session-scoped wait tracking), updated `AgentKit/tools/overlay.py` (full docking layout engine, moveable borders, saved layouts, themed frameless Plan/File Inspect popups, per-tab session pinning, session-scoped file diffs), and 10.43 version strings. Neither plugin's code changed: no rebuild is needed after this update. What an existing project must do: click "Update AgentKit to 10.43" in the app (or run the new setup file once).
+
+### Added
+- **Dockable overlay sections, moveable borders, and saved layouts (`overlay.py`, `app.py`):** drag **Actions**, **Team**, or **Files** headers onto the left, right, top, bottom, or center of another section to split or swap layouts; sections expand to fill the area they are placed in (and remaining sections fill the space when another is folded or hidden); drag the borders between sections to resize; right-click > **Layout** to **Save layout as...** (custom name), switch or delete saved layouts, or **Reset to default**. Layouts are shared across all projects in the app's `settings.json`.
+- **Themed Plan and File Inspect windows (`overlay.py`):** both popups now match the main overlay's frameless dark border (`LINE`), dark draggable title bar with close button, bottom-right resize grip, and dark scrollbars (`_DarkScroll`) instead of white native OS frames and scrollbars.
+- **Multiple tabs for the same project (`app.py`, `overlay.py`, `uak.py`):** open extra overlay tabs for the same project via the **+** button on the tab strip, right-clicking a tab (**New tab for ...**), overlay right-click (**New tab for this project**), or Home **More...** > **Open another overlay tab**; a second concurrent active agent session on the same project also opens a new pinned tab automatically (respecting manual dismissal and **Open a project's overlay by itself**). Tabs of the same project share one `overlay.lock`, number themselves `#1`/`#2`, let you pin any tab to a specific session (**Agent session** menu), and attribute `uak now`/`report`/`start`/`build`/`test` lines across non-Claude hooked hosts via `AgentKit/.local/shell-sessions.json`.
+- **Home screen filter and drag-to-reorder (`app.py`):** toggle **Hide not set up** to filter out projects without AgentKit, and drag project cards into your own order. Both preferences are remembered across restarts in `settings.json`.
+
+### Fixed
+- [4] Inspecting file changes in Antigravity showed "No kept changes for this file in this task" (`uak.py` `change_records`, `HookCall`, `overlay.py` `read_changes`) - Antigravity's `write_file` (`Path`, `Content`, `Append`) and `edit_file` (`Path`, `Target`, `Replacement`) argument names were missed by the case-sensitive diff recorder; `change_records()` now handles all Antigravity and casing variants (including `Append`), and `read_changes()` tolerates path case differences and filters by session (severity 4).
+
+### Still open
+See `OPEN_BUGS.md`.
+
 ## 10.42
 
 Standardizes the formats for git commits and pull requests, Plastic SCM / Unity Version Control checkins, and approval plans (matching the Perforce submission format from 10.41 and `uak.py`'s overlay plan parser).

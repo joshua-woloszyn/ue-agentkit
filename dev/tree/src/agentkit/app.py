@@ -91,13 +91,17 @@ APP_HELP = {
            "green: done). Why: one window for every project you have open.",
     "close": "Closes this tab. Nothing in the project changes, and the tab opens again by itself when an agent starts "
              "working there.",
+    "new_tab": "Opens another tab for this project so you can watch multiple agents working on separate tasks at the "
+               "same time. Right-click a tab to pick which agent session it follows.",
+    "filter": "Hides projects that do not have AgentKit set up yet (remembered next time you open the app).",
     "corner": "The window's options: the view of the project tabs (full or small), the text size, fitting the text, "
               "the phone companion (experimental), "
               "see-through, fading when the mouse is near, keep on top, and this help. Why: everything about the "
               "window in one place.",
     "list": "Every Unreal project found on this computer: its name, what AgentKit says about it (not set up, set up, "
             "an update is ready), its engine and its folder. Click one to see what you can do with it; double-click "
-            "opens its overlay. Scroll with the mouse wheel or the thin bar at the right.",
+            "opens its overlay; drag a project up or down to set your own order. Scroll with the mouse wheel or the "
+            "thin bar at the right.",
     "details": "The project picked in the list: where it is, whether AgentKit is set up in it, and which Unreal "
                "Engine it uses.",
     "setup": "Sets up AgentKit in this project, or updates it to %s. Setup asks a few questions first; nothing "
@@ -421,14 +425,21 @@ def open_path(path):
 
 # -- a tab --------------------------------------------------------------------------------------------------------------
 class Tab(object):
-    """One project's overlay as a tab: its frame, the Overlay drawing in it (overlay.Overlay with host=self), and the
-    project's overlay.lock while it is open. What the overlay asks of its window (minimize, close, stay on top...)
-    comes here and goes to the app."""
+    """One project's overlay as a tab: its frame, the Overlay drawing in it (overlay.Overlay with host=self), and a
+    reference to the project's overlay.lock while open. Multiple tabs for the same project share one lock and can each
+    follow a different agent session."""
 
-    def __init__(self, app, project):
+    def __init__(self, app, project, session=None):
         self.app, self.project = app, project
+        self.session = str(session).strip() if session else None
         self.frame = app.tk.Frame(app.body, bg=BG)
-        self.ov, self.lock, self.state, self.why, self.waiting = None, None, "idle", "", False
+        self.ov, self.lock, self.has_lock, self.state, self.why, self.waiting = None, None, False, "idle", "", False
+
+    def display_name(self):
+        same = self.app.tabs_of(self.project)
+        if len(same) <= 1 or self not in same:
+            return self.project.name
+        return "%s #%d" % (self.project.name, same.index(self) + 1)
 
     # what Overlay asks of its host ------------------------------------------------------------------------------
     @property
@@ -447,6 +458,32 @@ class Tab(object):
 
     def close_tab(self, ov=None):
         self.app.close_tab(self)
+
+    def stop_project(self):
+        self.app.close_project_tabs(self.project)
+
+    def open_another_tab(self):
+        self.app.open_tab(self.project, focus=True, new_tab=True)
+
+    def session_changed(self, ov, sid):
+        self.session = str(sid).strip() if sid else None
+        self.app.titles_dirty = True
+        self.app.draw_strip()
+
+    def get_layout(self):
+        return self.app.get_layout()
+
+    def get_layouts(self):
+        return self.app.get_layouts()
+
+    def set_layout(self, tree):
+        self.app.set_layout(tree)
+
+    def save_named_layout(self, name, tree):
+        self.app.save_named_layout(name, tree)
+
+    def delete_named_layout(self, name):
+        self.app.delete_named_layout(name)
 
     def title_changed(self, ov=None):
         self.app.titles_dirty = True
@@ -512,31 +549,17 @@ class Tab(object):
 
     # opening and closing ----------------------------------------------------------------------------------------
     def open(self, ovmod):
-        """The project's lock, then its overlay. False (and why) when the lock is held by the project's own overlay
-        window, which is asked to close: the app tries again a moment later."""
+        """Acquire (or share) the project's overlay.lock, then create its Overlay."""
         agentkit = os.path.join(self.project.dir, "AgentKit")
         local = os.path.join(agentkit, ".local")
-        try:
-            os.makedirs(local, exist_ok=True)
-        except OSError as exc:
-            self.why = "cannot use %s: %s" % (local, exc)
+        ok, why = self.app.acquire_project_lock(self.project, local)
+        if not ok:
+            self.why = why
             return False
-        lock = projects.Lock(os.path.join(local, "overlay.lock"))
-        if not lock.held:
-            try:                    # the project's own overlay window (or an older kit's): asked to close
-                with open(os.path.join(local, "overlay.stop"), "w") as f:
-                    f.write("stop\n")
-            except OSError:
-                pass
-            self.why = "the project's own overlay window is open: it is asked to close"
-            return False
-        self.lock = lock
-        for name in ("overlay.stop", "overlay.show"):   # a request to a window that is not there any more
-            try:
-                os.remove(os.path.join(local, name))
-            except OSError:
-                pass
+        self.has_lock = True
         feed = ovmod.Board(ovmod.project_roles(agentkit))
+        if self.session and hasattr(feed, "pin_session"):
+            feed.pin_session(self.session)
         app = self.app
         self.ov = ovmod.Overlay(app.root, app.tk, app.tkfont, feed, self.project.name, local, host=self,
                                 tools_dir=os.path.join(agentkit, "tools"))
@@ -549,7 +572,7 @@ class Tab(object):
     def close(self):
         if self.ov is not None:
             self.ov.tab_closed = True
-            for name in ("close_list", "close_changes", "replay_close"):     # 9.4: its report window and replay go with the tab
+            for name in ("close_list", "close_changes", "close_save_layout", "replay_close"):
                 try:
                     getattr(self.ov, name)()
                 except Exception:  # noqa: BLE001
@@ -559,7 +582,10 @@ class Tab(object):
                 self.ov._save_state()
             except Exception:  # noqa: BLE001
                 pass
-        if self.lock is not None:
+        if self.has_lock:
+            self.has_lock = False
+            self.app.release_project_lock(self.project)
+        elif self.lock is not None:
             self.lock.release()
             self.lock = None
         try:
@@ -590,6 +616,8 @@ class App(object):
         self.installed = installed      # started by the installed UE AgentKit.exe
         self.settings, self.command, self.script_path = settings, command, script_path
         self.tabs, self.current, self.page = [], None, None
+        self.project_locks = {}         # 10.43: project.key() -> [Lock, refcount] so multiple tabs share overlay.lock
+        self.dismissed_sessions = {}    # 10.43: project.key() -> set(sid) closed manually by the owner
         # 9.4: a request to quit older than this start is not for this app (take_requests); the start is when the
         # app took its lock (main), so a request written while the window was being made still counts
         self.started = _STARTED[0] or time.time()
@@ -601,7 +629,10 @@ class App(object):
         # 10.2, the owner: "an option to set it to never auto open": one switch for every project (the menu)
         self.auto_open = settings.get("auto_open") is not False
         self.rules_page = None      # 10.2: the Project rules page while it is open
-        self.projects, self.scanning, self.scan_id = [], False, 0
+        self.projects, self.shown_projects, self.scanning, self.scan_id = [], [], False, 0
+        self.hide_no_agent = settings.get("hide_no_agent") is True
+        raw_order = settings.get("project_order")
+        self.project_order = [str(k) for k in raw_order if isinstance(k, str) and k.strip()] if isinstance(raw_order, list) else []
         self.selected = None
         # 9.1, the owner: "make keep on top the default with the ability to turn it off"
         self.on_top = settings.get("on_top") is not False
@@ -689,6 +720,8 @@ class App(object):
         self.strip.bind("<B1-Motion>", lambda e: self.move_to(e.x_root, e.y_root))
         self.strip.bind("<ButtonRelease-1>", lambda e: self.move_end())
         self.strip.bind("<Double-Button-1>", self._strip_double)
+        for seq in ("<Button-3>", "<Button-2>", "<Control-Button-1>"):
+            self.strip.bind(seq, self._strip_menu)
         self.strip.bind("<Motion>", self._strip_motion)
         self.strip.bind("<Leave>", lambda e: self._strip_motion(None))
         self.strip.bind("<Configure>", lambda e: self.draw_strip())
@@ -711,7 +744,7 @@ class App(object):
         self.show_home()
         self.refresh()
         for folder in list(settings.get("open") or []):
-            self.pending.append({"open": folder, "focus": False, "quiet": True})
+            self.pending.append({"open": folder, "focus": False, "quiet": True, "new_tab": True})
         if open_first:
             self.pending.append({"open": open_first, "focus": True})
         if os.name == "nt":
@@ -809,8 +842,12 @@ class App(object):
         b_refresh.pack(side="right")
         b_add = self.make_button(head, "Add a folder...", self.add_folder)
         b_add.pack(side="right", padx=(0, int(8 * k)))
+        self.b_filter = self.make_button(head, "", self.toggle_hide_no_agent)
+        self.b_filter.pack(side="right", padx=(0, int(8 * k)))
+        self._style_filter_button()
         self.hints.add(b_refresh, "refresh")
         self.hints.add(b_add, "add")
+        self.hints.add(self.b_filter, "filter")
         self.scan_label = tk.Label(page, text="", bg=BG, fg=DIM, font=self.f_small, anchor="w")
         self.scan_label.pack(fill="x", padx=int(16 * k))
         main = tk.Frame(page, bg=BG)
@@ -825,7 +862,7 @@ class App(object):
         left = tk.Frame(main, bg=BG)
         left.pack(side="left", fill="both", expand=True)
         # 9.2: the projects as cards in the window's colours, with a thin scroll bar of its own (ProjectList)
-        self.plist = ProjectList(self, left, self._pick_index, self._double_pick)
+        self.plist = ProjectList(self, left, self._pick_index, self._double_pick, on_reorder=self._reorder_projects)
         self.plist.frame.pack(fill="both", expand=True)
         self.hints.add(self.plist.canvas, lambda e: "list" if self.plist.index_at(e.y) is not None else None)
         self.d_name = tk.Label(side, text="", bg=PANEL, fg=TEXT, font=self.f_big, anchor="w", justify="left",
@@ -904,26 +941,91 @@ class App(object):
 
         self.root.after(100, wait)
 
+    def _style_filter_button(self):
+        if not hasattr(self, "b_filter"):
+            return
+        on = bool(getattr(self, "hide_no_agent", False))
+        self.b_filter.configure(text=("\u2713 Hide not set up" if on else "Hide not set up"))
+        self.paint_button(self.b_filter, on)
+
+    def toggle_hide_no_agent(self):
+        """10.43: filter out projects without AgentKit set up, remembered across app launches."""
+        self.hide_no_agent = not bool(getattr(self, "hide_no_agent", False))
+        self.settings["hide_no_agent"] = self.hide_no_agent
+        projects.save_settings(self.home, self.settings)
+        self._style_filter_button()
+        self._fill()
+
+    def _apply_project_order(self):
+        order = getattr(self, "project_order", None) or []
+        if not order or len(self.projects) < 2:
+            return
+        rank = dict((os.path.normcase(k), idx) for idx, k in enumerate(order))
+        end = len(rank)
+        self.projects.sort(key=lambda p: (rank.get(os.path.normcase(p.key()), end),))
+
+    def _reorder_projects(self, src_i, dst_i):
+        """10.43: move the dragged card in shown_projects from src_i to dst_i and persist custom order."""
+        shown = list(getattr(self, "shown_projects", []))
+        if not (0 <= src_i < len(shown)):
+            return
+        dst_i = max(0, min(len(shown), int(dst_i)))
+        item = shown.pop(src_i)
+        if dst_i > src_i:
+            dst_i -= 1
+        if dst_i == src_i:
+            return
+        shown.insert(dst_i, item)
+        shown_keys = set(p.key() for p in shown)
+        # Re-slot shown projects in their new order while preserving relative positions of any filtered-out projects
+        it = iter(shown)
+        self.projects = [next(it) if p.key() in shown_keys else p for p in self.projects]
+        self.project_order = [p.key() for p in self.projects]
+        self.settings["project_order"] = list(self.project_order)
+        projects.save_settings(self.home, self.settings)
+        self.selected = item
+        self._fill()
+
     def _fill(self):
+        self._apply_project_order()
         keep = self.selected.key() if self.selected else os.path.normcase(str(self.settings.get("last") or ""))
-        pick, items = None, []
-        for i, p in enumerate(self.projects):
+        pick, items, shown = None, [], []
+        hidden = 0
+        for p in self.projects:
             kind, words = p.status()
-            items.append((p, kind, words))
+            if getattr(self, "hide_no_agent", False) and kind == "none":
+                hidden += 1
+                continue
             if pick is None and (p.key() == keep or os.path.normcase(p.dir) == keep):
-                pick = i
-        n = len(self.projects)
-        none = ("No Unreal projects found yet. Click \"Add a folder...\" and pick the folder that holds your "
-                "projects (each one has a .uproject file).")
-        self.scan_label.configure(text="%d project%s found." % (n, "" if n == 1 else "s") if n else none)
-        if pick is None and self.projects:
+                pick = len(shown)
+            shown.append(p)
+            items.append((p, kind, words))
+        self.shown_projects = shown
+        n, total = len(shown), len(self.projects)
+        if not total:
+            none = ("No Unreal projects found yet. Click \"Add a folder...\" and pick the folder that holds your "
+                    "projects (each one has a .uproject file).")
+            msg = none
+        elif not n and hidden:
+            none = ("All %d project%s are hidden because AgentKit is not set up in them. Click \"Hide not set up\" "
+                    "above to show them." % (hidden, "" if hidden == 1 else "s"))
+            msg = "0 of %d project%s shown (%d hidden: not set up)." % (total, "" if total == 1 else "s", hidden)
+        elif hidden:
+            none = ""
+            msg = "%d of %d project%s shown (%d hidden: not set up)." % (n, total, "" if total == 1 else "s", hidden)
+        else:
+            none = ""
+            msg = "%d project%s found." % (n, "" if n == 1 else "s")
+        self.scan_label.configure(text=msg)
+        if pick is None and shown:
             pick = 0
         self.plist.fill(items, pick, empty=none)
         self._pick_index(pick)
 
     def _pick_index(self, i):
-        """A project picked in the list (its place in self.projects; None: none)."""
-        p = self.projects[i] if i is not None and 0 <= i < len(self.projects) else None
+        """A project picked in the list (its place in self.shown_projects; None: none)."""
+        shown = getattr(self, "shown_projects", self.projects)
+        p = shown[i] if i is not None and 0 <= i < len(shown) else None
         self.selected = p
         if p is not None:
             self.settings["last"] = p.path
@@ -1017,6 +1119,9 @@ class App(object):
                       state="normal" if set_up else "disabled")
         m.add_command(label="Clean up notes and memory...", command=self.do_cleanup,
                       state="normal" if set_up else "disabled")
+        if set_up and self.tabs_of(p):
+            m.add_command(label="Open another overlay tab",
+                          command=lambda proj=p: self.open_tab(proj, focus=True, new_tab=True))
         m.add_separator()
         m.add_command(label="Open in Unreal Editor", command=lambda: self._open(p.path))
         m.add_command(label="Open the project folder", command=lambda: self._open(p.dir))
@@ -1204,20 +1309,120 @@ class App(object):
             return projects.Project(folder, "request").read()
         return None
 
-    def tab_of(self, project):
-        for t in self.tabs:
-            if t.project.key() == project.key():
-                return t
-        return None
+    # -- shared project locks and shared layouts (10.43) ----------------------------------------------------------
+    def acquire_project_lock(self, project, local):
+        """Acquire or share the project's overlay.lock so multiple tabs can view the same project concurrently."""
+        key = project.key()
+        entry = self.project_locks.get(key)
+        if entry is not None:
+            entry[1] += 1
+            return True, ""
+        try:
+            os.makedirs(local, exist_ok=True)
+        except OSError as exc:
+            return False, "cannot use %s: %s" % (local, exc)
+        lock = projects.Lock(os.path.join(local, "overlay.lock"))
+        if not lock.held:
+            try:                    # the project's own overlay window (or an older kit's): asked to close
+                with open(os.path.join(local, "overlay.stop"), "w") as f:
+                    f.write("stop\n")
+            except OSError:
+                pass
+            return False, "the project's own overlay window is open: it is asked to close"
+        for name in ("overlay.stop", "overlay.show"):   # a request to a window that is not there any more
+            try:
+                os.remove(os.path.join(local, name))
+            except OSError:
+                pass
+        self.project_locks[key] = [lock, 1]
+        return True, ""
 
-    def open_tab(self, project, focus=True, tries=0):
-        """The project's overlay as a tab (the one there, or a new one)."""
-        tab = self.tab_of(project)
+    def release_project_lock(self, project):
+        key = project.key()
+        entry = self.project_locks.get(key)
+        if entry is None:
+            return
+        entry[1] -= 1
+        if entry[1] <= 0:
+            self.project_locks.pop(key, None)
+            try:
+                entry[0].release()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def get_layout(self):
+        return self.ovmod.layout_normalize(self.settings.get("layout"))
+
+    def get_layouts(self):
+        raw = self.settings.get("layouts")
+        if not isinstance(raw, dict):
+            return {}
+        return dict((str(k), self.ovmod.layout_normalize(v))
+                    for k, v in raw.items() if isinstance(k, str) and k.strip())
+
+    def set_layout(self, tree):
+        clean = self.ovmod.layout_normalize(tree)
+        self.settings["layout"] = self.ovmod.layout_copy(clean)
+        projects.save_settings(self.home, self.settings)
+        for t in self.tabs:
+            if t.ov is not None:
+                t.ov.layout = self.ovmod.layout_copy(clean)
+                t.ov.redraw()
+
+    def save_named_layout(self, name, tree):
+        clean = self.ovmod.layout_normalize(tree)
+        saved = self.get_layouts()
+        saved[name] = self.ovmod.layout_copy(clean)
+        self.settings["layouts"] = saved
+        self.settings["layout"] = self.ovmod.layout_copy(clean)
+        projects.save_settings(self.home, self.settings)
+
+    def delete_named_layout(self, name):
+        saved = self.get_layouts()
+        if name in saved:
+            saved.pop(name, None)
+            self.settings["layouts"] = saved
+            projects.save_settings(self.home, self.settings)
+
+    # -- tabs -----------------------------------------------------------------------------------------------------
+    def tabs_of(self, project):
+        key = project.key()
+        return [t for t in self.tabs if t.project.key() == key]
+
+    def tab_of(self, project, session=None):
+        same = self.tabs_of(project)
+        if not same:
+            return None
+        if session:
+            for t in same:
+                if t.session == session:
+                    return t
+            return None
+        return same[0]
+
+    def open_tab(self, project, focus=True, tries=0, new_tab=False, session=None):
+        """Open a project's overlay as a tab. With new_tab=True, opens another tab for the same project so multiple
+        agents can be watched side by side on separate tasks."""
+        tab = None
+        if not new_tab:
+            if session:
+                tab = self.tab_of(project, session=session)
+                if tab is None:
+                    # Claim an existing unpinned tab of this project if one is free
+                    for cand in self.tabs_of(project):
+                        if cand.session is None:
+                            tab = cand
+                            tab.session = session
+                            if tab.ov is not None:
+                                tab.ov.pin_session(session)
+                            break
+            else:
+                tab = self.tab_of(project)
         if tab is None:
             if project.kit_version is None:
                 self.scan_label.configure(text="%s is not set up yet: set up AgentKit first." % project.name)
                 return None
-            tab = Tab(self, project)
+            tab = Tab(self, project, session=session)
             try:
                 opened = tab.open(self.ovmod)
             except Exception as exc:  # noqa: BLE001
@@ -1228,11 +1433,20 @@ class App(object):
             if not opened:
                 tab.close()
                 if tries < 8:       # the project's own window was asked to close: again in a moment
-                    self.root.after(500, lambda: self.open_tab(project, focus, tries + 1))
+                    self.root.after(500, lambda: self.open_tab(project, focus, tries + 1, new_tab=new_tab,
+                                                               session=session))
                 else:
                     self.scan_label.configure(text="The overlay of %s cannot open: %s." % (project.name, tab.why))
                 return None
-            self.tabs.append(tab)
+            # Keep multiple tabs of the same project grouped side by side
+            same = self.tabs_of(project)
+            if same:
+                insert_at = self.tabs.index(same[-1]) + 1
+                self.tabs.insert(insert_at, tab)
+            else:
+                self.tabs.append(tab)
+            if session:
+                self.dismissed_sessions.get(project.key(), set()).discard(session)
             self._remember_tabs()
         if focus:
             self.show_tab(tab, raise_window=True)
@@ -1243,11 +1457,17 @@ class App(object):
         if self.selected is not None:
             self.open_tab(self.selected, focus=True)
 
+    def close_project_tabs(self, project):
+        for t in list(self.tabs_of(project)):
+            self.close_tab(t)
+
     def close_tab(self, tab):
         if tab not in self.tabs:
             return
         i = self.tabs.index(tab)
         self.tabs.remove(tab)
+        if tab.session:
+            self.dismissed_sessions.setdefault(tab.project.key(), set()).add(tab.session)
         was = self.current is tab
         tab.close()
         self._remember_tabs()
@@ -1289,6 +1509,9 @@ class App(object):
             cache[key] = f
         return f
 
+    def _new_tab_w(self):
+        return (self.row_h() * 1.05) if self.tabs else 0.0
+
     def _tab_boxes(self, width=None):
         """[(what, tab, x0, x1)] of the strip, left to right: the house icon, then one per project tab; and where the
         last one ends. A tab is as wide as its name, never so wide that the tabs take more than 60 percent of the
@@ -1300,10 +1523,11 @@ class App(object):
         hw = row * 1.5
         boxes.append(("home", None, x, x + hw))
         x += hw
-        limit = max(width * 0.6, hw + 90 * s)
-        wants = [min(220 * s, 30 * s + self._tab_font(s, self.current is tab).measure(tab.project.name) + 14 * s)
+        plus_w = self._new_tab_w()
+        limit = max(width * 0.6, hw + 90 * s) - plus_w
+        wants = [min(220 * s, 30 * s + self._tab_font(s, self.current is tab).measure(tab.display_name()) + 14 * s)
                  for tab in self.tabs]
-        room = limit - x
+        room = max(34 * s, limit - x)
         if wants and sum(wants) > room:
             # 9.4: more tabs than fit: every tab is there, narrower (until 9.3 the ones past 60 percent of the window
             # were not drawn and could not be reached); the one shown keeps more of its name
@@ -1318,7 +1542,7 @@ class App(object):
         return boxes, x + 4 * s
 
     def tabs_width(self):
-        return int(self._tab_boxes()[1])
+        return int(self._tab_boxes()[1] + self._new_tab_w())
 
     def _ground(self, c, w, h, left_line=True):
         """The overlay's top bar's colours: a hairline above and below, its gradient between."""
@@ -1372,8 +1596,8 @@ class App(object):
         zones = []
         boxes, _end = self._tab_boxes()
         for what, tab, x0, x1 in boxes:
-            active = (tab is None and self.current is None) or (tab is not None and self.current is tab)
-            hot = self.strip_hot in (what if tab is None else ("tab", id(tab)), ("close", id(tab)))
+            active = (what == "home" and self.current is None) or (tab is not None and self.current is tab)
+            hot = self.strip_hot in ((what,) if tab is None else (("tab", id(tab)), ("close", id(tab))))
             if active or hot:
                 c.create_rectangle(x0 + 2 * s, 3 * s, x1 - 2 * s, h - 3 * s, outline="",
                                    fill=ov.CARD_HI if active else ov.mix(ov.PANEL, ov.CARD_HI, 0.5))
@@ -1392,10 +1616,11 @@ class App(object):
             c.create_oval(x0 + 12 * s - r, h / 2.0 - r, x0 + 12 * s + r, h / 2.0 + r, fill=dot, outline="")
             f = self._tab_font(s, active)
             room = x1 - x0 - 34 * s
-            label = tab.project.name
+            full_label = tab.display_name()
+            label = full_label
             while label and f.measure(label) > room:
                 label = label[:-1]
-            if label != tab.project.name and label:
+            if label != full_label and label:
                 label = label[:-1] + "\u2026"
             c.create_text(x0 + 21 * s, h / 2.0, text=label, anchor="w", fill=TEXT if active else DIM, font=f)
             xx, q = x1 - 10 * s, 2.8 * s
@@ -1405,6 +1630,20 @@ class App(object):
             c.create_line(xx - q, h / 2.0 + q, xx + q, h / 2.0 - q, fill=xc, width=lw, capstyle="round")
             zones.append((xx - 7 * s, 0, xx + 7 * s, h, "close", tab))
             zones.append((x0, 0, x1, h, "tab", tab))
+        plus_w = self._new_tab_w()
+        if plus_w > 0 and boxes:
+            px0 = boxes[-1][3]
+            px1 = px0 + plus_w
+            hot = self.strip_hot == ("new_tab",)
+            if hot:
+                c.create_rectangle(px0 + 2 * s, 3 * s, px1 - 2 * s, h - 3 * s, outline="",
+                                   fill=ov.mix(ov.PANEL, ov.CARD_HI, 0.5))
+            cx, cy, q = (px0 + px1) / 2.0, h / 2.0, 4.0 * s
+            col = TEXT if hot else DIM
+            lw = max(1, 1.5 * s)
+            c.create_line(cx - q, cy, cx + q, cy, fill=col, width=lw, capstyle="round")
+            c.create_line(cx, cy - q, cx, cy + q, fill=col, width=lw, capstyle="round")
+            zones.append((px0, 0, px1, h, "new_tab", None))
         self.strip_zones = zones
 
     def collapsed(self):
@@ -1535,10 +1774,49 @@ class App(object):
             self.move_start(e.x_root, e.y_root)     # 9.3: an empty part of the row moves the window
         elif what == "home":
             self.show_home()
+        elif what == "new_tab":
+            src = self.current or (self.tabs[-1] if self.tabs else None)
+            if src is not None:
+                self.open_tab(src.project, focus=True, new_tab=True)
         elif what == "tab":
             self.show_tab(tab)
         elif what == "close":
             self.close_tab(tab)
+
+    def _strip_menu(self, e):
+        """10.43: right-click a project tab to open another tab for that project, pin an agent session, or close it."""
+        self.pin()
+        what, tab = self._strip_at(e.x, e.y)
+        if tab is None:
+            return
+        tk = self.tk
+        m = tk.Menu(self.root, tearoff=0)
+        m.add_command(label="New tab for %s" % tab.project.name,
+                      command=lambda p=tab.project: self.open_tab(p, focus=True, new_tab=True))
+        if tab.ov is not None:
+            smenu = tk.Menu(m, tearoff=0)
+            pinned = getattr(tab.ov.feed, "pinned_session", None)
+            smenu.add_command(label=("\u2713 " if not pinned else "     ") + "Auto (follow latest)",
+                              command=lambda ov=tab.ov: ov.pin_session(None))
+            feeds = getattr(tab.ov.feed, "feeds", None) or {}
+            now_s = tab.ov.now()
+            real_sids = [sid for sid in feeds if sid]
+            if real_sids:
+                smenu.add_separator()
+                for sid in sorted(real_sids, key=lambda k: -(feeds[k].last or 0.0)):
+                    f = feeds[sid]
+                    st = "waiting" if f.asks(now_s) else (
+                        "running" if f.working(now_s) and now_s - f.news() <= self.ovmod.QUIET_AFTER_LONG else "idle")
+                    title = self.ovmod.short(f.task or (f.current or {}).get("what") or sid, 36)
+                    smenu.add_command(label=("\u2713 " if pinned == sid else "     ") + "%s (%s)" % (title, st),
+                                      command=lambda ov=tab.ov, s_id=sid: ov.pin_session(s_id))
+            m.add_cascade(label="Agent session", menu=smenu)
+        m.add_separator()
+        m.add_command(label="Close this tab", command=lambda t=tab: self.close_tab(t))
+        try:
+            m.tk_popup(e.x_root, e.y_root)
+        finally:
+            m.grab_release()
 
     def window_menu(self, x, y):
         """The corner's menu. 9.1, the owner: keep on top "next to the see through options and such", the text size
@@ -1643,7 +1921,12 @@ class App(object):
         self._companion_fill()
 
     def companion_tabs(self):
-        return [(t.project.name, t.ov.feed) for t in self.tabs if t.ov is not None]
+        seen, out = set(), []
+        for t in self.tabs:
+            if t.ov is not None and t.project.key() not in seen:
+                seen.add(t.project.key())
+                out.append((t.project.name, t.ov.feed))
+        return out
 
     def _companion(self, force=False):
         """The picture for the phone, made here (the window's own thread) and handed to the server as text: every
@@ -2649,9 +2932,70 @@ class App(object):
             if not any(q.key() == p.key() for q in self.projects):
                 self.projects.append(p)
                 self._fill()
-            self.open_tab(p, focus=bool(req.get("focus")))
+            focus = bool(req.get("focus"))
+            if req.get("auto") and self.tabs_of(p):
+                # 10.43: a session-start auto request while this project already has a tab open — poll the log once
+                # and auto-open a second tab if a concurrent agent session just started
+                for t in self.tabs_of(p):
+                    if t.ov is not None:
+                        try:
+                            t.ov._feed()
+                        except Exception:  # noqa: BLE001
+                            pass
+                opened = self._check_concurrent_sessions(focus_new=focus, only_project=p, include_fresh=True)
+                if opened:
+                    return
+            self.open_tab(p, focus=focus, new_tab=bool(req.get("new_tab")), session=req.get("session"))
+
+    def _check_concurrent_sessions(self, focus_new=False, only_project=None, include_fresh=False):
+        """10.43: when auto_open is on and 2+ concurrent agent sessions are active in the same project, pin existing
+        unpinned tabs and auto-open a tab per extra active session (skipping sessions the owner manually closed)."""
+        if not self.auto_open:
+            return []
+        by_proj = {}
+        for t in self.tabs:
+            by_proj.setdefault(t.project.key(), []).append(t)
+        opened = []
+        only_key = only_project.key() if only_project is not None else None
+        for key, tabs in list(by_proj.items()):
+            if only_key is not None and key != only_key:
+                continue
+            ov = next((t.ov for t in tabs if t.ov is not None), None)
+            if ov is None or not hasattr(ov.feed, "active_sessions"):
+                continue
+            now = ov.now()
+            live = [sid for sid, _f in ov.feed.active_sessions(now)]
+            if include_fresh:
+                for sid, f in (getattr(ov.feed, "feeds", None) or {}).items():
+                    if sid and sid not in live and now - (f.last or 0.0) <= 60.0:
+                        live.append(sid)
+            dismissed = self.dismissed_sessions.get(key)
+            if dismissed:
+                dismissed.intersection_update(set(live))
+            if len(live) < 2:
+                continue
+            claimed = set(t.session for t in tabs if t.session)
+            # First pin any unpinned open tab of this project to an unclaimed active session
+            for t in tabs:
+                if t.session is None:
+                    pick = next((s for s in live if s not in claimed), None)
+                    if pick:
+                        t.session = pick
+                        claimed.add(pick)
+                        if t.ov is not None:
+                            t.ov.pin_session(pick)
+            # Then auto-open a new tab for each remaining concurrent active session
+            for sid in live:
+                if sid in claimed or (dismissed and sid in dismissed):
+                    continue
+                nt = self.open_tab(tabs[0].project, focus=focus_new, new_tab=True, session=sid)
+                if nt is not None:
+                    claimed.add(sid)
+                    opened.append(nt)
+        return opened
 
     def _statuses(self):
+        self._check_concurrent_sessions(focus_new=False)
         changed = False
         best, best_tab, best_v = -1, None, {}
         for t in self.tabs:
@@ -2667,16 +3011,17 @@ class App(object):
             title = "UE AgentKit"
             if self.current is not None:
                 _s, v = self.current.status()
-                one, two, _st = self.ovmod.status_lines(self.current.project.name, v)
+                shown_name = self.current.display_name()
+                one, two, _st = self.ovmod.status_lines(shown_name, v)
                 title = "%s - %s" % (one, two) if two else one
-                title = "UE AgentKit: %s" % title if not one.startswith(self.current.project.name) else title
+                title = "UE AgentKit: %s" % title if not one.startswith(shown_name) else title
             try:
                 if self.root.title() != title:
                     self.root.title(title)
             except self.tk.TclError:
                 pass
         if self.button is not None:
-            name = best_tab.project.name if best_tab else "UE AgentKit"
+            name = best_tab.display_name() if best_tab else "UE AgentKit"
             plan = getattr(best_tab.ov.feed, "plan", None) if best_tab and best_tab.ov else None
             v = best_v if best_tab else {"kind": "idle"}
             self.button.round(name, v, bool(best_tab.waiting) if best_tab else False, plan or [])
@@ -2725,11 +3070,12 @@ class ProjectList(object):
     colours (gui.ThinBar) that shows only when the cards do not fit. A click picks, a double-click (or Enter) opens
     the overlay, the arrow keys move."""
 
-    def __init__(self, app, parent, on_pick, on_open):
+    def __init__(self, app, parent, on_pick, on_open, on_reorder=None):
         tk, k = app.tk, app.k
         self.app, self.tk, self.k, self.ov = app, tk, k, app.ovmod
-        self.on_pick, self.on_open = on_pick, on_open
+        self.on_pick, self.on_open, self.on_reorder = on_pick, on_open, on_reorder
         self.items, self.sel, self.hot, self.empty = [], None, None, ""
+        self.drag = None            # (src_index, start_y, moved, drop_slot)
         self.f_name = app.tkfont.Font(root=app.root, font=(app.fam, 11, "bold"))
         self.f_small = app.tkfont.Font(root=app.root, font=(app.fam, 9))
         self.frame = tk.Frame(parent, bg=BG)
@@ -2742,7 +3088,9 @@ class ProjectList(object):
         c.bind("<Configure>", lambda e: self.draw())
         c.bind("<Motion>", self._motion)
         c.bind("<Leave>", lambda e: self._set_hot(None))
-        c.bind("<Button-1>", self._click)
+        c.bind("<ButtonPress-1>", self._click)
+        c.bind("<B1-Motion>", self._drag_move)
+        c.bind("<ButtonRelease-1>", self._drag_release)
         c.bind("<Double-Button-1>", self._double)
         c.bind("<MouseWheel>", lambda e: self._wheel(-1 if e.delta > 0 else 1))
         c.bind("<Button-4>", lambda e: self._wheel(-1))
@@ -2760,7 +3108,7 @@ class ProjectList(object):
 
     def fill(self, items, pick, empty=""):
         """items: [(project, its AgentKit kind, its words)]; pick: the place of the card to light (None: none)."""
-        self.items, self.sel, self.hot, self.empty = list(items), pick, None, empty
+        self.items, self.sel, self.hot, self.empty, self.drag = list(items), pick, None, empty, None
         self.draw()
         if pick is not None:
             self.see(pick)
@@ -2772,6 +3120,14 @@ class ProjectList(object):
         if 0 <= i < len(self.items) and y - i * self.step() <= self.row_h():
             return i
         return None
+
+    def drop_slot_at(self, y):
+        """Insertion slot 0..len(self.items) for a vertical canvas coordinate y."""
+        if not self.items:
+            return 0
+        cy = self.canvas.canvasy(y)
+        slot = int((cy + self.row_h() * 0.5) // self.step())
+        return max(0, min(len(self.items), slot))
 
     def see(self, i):
         c = self.canvas
@@ -2803,10 +3159,53 @@ class ProjectList(object):
         except self.tk.TclError:
             pass
         i = self.index_at(e.y)
-        if i is not None and i != self.sel:
-            self.pick(i)
+        if i is not None:
+            if i != self.sel:
+                self.pick(i)
+            if self.on_reorder is not None and len(self.items) > 1:
+                self.drag = [i, e.y, False, i]
+        else:
+            self.drag = None
+
+    def _drag_move(self, e):
+        d = self.drag
+        if d is None:
+            return
+        src, y0, moved, _slot = d
+        if not moved and abs(e.y - y0) < int(8 * self.k):
+            return
+        d[2] = True
+        h = max(1, self.canvas.winfo_height())
+        if self.bar.needed():
+            if e.y < 18 * self.k:
+                self.canvas.yview_scroll(-1, "units")
+            elif e.y > h - 18 * self.k:
+                self.canvas.yview_scroll(1, "units")
+        slot = self.drop_slot_at(e.y)
+        if slot != d[3] or not moved:
+            d[3] = slot
+            try:
+                self.canvas.configure(cursor="fleur")
+            except self.tk.TclError:
+                pass
+            self.draw()
+
+    def _drag_release(self, e):
+        d, self.drag = self.drag, None
+        if d is None:
+            return
+        src, _y0, moved, slot = d
+        try:
+            self.canvas.configure(cursor="hand2" if self.index_at(e.y) is not None else "")
+        except self.tk.TclError:
+            pass
+        if moved and self.on_reorder is not None and slot not in (src, src + 1):
+            self.on_reorder(src, slot)
+        elif moved:
+            self.draw()
 
     def _double(self, e):
+        self.drag = None
         if self.index_at(e.y) is not None:
             self.on_open()
 
@@ -2816,6 +3215,8 @@ class ProjectList(object):
         return "break"
 
     def _motion(self, e):
+        if self.drag and self.drag[2]:
+            return
         self._set_hot(self.index_at(e.y))
 
     def _set_hot(self, i):
@@ -2853,13 +3254,16 @@ class ProjectList(object):
             return
         colors = {"dim": FAINT, "amber": AMBER, "green": GREEN}
         right = w - 16 * k
+        dragging = self.drag if (self.drag and self.drag[2]) else None
         for i, (p, kind, words) in enumerate(self.items):
             y0 = i * step
             y1, mid = y0 + row, y0 + row / 2.0
             picked, hot = i == self.sel, i == self.hot
-            fill = ov.CARD_HI if picked else (ov.mix(ov.CARD, ov.CARD_HI, 0.7) if hot else ov.CARD)
-            ov.rrect(c, 0.5, y0 + 0.5, w - 1.5, y1 - 0.5, 8 * k, fill=fill,
-                     outline=ov.mix(LINE, TEXT, 0.12) if picked else LINE)
+            is_src = dragging is not None and i == dragging[0]
+            fill = ov.mix(ov.CARD, BG, 0.35) if is_src else (
+                ov.CARD_HI if picked else (ov.mix(ov.CARD, ov.CARD_HI, 0.7) if hot else ov.CARD))
+            outline = ov.ACCENT if is_src else (ov.mix(LINE, TEXT, 0.12) if picked else LINE)
+            ov.rrect(c, 0.5, y0 + 0.5, w - 1.5, y1 - 0.5, 8 * k, fill=fill, outline=outline)
             if picked:          # the overlay's mark of a picked row: the accent at its left
                 c.create_line(5 * k, y0 + 13 * k, 5 * k, y1 - 13 * k, fill=ov.ACCENT, width=max(2, 3 * k),
                               capstyle="round")
@@ -2888,6 +3292,13 @@ class ProjectList(object):
             if room > 40 * k:
                 c.create_text(right, ly, anchor="e", fill=FAINT, font=self.f_small,
                               text=self.elide(self.f_small, p.dir, room, left=True))
+        if dragging is not None:
+            slot = dragging[3]
+            iy = max(2 * k, slot * step - int(round(4 * k)))
+            c.create_line(8 * k, iy, w - 8 * k, iy, fill=ov.ACCENT, width=max(2, 2.5 * k), capstyle="round")
+            dr = 3.2 * k
+            c.create_oval(8 * k - dr, iy - dr, 8 * k + dr, iy + dr, fill=ov.ACCENT, outline="")
+            c.create_oval(w - 8 * k - dr, iy - dr, w - 8 * k + dr, iy + dr, fill=ov.ACCENT, outline="")
 
 
 class Hints(object):

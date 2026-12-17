@@ -8,12 +8,12 @@ UE AgentKit gives your AI coding agent a ready-made team for an Unreal Engine pr
 ## Getting started
 
 ### Option A: The UE AgentKit desktop app (recommended on Windows)
-1. Double-click `UE_AgentKit_Setup_10.42.exe` (if Windows says "Windows protected your PC", click **More info**, then **Run anyway**). The app installs for your user only and brings its own Python.
-2. Open **UE AgentKit**. It finds your Unreal projects (**Add a folder...** for more).
-3. Pick your project and click **Set up AgentKit** (or **Update AgentKit to 10.42** on an older project), then click **Open overlay** to watch sessions live. Use **More...** for **Project rules**, **Check up**, **Change settings**, **Clean up**, or opening the project in Unreal.
+1. Double-click `UE_AgentKit_Setup_10.43.exe` (if Windows says "Windows protected your PC", click **More info**, then **Run anyway**). The app installs for your user only and brings its own Python.
+2. Open **UE AgentKit**. It finds your Unreal projects (**Add a folder...** for more). You can hide projects without AgentKit (**Hide not set up**) and drag project cards into your preferred order; both are remembered.
+3. Pick your project and click **Set up AgentKit** (or **Update AgentKit to 10.43** on an older project), then click **Open overlay** to watch sessions live. Open multiple tabs of the same project (click **+** on the tab strip, right-click a tab, or let a second concurrent agent open one automatically), drag **Actions**, **Team**, and **Files** headers to rearrange your layout, drag the borders between them to resize, and right-click > **Layout** to save named layouts or reset to default. Use **More...** for **Project rules**, **Check up**, **Change settings**, **Clean up**, or opening the project in Unreal.
 4. On macOS/Linux you can launch the same app window with `python3 ue_agentkit_setup.cmd --app`.
 
-Updates: the app checks https://github.com/joshua-woloszyn/ue-agentkit each time it starts (or **...** > **Check for updates**) and offers **Update now** when a new version is online. Individual projects update only when you click **Update AgentKit to ...** on them. (An app of 10.3 or older still queries the old repository address and stays silent; install `UE_AgentKit_Setup_10.42.exe` by hand once.)
+Updates: the app checks https://github.com/joshua-woloszyn/ue-agentkit each time it starts (or **...** > **Check for updates**) and offers **Update now** when a new version is online. Individual projects update only when you click **Update AgentKit to ...** on them. (An app of 10.3 or older still queries the old repository address and stays silent; install `UE_AgentKit_Setup_10.43.exe` by hand once.)
 
 ### Option B: Single-file setup without the app (any OS)
 1. Copy `ue_agentkit_setup.cmd` into your project folder, next to `YourGame.uproject`.
@@ -61,7 +61,7 @@ With Perforce and local files, run once, in a Command Prompt (any folder works),
   - **Gemini CLI and Antigravity:** their hooks do not run there (Gemini CLI runs hooks in PowerShell, Antigravity through cmd.exe, and the shared hook lines are `sh` lines). With local files (`--vcs-files local`) setup writes lines those shells can run.
   - **Claude Code:** every Windows teammate needs Git for Windows (git-scm.com), or Claude Code 2.1.299+ blocks edits, shell commands, and editor calls. Local files (`--vcs-files local`) avoid this.
 - **Epic's own Unreal skills for Claude Code:** you can use them next to the kit. Where they and this project's rules differ, the project's rules win (a full build after new `UPROPERTY` or `UFUNCTION` code, never saving your unsaved work, no `.uproject` edit to turn MCP on). The agent is told so, and `uak doctor` says it when it sees Epic's plugin.
-- **Unreal 5.9 preview:** the kit's version (10.42) is its own number, not an Unreal Engine version: kit 10.42 does not mean Unreal Engine 10. The kit was checked on Unreal 4.26 to 5.8: compared with Epic's documentation and tested with stand-in engines, not run in a real editor. For the 5.9 preview it follows Epic's documentation and was not tried in a 5.9 editor; setup and `uak doctor` say so. In the Unreal Assistant panel, ask the agent whether its session started with "UE AgentKit ... hooks are active": if not, it has no hooks there. Details: `README.md`, "Unreal 5.9 preview and the Unreal Assistant panel".
+- **Unreal 5.9 preview:** the kit's version (10.43) is its own number, not an Unreal Engine version: kit 10.43 does not mean Unreal Engine 10. The kit was checked on Unreal 4.26 to 5.8: compared with Epic's documentation and tested with stand-in engines, not run in a real editor. For the 5.9 preview it follows Epic's documentation and was not tried in a 5.9 editor; setup and `uak doctor` say so. In the Unreal Assistant panel, ask the agent whether its session started with "UE AgentKit ... hooks are active": if not, it has no hooks there. Details: `README.md`, "Unreal 5.9 preview and the Unreal Assistant panel".
 - **Perforce offline?** Setup stops calling `p4` after the first failed connection; `--offline` skips it from the start. With shared files it tells you how to reconcile later. With local files it opens nothing in Perforce anyway: offline, it leaves alone the files it did not create, and a switch from shared files waits until `p4` works. Do not run `p4 reconcile` before the `p4 set "P4IGNORE=..."` line: it would open AgentKit's files.
 
 ## Other notes
@@ -71,4 +71,4 @@ With Perforce and local files, run once, in a Command Prompt (any folder works),
 - Full details: `README.md` (reference & per-version history), `CHANGELOG.md`, `NOTES_RESOLVED.md` (historical notes from 4.2/4.3), and `AgentKit/README.md` inside your project.
 
 ---
-*Version 10.42*
+*Version 10.43*

@@ -18938,6 +18938,242 @@ def t_104_audit_fixes():
           not testpaths._in_git_repo(wr_default), wr_default)
 
 
+def t_1043_overlay_and_antigravity():
+    """10.43: Antigravity write_file/edit_file diff capture, non-Claude shell session attribution,
+    overlay docking layout + splitters + saved layouts, and themed Plan/File Inspect popups."""
+    print("\n== 10.43: Antigravity diffs, session attribution, docking layout, and themed popups")
+    import types
+    uak = load("uak_1043", os.path.join(SRC, "content", "runtime", "uak.py"))
+    ov = load("overlay_1043", os.path.join(SRC, "content", "runtime", "overlay.py"))
+
+    # 1. Antigravity write_file (Path/Content/Append) and edit_file (Path/Target/Replacement) diff capture
+    proj, _env = project("bridge")
+    local = os.path.join(proj, "AgentKit", ".local")
+    for fn in ("changes.jsonl", "changes.1.jsonl", "activity.jsonl", "shell-sessions.json"):
+        p_rm = os.path.join(local, fn)
+        if os.path.exists(p_rm):
+            os.remove(p_rm)
+    scratch = os.path.join(local, "scratch", "planned_report.txt")
+    if os.path.exists(scratch):
+        os.remove(scratch)
+
+    def agy_ev(sid, tool, root_sid=None, **args):
+        p = {"conversationId": sid, "cwd": proj, "toolCall": {"name": tool, "args": args}}
+        if root_sid:
+            p["rootConversationId"] = root_sid
+        return p
+
+    d_w1 = hook(proj, agy_ev("ag-s1", "write_file", Path=scratch, Content="Task: Demo\nLine 1\n"), agent="antigravity")
+    write(scratch, "Task: Demo\nLine 1\n")
+    d_w2 = hook(proj, agy_ev("ag-s1", "write_file", Path=scratch, Content="Line 2\n", Append=True), agent="antigravity")
+    write(scratch, "Task: Demo\nLine 1\nLine 2\n")
+    d_e1 = hook(proj, agy_ev("ag-s1", "edit_file", Path=scratch, Target="Line 1", Replacement="Line ONE"),
+                agent="antigravity")
+    # Second concurrent session edits the same file so we verify session-scoped read_changes
+    d_e2 = hook(proj, agy_ev("ag-s2", "edit_file", Path=scratch, Target="Line 2", Replacement="Line TWO"),
+                agent="antigravity")
+    recs = [json.loads(x) for x in read(os.path.join(local, "changes.jsonl")).splitlines() if x.strip()]
+    r_s1 = ov.read_changes(local, "AgentKit/.local/scratch/planned_report.txt", 0, time.time() + 60, session="ag-s1")
+    r_s2 = ov.read_changes(local, "AgentKit/.local/scratch/planned_report.txt", 0, time.time() + 60, session="ag-s2")
+    r_case = ov.read_changes(local, "agentkit/.local/scratch/planned_report.txt", 0, time.time() + 60, session="ag-s1")
+    append_rec = r_s1[1] if len(r_s1) >= 2 else {}
+    edit_rec = r_s1[2] if len(r_s1) >= 3 else {}
+    check("H1043-1 Antigravity write_file (Path/Content/Append) and edit_file (Path/Target/Replacement) capture "
+          "real diffs in changes.jsonl (including AgentKit/.local/scratch/planned_report.txt), Append adds without "
+          "marking existing lines removed, and read_changes filters by session and tolerates path case",
+          all(d[0] in (None, "allow") for d in (d_w1, d_w2, d_e1, d_e2)) and
+          len(recs) == 4 and len(r_s1) == 3 and len(r_s2) == 1 and len(r_case) == 3 and
+          ["+", None, 1, "Task: Demo"] in r_s1[0].get("lines", []) and
+          ["+", None, 3, "Line 2"] in append_rec.get("lines", []) and
+          not any(ln[0] == "-" for ln in append_rec.get("lines", [])) and
+          ["-", 2, None, "Line 1"] in edit_rec.get("lines", []) and
+          ["+", None, 2, "Line ONE"] in edit_rec.get("lines", []) and
+          ["+", None, 3, "Line TWO"] in r_s2[0].get("lines", []),
+          (d_w1, d_w2, d_e1, d_e2, len(recs), r_s1, r_s2))
+
+    # 2. rootConversationId grouping, uproject_mcp_edit with Target, shell-session attribution, session-scoped wait
+    hc_sub = uak.HookCall("antigravity", "pre-tool",
+                          agy_ev("ag-child", "edit_file", root_sid="ag-root",
+                                 Path="a.txt", Target="x", Replacement="y"))
+    hc_uproj = uak.HookCall("antigravity", "pre-tool",
+                            agy_ev("ag-root", "edit_file",
+                                   Path=os.path.join(proj, "MyGame.uproject"),
+                                   Target='"Name": "ModelContextProtocol", "Enabled": false',
+                                   Replacement='"Name": "ModelContextProtocol", "Enabled": true'))
+    # Test _note_shell_session and _infer_session
+    p_obj = uak.Project(proj)
+    sess_file = os.path.join(local, "shell-sessions.json")
+    if os.path.exists(sess_file):
+        os.remove(sess_file)
+    hc_sh1 = uak.HookCall("antigravity", "pre-tool",
+                          agy_ev("ag-only", "run_command", CommandLine="uak now Working"))
+    uak._note_shell_session(p_obj, hc_sh1)
+    hc_sh2 = uak.HookCall("antigravity", "pre-tool",
+                          agy_ev("ag-second", "run_command", CommandLine="uak now Other"))
+    uak._note_shell_session(p_obj, hc_sh2)
+    old_argv = list(sys.argv)
+    try:
+        sys.argv = ["uak", "now", "Working"]
+        inferred_one = uak._infer_session(p_obj)
+        sys.argv = ["uak", "now", "Other"]
+        inferred_two = uak._infer_session(p_obj)
+    finally:
+        sys.argv = old_argv
+    # Session-scoped _last_log_line keeps concurrent wait states separate
+    act_p = os.path.join(local, "activity.jsonl")
+    write(act_p, "\n".join([
+        json.dumps({"ts": 100.0, "session": "sA", "kind": "wait", "what": "git push"}),
+        json.dumps({"ts": 101.0, "session": "sB", "kind": "edit", "what": "Editing B.cpp"}),
+    ]) + "\n")
+    last_a = uak._last_log_line(act_p, session="sA")
+    last_b = uak._last_log_line(act_p, session="sB")
+    uproj_res = uak.HookPolicy(p_obj).uproject_mcp_edit(hc_uproj)
+    check("H1043-2 Antigravity prefers rootConversationId over conversationId, uproject_mcp_edit reads Target, "
+          "shell-session attribution disambiguates concurrent uak CLI calls by command args, and "
+          "_last_log_line filters by session",
+          hc_sub.session == "ag-root" and "shell-sessions.json" in uak.KIT_LOCAL_FILES and
+          uproj_res is not None and uproj_res[0] in ("ask", "deny") and
+          inferred_one == "ag-only" and inferred_two == "ag-second" and
+          (last_a or {}).get("kind") == "wait" and (last_b or {}).get("kind") == "edit",
+          (hc_sub.session, uproj_res, inferred_one, inferred_two, last_a, last_b))
+
+    # 3. Docking layout engine
+    dflt = ov.layout_copy(ov.DEFAULT_LAYOUT)
+    dock_left = ov.layout_dock(dflt, "files", "steps", "left")
+    dock_swap = ov.layout_dock(dflt, "team", "files", "center")
+    dock_ratio = ov.layout_set_ratio(dock_left, "", 0.4)
+    pruned = ov.layout_prune(dock_left, {"steps", "files"})
+    rects, splits = ov.layout_solve(dock_left, 0.0, 0.0, 400.0, 300.0, 6.0)
+    pruned_rects, pruned_splits = ov.layout_solve(pruned, 0.0, 0.0, 400.0, 300.0, 6.0)
+    # Every panel sits inside the full rect and panels do not overlap
+    r_files, r_steps, r_team = rects["files"], rects["steps"], rects["team"]
+    no_overlap = (r_files[2] <= r_steps[0] + 0.1 and
+                  r_steps[3] <= r_team[1] + 0.1 and
+                  r_files[0] == 0.0 and r_steps[2] == 400.0 and
+                  r_files[1] == 0.0 and r_team[3] == 300.0)
+    # Drop target detection: left/right/top/bottom/center and None on self
+    dt_left = ov.layout_drop_target(rects, "team", r_steps[0] + 2, (r_steps[1] + r_steps[3]) / 2.0)
+    dt_center = ov.layout_drop_target(rects, "team", (r_steps[0] + r_steps[2]) / 2.0, (r_steps[1] + r_steps[3]) / 2.0)
+    dt_self = ov.layout_drop_target(rects, "steps", (r_steps[0] + r_steps[2]) / 2.0, (r_steps[1] + r_steps[3]) / 2.0)
+    check("H1043-3 docking layout engine: dock left/swap, set ratio, prune folds/hidden panels to fill full area, "
+          "solve yields non-overlapping rects covering the area with splitters between them, and drop_target "
+          "detects edges, center swap, and skips self",
+          set(ov.layout_leaves(dock_left)) == {"steps", "team", "files"} and
+          ov.layout_leaves(dock_swap) == ["steps", "files", "team"] and
+          dock_ratio["ratio"] == 0.4 and no_overlap and len(splits) == 2 and
+          set(pruned_rects.keys()) == {"steps", "files"} and len(pruned_splits) == 1 and
+          pruned_rects["files"][3] == 300.0 and pruned_rects["steps"][3] == 300.0 and
+          dt_left[:2] == ("steps", "left") and dt_center[:2] == ("steps", "center") and dt_self is None,
+          (rects, splits, pruned_rects, dt_left, dt_center, dt_self))
+
+    # 4. Shared layout persistence, menu items, splitter drag vs fold click, Board session pinning
+    app_home = os.path.join(WORK, "apphome1043")
+    os.makedirs(app_home, exist_ok=True)
+    old_ah = os.environ.get("UAK_APP_HOME")
+    os.environ["UAK_APP_HOME"] = app_home
+    try:
+        board = ov.Board(["uak-gameplay-engineer"])
+        now = time.time()
+        board.add({"ts": now - 20, "session": "s1", "kind": "prompt", "what": "Task One"})
+        board.add({"ts": now - 15, "session": "s1", "kind": "edit", "what": "Editing One.cpp", "files": ["One.cpp"]})
+        board.add({"ts": now - 10, "session": "s2", "kind": "prompt", "what": "Task Two"})
+        board.add({"ts": now - 5, "session": "s2", "kind": "edit", "what": "Editing Two.cpp", "files": ["Two.cpp"]})
+        acts = [sid for sid, _f in board.active_sessions(now=now)]
+        front_auto = board.front().session
+        board.pin_session("s1")
+        front_pin = board.front().session
+        board.pin_session("")
+        front_unpin = board.front().session
+
+        w = overlay_window_71(ov, board, w=480, h=560)
+        w.local = local
+        w.apply_layout(dock_left)
+        w.save_named_layout("Wide Files")
+        saved_names = list(w.get_saved_layouts().keys())
+        w.reset_layout()
+        reset_ok = ov.layout_equal(w.get_layout(), ov.DEFAULT_LAYOUT)
+        w.apply_layout(w.get_saved_layouts()["Wide Files"])
+        reapplied_ok = ov.layout_equal(w.get_layout(), dock_left)
+        w.delete_named_layout("Wide Files")
+        deleted_ok = "Wide Files" not in w.get_saved_layouts()
+        disk_settings = json.loads(read(os.path.join(app_home, "settings.json")) or "{}")
+        # Test right-click menu contents (Layout + embedded New tab & Agent session)
+        menus = []
+
+        class RecMenu(object):
+            def __init__(self, *a, **k):
+                self.items = []
+                menus.append(self)
+
+            def add_command(self, label="", **k):
+                self.items.append(("cmd", label))
+
+            def add_cascade(self, label="", menu=None, **k):
+                self.items.append(("cascade", label, menu))
+
+            def add_separator(self):
+                pass
+
+            def tk_popup(self, *a):
+                pass
+
+            def grab_release(self):
+                pass
+
+        w.tk = type("Tk1043", (w.tk,), {"Menu": RecMenu})
+        w.host = types.SimpleNamespace(
+            pin=lambda: None,
+            alpha=1.0,
+            fade=False,
+            on_top=True,
+            toggle_fade=lambda: None,
+            open_another_tab=lambda: None,
+            session_changed=lambda _ov, _s: None,
+            get_layout=lambda: w._layout_cache,
+            set_layout=lambda t: setattr(w, "_layout_cache", ov.layout_copy(t)),
+            get_layouts=lambda: {},
+            save_named_layout=lambda n, t: None,
+            delete_named_layout=lambda n: None,
+        )
+        w._layout_cache = ov.layout_copy(ov.DEFAULT_LAYOUT)
+        w.embedded = True
+        w._menu(types.SimpleNamespace(x=10, y=10, x_root=10, y_root=10, widget=None))
+        all_labels = [lb for m in menus for _t, lb, *_r in m.items]
+        # Verify short click on fold:steps folds it, while drag docks
+        w.folded = set()
+        w.drag = ("fold:steps", 10, 10, 0, 0, 0, 0, False)
+        tried_71(lambda: w._release(types.SimpleNamespace(x=11, y=11, x_root=11, y_root=11)))
+        folded_after_click = "steps" in w.folded
+    finally:
+        if old_ah is None:
+            os.environ.pop("UAK_APP_HOME", None)
+        else:
+            os.environ["UAK_APP_HOME"] = old_ah
+    check("H1043-4 overlay persists layouts and saved named layouts to shared settings.json, Board pins sessions "
+          "and reports concurrent active_sessions, right-click menu offers Layout / New tab / Agent session, "
+          "and short click on a header still folds",
+          set(acts) == {"s1", "s2"} and front_auto == "s2" and front_pin == "s1" and front_unpin == "s2" and
+          saved_names == ["Wide Files"] and reset_ok and reapplied_ok and deleted_ok and
+          "layout" in disk_settings and
+          "Layout" in all_labels and "Save layout as..." in all_labels and "Reset to default" in all_labels and
+          "New tab for this project" in all_labels and "Agent session" in all_labels and
+          any("Auto (follow latest)" in lb for lb in all_labels) and folded_after_click,
+          (acts, front_auto, front_pin, saved_names, reset_ok, reapplied_ok, deleted_ok, all_labels,
+           folded_after_click))
+
+    # 5. Themed dark frameless Plan (open_list) and File Inspect (open_changes) windows
+    import inspect
+    pop_src = inspect.getsource(ov.Overlay._make_popup)
+    chg_src = inspect.getsource(ov.Overlay.open_changes)
+    lst_src = inspect.getsource(ov.Overlay.open_list)
+    check("H1043-5 Plan and File Inspect windows use _make_popup (overrideredirect frameless dark border LINE, "
+          "PANEL titlebar, resize grip) and _DarkScroll instead of native tk.Scrollbar",
+          "overrideredirect(True)" in pop_src and "bg=LINE" in pop_src and "_DarkScroll(" in chg_src and
+          "_DarkScroll(" in lst_src and "tk.Scrollbar" not in chg_src and "tk.Scrollbar" not in lst_src and
+          "self._make_popup(" in chg_src and "self._make_popup(" in lst_src,
+          (len(pop_src), "_DarkScroll" in chg_src, "_DarkScroll" in lst_src))
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -18976,7 +19212,8 @@ def main():
                t_80_strip_dot, t_81_replay_scrub, t_81_taskbar_button, t_82_one_taskbar_button,
                t_83_snap_flush, t_92_taskbar_preview, t_94_crash_fixes, t_98_file_changes,
                t_99_more_hooks, t_99_hook_review, t_99_test_file, t_99_checks, t_991_revised_plan,
-               t_101_patch_audit, t_102_project_rules, t_103_review_fixes, t_104_audit_fixes):
+               t_101_patch_audit, t_102_project_rules, t_103_review_fixes, t_104_audit_fixes,
+               t_1043_overlay_and_antigravity):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

@@ -93,7 +93,7 @@ except ImportError:  # pragma: no cover
     def _html_unescape(s):
         return s
 
-UAK_VERSION = "10.42"
+UAK_VERSION = "10.43"
 # The newest Unreal Engine this kit was checked against (the same value as CHECKED_ENGINE in setup's
 # agentkit/__init__.py). On a newer engine everything still runs, but what the kit says about the editor link (how its
 # MCP server starts, tool names, Python) describes this version: `uak doctor` and setup say so.
@@ -9797,11 +9797,17 @@ class HookCall(object):
         # PascalCase Copilot payloads and Claude-style imports use snake_case keys: accept both spellings
         tool = node.get(spec["tool_key"])
         if tool is None:
-            tool = self.payload.get("tool_name") if spec["tool_key"] != "tool_name" else self.payload.get("toolName")
+            tool = (node.get("toolName") or node.get("tool_name") or
+                    (self.payload.get("tool_name") if spec["tool_key"] != "tool_name" else self.payload.get("toolName"))
+                    or self.payload.get("toolName") or self.payload.get("tool_name"))
         self.tool = str(tool or cursor_event or "")
         tool_input = node.get(spec["input_key"])
         if tool_input is None:
-            tool_input = self.payload.get("tool_input") if spec["input_key"] != "tool_input" else None
+            tool_input = (node.get("arguments") if "arguments" in node else None)
+        if tool_input is None:
+            tool_input = (self.payload.get("tool_input") if spec["input_key"] != "tool_input" else None)
+        if tool_input is None and spec.get("call_key"):
+            tool_input = self.payload.get("toolInput") if "toolInput" in self.payload else self.payload.get("toolArgs")
         raw_args = tool_input if isinstance(tool_input, str) else ""
         if isinstance(tool_input, str):            # Copilot: toolArgs is a JSON string
             try:
@@ -9952,7 +9958,9 @@ class HookCall(object):
                     break
         self.native_ask = bool(spec.get("native_ask"))
         self.answer = spec.get("answer") or spec["format"]      # 9.9: the shape of the answer (Claude's, Goose's ...)
-        self.session = str(self.payload.get(spec["session_key"]) or "")[:16]
+        raw_session = (self.payload.get("rootConversationId") if agent == "antigravity" else None) or \
+            self.payload.get(spec["session_key"])
+        self.session = str(raw_session or "")[:16]
         cwd = self.payload.get(spec["cwd_key"])
         if not cwd and spec.get("cwd_list_key"):        # Antigravity before agy 1.5.4: only workspacePaths
             cwd = self.payload.get(spec["cwd_list_key"])
@@ -11993,9 +12001,10 @@ KIT_LOCAL_FILES = ("touched.jsonl", "hooks.log", "hooks.log.1", "machine.json", 
                    # 7.8: the last report and planned report (`uak report`), for the overlay; until 7.7 the
                    # touched-list.json and planned-list.json `uak hook` copied from the chat
                    "report.json", "planned-report.json", "touched-list.json", "planned-list.json",
-                   # 9.9-10.3: Qwen subagent role attribution, unreadable-patch bounce counter, rules-diff marker,
-                   # and last-test pass record (`uak test --last`)
-                   "subagent-names.jsonl", "patch-bounces.json", "rules-diff.json", "last-test.json")
+                   # 9.9-10.43: Qwen subagent role attribution, unreadable-patch bounce counter, rules-diff marker,
+                   # last-test pass record (`uak test --last`), and shell-to-session attribution map
+                   "subagent-names.jsonl", "patch-bounces.json", "rules-diff.json", "last-test.json",
+                   "shell-sessions.json")
 # 6.8: the program's compiled form, kept by AgentKit/tools/uak.py (uak_start.py) as uak-code-<python>.bin: whoever
 # writes it decides what every hook does, like python.txt
 KIT_CODE_PREFIX = "uak-code-"
@@ -13738,7 +13747,7 @@ class HookPolicy(object):
         def plugin_names(text):
             return set(m for m in _MCP_PLUGIN_WORD_RX.findall(text) if _MCP_PLUGIN_RX.match(m))
 
-        old_keys = ("old_string", "old_str", "oldtext", "old_text", "targetcontent", "target_content")
+        old_keys = ("old_string", "old_str", "oldtext", "old_text", "targetcontent", "target_content", "target")
         new_text, old_text = [], []
 
         def walk(node, depth=0):
@@ -14769,14 +14778,25 @@ def hooks_log(project, text):
         pass
 
 
-def _last_log_line(path):
+def _last_log_line(path, session=None):
     try:
         with open(path, "rb") as f:
             f.seek(0, os.SEEK_END)
             size = f.tell()
-            f.seek(max(0, size - 4096))
+            f.seek(max(0, size - (16384 if session else 4096)))
             tail = f.read().decode("utf-8", "replace").strip().splitlines()
-        return json.loads(tail[-1]) if tail else None
+        if not tail:
+            return None
+        if not session:
+            return json.loads(tail[-1])
+        for raw in reversed(tail):
+            try:
+                doc = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(doc, dict) and doc.get("session") == session:
+                return doc
+        return None
     except (OSError, IOError, ValueError):
         return None
 
@@ -16202,8 +16222,9 @@ def append_activity(project, entry):
         entry.setdefault("ts", round(time.time(), 2))
         if "session" not in entry:
             # a line a `uak` command writes for the agent that runs it (uak now, uak build, uak start): the session
-            # start told the agent program to hand its session's name to such commands (see session_env)
-            sid = os.environ.get(SESSION_ENV, "")
+            # start told Claude Code to hand its session's name via UAK_SESSION (see session_env); for other hooked
+            # hosts (Antigravity, Cursor, Codex, etc.) pre-tool records the calling session in shell-sessions.json.
+            sid = os.environ.get(SESSION_ENV, "") or _infer_session(project)
             if sid and re.match(r"^[A-Za-z0-9_.:-]{1,100}$", sid):
                 entry["session"] = sid
         with open(path, "a", encoding="utf-8") as f:
@@ -16213,6 +16234,64 @@ def append_activity(project, entry):
 
 
 SESSION_ENV = "UAK_SESSION"
+SHELL_SESSIONS_NAME = "shell-sessions.json"
+
+
+def _note_shell_session(project, call):
+    """10.43: remember which session just invoked a `uak` shell command so non-Claude hosts (Antigravity, Cursor,
+    Codex, Copilot, Gemini, Qwen, Factory, Goose) attribute `uak now`, `uak report`, `uak start`, `uak build`, and
+    `uak test` lines to the right session when multiple agents work in one project. Best effort."""
+    sid = str(getattr(call, "session", "") or "")
+    cmd = str(getattr(call, "command", "") or "")
+    if not sid or not cmd or "uak" not in cmd.lower() or not re.match(r"^[A-Za-z0-9_.:-]{1,100}$", sid):
+        return
+    try:
+        path = os.path.join(project.local_dir, SHELL_SESSIONS_NAME)
+        now = round(time.time(), 2)
+        items = load_json_or(path, [])
+        if not isinstance(items, list):
+            items = []
+        items = [x for x in items if isinstance(x, dict) and now - float(x.get("ts") or 0) <= 45.0]
+        items.append({"ts": now, "session": sid, "cmd": cmd[:400]})
+        write_json_atomic(path, items[-24:])
+    except (OSError, IOError, ValueError, TypeError):
+        pass
+
+
+def _infer_session(project):
+    """Recover the calling agent session for a `uak` CLI command when UAK_SESSION is not in the environment."""
+    if project is None:
+        return ""
+    argv = list(sys.argv[1:])
+    sub = next((x for x in argv if x and not x.startswith("-")), "")
+    if not sub or sub == "hook":
+        return ""
+    try:
+        path = os.path.join(project.local_dir, SHELL_SESSIONS_NAME)
+        items = load_json_or(path, [])
+        if not isinstance(items, list) or not items:
+            return ""
+        now = time.time()
+        sub_rx = re.compile(r"(?:^|[^A-Za-z0-9_-])" + re.escape(sub) + r"(?:$|[^A-Za-z0-9_-])")
+        args = [x for x in argv if x != sub and not x.startswith("-") and len(x) >= 2]
+        best, best_score = "", (-1, -1.0)
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            ts = float(item.get("ts") or 0)
+            if now - ts > 30.0 or ts > now + 5.0:
+                continue
+            sid = str(item.get("session") or "")
+            cmd = str(item.get("cmd") or "")
+            if not sid or not sub_rx.search(cmd):
+                continue
+            hits = sum(1 for a in args if a in cmd)
+            score = (hits, ts)
+            if score > best_score:
+                best, best_score = sid, score
+        return best
+    except (OSError, IOError, ValueError, TypeError):
+        return ""
 
 
 def session_env(call):
@@ -16636,8 +16715,9 @@ CHANGE_FILE_MAX = 2 * 1024 * 1024           # a larger file is not read for its 
 _CHANGE_PAIRS = (("old_string", "new_string"), ("old_str", "new_str"), ("oldString", "newString"),
                  ("before", "after"),               # 9.9: Goose's edit tool
                  ("old_text", "new_text"), ("oldText", "newText"), ("search", "replace"),
-                 ("TargetContent", "ReplacementContent"))
-_CHANGE_WHOLE = ("content", "file_text", "contents", "new_content", "CodeContent", "text")
+                 ("TargetContent", "ReplacementContent"),
+                 ("Target", "Replacement"))         # 10.43: Antigravity edit_file
+_CHANGE_WHOLE = ("content", "Content", "file_text", "contents", "new_content", "CodeContent", "text")
 _CHANGE_NOT_TEXT = (".uasset", ".umap", ".png", ".jpg", ".jpeg", ".wav", ".fbx", ".bin", ".dll", ".exe", ".pak")
 
 
@@ -16772,7 +16852,7 @@ def change_records(project, call, ts):
     """The lines for changes.jsonl of one edit call (one per file), from the tool's own input. [] when the call
     names no text (a delete, a move, a tool whose input is not known)."""
     inp = call.input if isinstance(call.input, dict) else {}
-    jobs = {}                               # full path -> [("pair", old, new, all) | ("whole", text)]
+    jobs = {}                               # full path -> [("pair", old, new, all) | ("whole", text, append)]
     default = call.paths[0] if getattr(call, "paths", None) else ""
 
     def full(path):
@@ -16781,22 +16861,41 @@ def change_records(project, call, ts):
             return ""
         return path if os.path.isabs(path) else os.path.join(call.cwd or project.dir, path)
 
+    def _low_map(doc):
+        return dict((str(k).lower(), v) for k, v in doc.items())
+
     def pairs_of(doc, path):
+        low = _low_map(doc)
+        every = bool(low.get("replace_all") or low.get("replaceall") or low.get("allowmultiple"))
         for a, b in _CHANGE_PAIRS:
-            if isinstance(doc.get(a), str) and isinstance(doc.get(b), str):
-                jobs.setdefault(full(path), []).append(("pair", doc[a], doc[b], bool(
-                    doc.get("replace_all") or doc.get("replaceAll") or doc.get("AllowMultiple"))))
+            va = doc.get(a) if isinstance(doc.get(a), str) else low.get(a.lower())
+            vb = doc.get(b) if isinstance(doc.get(b), str) else low.get(b.lower())
+            if isinstance(va, str) and isinstance(vb, str):
+                jobs.setdefault(full(path), []).append(("pair", va, vb, every))
+                return True
+        for a, b in (("target_content", "replacement_content"), ("old_content", "new_content"),
+                     ("oldcontent", "newcontent")):
+            if isinstance(low.get(a), str) and isinstance(low.get(b), str):
+                jobs.setdefault(full(path), []).append(("pair", low[a], low[b], every))
                 return True
         return False
+
     found = pairs_of(inp, "")
-    for key in ("edits", "changes", "ReplacementChunks"):
-        for item in inp.get(key) if isinstance(inp.get(key), list) else []:
+    inp_low = _low_map(inp)
+    for key in ("edits", "changes", "replacementchunks", "replacement_chunks"):
+        items = inp_low.get(key)
+        for item in items if isinstance(items, list) else []:
             if isinstance(item, dict):
-                found = pairs_of(item, item.get("file_path") or item.get("path") or "") or found
+                ilow = _low_map(item)
+                ipath = (ilow.get("file_path") or ilow.get("filepath") or ilow.get("targetfile") or
+                         ilow.get("path") or "")
+                found = pairs_of(item, ipath) or found
     if not found:
-        for key in _CHANGE_WHOLE:
-            if isinstance(inp.get(key), str):
-                jobs.setdefault(full(""), []).append(("whole", inp[key]))
+        is_append = bool(inp_low.get("append") is True)
+        for key in _CHANGE_WHOLE + ("code_content", "filetext", "newcontent"):
+            val = inp.get(key) if isinstance(inp.get(key), str) else inp_low.get(key.lower())
+            if isinstance(val, str):
+                jobs.setdefault(full(""), []).append(("whole", val, is_append))
                 break
     out = []
     patch = getattr(call, "patch_text", "") if not jobs else ""
@@ -16827,7 +16926,8 @@ def change_records(project, call, ts):
         lines = []
         for job in todo:
             if job[0] == "whole":
-                got, note = change_whole(before, job[1])
+                after = (before + job[1]) if (len(job) > 2 and job[2] and before is not None) else job[1]
+                got, note = change_whole(before, after)
                 rec["note"] = note
                 if before is None and os.path.exists(path):
                     got, rec["note"] = [], "the whole file was written; it was too large or not text to compare"
@@ -17438,6 +17538,10 @@ def attach_report(project, body, planned=False, agent="", session=""):
     """Keep the report (or the planned report) for the task and tell the overlay: its file, and a `report` line."""
     ensure_dir(project.local_dir)
     ts = round(time.time(), 2)
+    if not session:
+        sid = os.environ.get(SESSION_ENV, "") or _infer_session(project)
+        if sid and re.match(r"^[A-Za-z0-9_.:-]{1,100}$", sid):
+            session = sid
     write_json_atomic(os.path.join(project.local_dir, PLANNED_REPORT_FILE_NAME if planned else REPORT_FILE_NAME),
                       {"ts": ts, "format": "report", "body": body, "agent": agent, "session": session,
                        "planned": bool(planned)})
@@ -18524,6 +18628,8 @@ def cmd_hook(ctx, a):
             answered = True
             sys.stdout.flush()
             if overlay_on(p):
+                if call.kind == "shell" and decision != "deny":
+                    _note_shell_session(p, call)
                 note_activity(p, call, decision, reason)
             if decision != "allow" or overridden:
                 try:
@@ -18548,7 +18654,7 @@ def cmd_hook(ctx, a):
         failed = call.format == "antigravity" and isinstance(call.payload.get("error"), str) and \
             call.payload["error"].strip()
         if overlay_on(p):
-            last = _last_log_line(activity_path(p))
+            last = _last_log_line(activity_path(p), session=call.session or None)
             if isinstance(last, dict) and last.get("kind") == "wait":
                 append_activity(p, {"kind": "after", "agent": call.agent, "session": call.session})
         if failed:

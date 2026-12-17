@@ -1990,10 +1990,225 @@ def t_installer():
           (p.returncode, log[-600:], has))
 
 
+PROBE_1043 = r'''
+import json, os, sys, time
+src, apphome, docs = sys.argv[1:4]
+sys.path.insert(0, os.path.join(src, "src"))
+os.environ["UAK_APP_HOME"] = apphome
+from agentkit import app as appmod, projects
+import tkinter as tk, tkinter.font as tkfont
+
+def pump(root, sec):
+    end = time.time() + sec
+    while time.time() < end:
+        root.update()
+        time.sleep(0.02)
+
+def all_classes(w):
+    res = [w.winfo_class()]
+    for ch in w.winfo_children():
+        res += all_classes(ch)
+    return res
+
+root = tk.Tk()
+root.geometry("920x640+40+40")
+ovmod = appmod.load_overlay(apphome)
+A = appmod.App(root, tk, tkfont, ovmod, apphome, projects.load_settings(apphome), ["x"], None)
+out = {}
+pump(root, 1.5)
+by = dict((p.name, p) for p in A.projects)
+lock_of = lambda name: os.path.join(by[name].dir, "AgentKit", ".local", "overlay.lock")
+
+# 1. Multi-tab same project + shared lock + '+' strip zone + companion dedup
+t1 = A.open_tab(by["Alpha"], focus=True)
+pump(root, 0.3)
+one_name = t1.display_name()
+t2 = A.open_tab(by["Alpha"], focus=True, new_tab=True)
+pump(root, 0.3)
+two_names = [t.display_name() for t in A.tabs]
+has_plus = any(z[4] == "new_tab" for z in A.strip_zones)
+comp_names = [nm for nm, _b in A.companion_tabs()]
+A.close_tab(t1)
+pump(root, 0.2)
+lock_after_one_closed = projects.lock_free(lock_of("Alpha"))
+after_one_name = A.tabs[0].display_name() if A.tabs else ""
+A.close_tab(t2)
+pump(root, 0.2)
+lock_after_all_closed = projects.lock_free(lock_of("Alpha"))
+out["multitab"] = [one_name, two_names, has_plus, comp_names, lock_after_one_closed, after_one_name,
+                   lock_after_all_closed]
+
+# 2. Concurrent sessions auto-open second tab + session pinning + dismissal
+t_a1 = A.open_tab(by["Alpha"], focus=True)
+pump(root, 0.3)
+now = time.time()
+act_path = os.path.join(by["Alpha"].dir, "AgentKit", ".local", "activity.jsonl")
+with open(act_path, "w", encoding="utf-8") as fh:
+    for ev in (
+        {"ts": now - 20, "session": "sA", "kind": "prompt", "what": "Agent A work"},
+        {"ts": now - 15, "session": "sA", "kind": "edit", "what": "Editing A.cpp", "files": ["Source/A.cpp"]},
+        {"ts": now - 10, "session": "sB", "kind": "prompt", "what": "Agent B work"},
+        {"ts": now - 5, "session": "sB", "kind": "edit", "what": "Editing B.cpp", "files": ["Source/B.cpp"]},
+    ):
+        fh.write(json.dumps(ev) + "\n")
+pump(root, 1.4)
+A._check_concurrent_sessions()
+pump(root, 0.3)
+conc_tabs = [(t.project.name, t.display_name(), t.session) for t in A.tabs_of(by["Alpha"])]
+# Close the 2nd tab -> sB is dismissed and does not auto-reopen
+if len(A.tabs_of(by["Alpha"])) >= 2:
+    A.close_tab(A.tabs_of(by["Alpha"])[1])
+    pump(root, 0.2)
+A._check_concurrent_sessions()
+pump(root, 0.2)
+after_dismiss = len(A.tabs_of(by["Alpha"]))
+out["concurrent"] = [conc_tabs, after_dismiss]
+
+# 3. Shared docking layout across tabs of different projects + saved named layout
+t_b = A.open_tab(by["Beta"], focus=True)
+pump(root, 0.3)
+custom_tree = ovmod.layout_dock(ovmod.DEFAULT_LAYOUT, "files", "steps", "left")
+A.set_layout(custom_tree)
+A.save_named_layout("Files Left", custom_tree)
+pump(root, 0.2)
+all_same_layout = all(ovmod.layout_equal(t.ov.get_layout(), custom_tree) for t in A.tabs if t.ov is not None)
+saved_layouts_disk = projects.load_settings(apphome).get("layouts") or {}
+out["layout"] = [all_same_layout, "Files Left" in saved_layouts_disk]
+
+# 4. Real Tk dark frameless Plan (open_list) and File Inspect (open_changes) windows
+A.show_tab(t_a1)
+pump(root, 0.2)
+ov_a = t_a1.ov
+ov_a.open_changes("Source/A.cpp")
+pump(root, 0.2)
+cw = ov_a.chg_win
+chg_info = [cw is not None, bool(cw and cw.overrideredirect()),
+            cw.winfo_children()[0].cget("bg") if (cw and cw.winfo_children()) else "",
+            bool(cw and ("Scrollbar" in all_classes(cw) or "TScrollbar" in all_classes(cw)))]
+ov_a.close_changes()
+ov_a.list_doc = {"ts": now, "planned": True, "blocks": ovmod.parse_list_text(
+    "Task: Demo\n\nStep 1: Edit\n- modified: Source/A.cpp -- demo edit\n")}
+ov_a.open_list()
+pump(root, 0.2)
+lw = ov_a.list_win
+lst_info = [lw is not None, bool(lw and lw.overrideredirect()),
+            lw.winfo_children()[0].cget("bg") if (lw and lw.winfo_children()) else "",
+            bool(lw and ("Scrollbar" in all_classes(lw) or "TScrollbar" in all_classes(lw)))]
+ov_a.close_list()
+out["popups"] = [chg_info, lst_info, ovmod.LINE]
+
+# 5. Home filter ("Hide not set up") + drag-and-drop project reordering + persistence + multi-tab restore
+A.open_tab(by["Alpha"], focus=False, new_tab=True)
+pump(root, 0.2)
+A.show_home()
+pump(root, 0.2)
+A.toggle_hide_no_agent()
+pump(root, 0.2)
+shown_filtered = [p.name for p in A.shown_projects]
+scan_filtered = A.scan_label.cget("text")
+# Reorder shown projects: move index 0 to after index 1 (dst_i=2)
+A._reorder_projects(0, 2)
+pump(root, 0.2)
+shown_reordered = [p.name for p in A.shown_projects]
+# Toggle filter back off: Gamma reappears without losing Beta/Alpha custom order
+A.toggle_hide_no_agent()
+pump(root, 0.2)
+shown_unfiltered = [p.name for p in A.shown_projects]
+# Turn filter back on so we verify both filter and order restore on fresh App start
+A.toggle_hide_no_agent()
+pump(root, 0.2)
+saved_before_restart = projects.load_settings(apphome)
+A.quit()
+
+# Fresh App instance restores filter, custom project order, saved layout, and multiple Alpha tabs!
+root2 = tk.Tk()
+root2.geometry("920x640+40+40")
+A2 = appmod.App(root2, tk, tkfont, ovmod, apphome, projects.load_settings(apphome), ["x"], None)
+pump(root2, 1.5)
+out["home_restore"] = [
+    shown_filtered, "hidden: not set up" in scan_filtered, shown_reordered, shown_unfiltered,
+    bool(saved_before_restart.get("hide_no_agent")),
+    bool(A2.hide_no_agent),
+    [p.name for p in A2.shown_projects],
+    [t.project.name for t in A2.tabs],
+    ovmod.layout_equal(A2.get_layout(), custom_tree),
+    "Files Left" in A2.get_layouts(),
+]
+A2.quit()
+print(json.dumps(out))
+'''
+
+
+def t_1043_multitab_home_layout():
+    """10.43: multi-tab same project (manual + auto-open on concurrent sessions), shared docking layout,
+    Home screen filter & drag-to-reorder persistence, and dark frameless Plan/File Inspect windows."""
+    print("\n== 10.43: multi-tab same project, Home filter & reorder, shared layout, dark popups")
+    tkpy = tk_python()
+    xvfb = shutil.which("Xvfb")
+    if os.name == "nt" or not tkpy or not xvfb:
+        testpaths.skip("test_90 P1043: needs a Python with tkinter and Xvfb")
+        return
+    setup = bundle()
+    home = os.path.join(WORK, "home1043")
+    docs = os.path.join(home, "Documents", "Unreal Projects")
+    engine = os.path.join(testpaths.FIXTURES, "UE_5.7")
+    for name in ("Alpha", "Beta", "Gamma"):
+        proj = os.path.join(docs, name)
+        testpaths.copy_fixture(os.path.join(testpaths.FIXTURES, "proj_template"), proj)
+        for f in os.listdir(proj):
+            if f.endswith(".uproject"):
+                os.rename(os.path.join(proj, f), os.path.join(proj, name + ".uproject"))
+        if name != "Gamma":
+            subprocess.run([sys.executable, "-I", "-X", "utf8", setup, "--project", os.path.join(proj, name + ".uproject"),
+                            "--engine", engine, "--yes", "--agents", "claude"], cwd=proj, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=300, env=dict(os.environ, UAK_NO_APP="1"))
+    apphome = os.path.join(WORK, "apphome1043")
+    display = ":%d" % (72 + os.getpid() % 18)
+    xproc = subprocess.Popen([xvfb, display, "-screen", "0", "1400x900x24"], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(1.0)
+        probe = os.path.join(WORK, "probe_1043.py")
+        write(probe, PROBE_1043)
+        env = dict(os.environ, DISPLAY=display, HOME=home, XDG_CONFIG_HOME=os.path.join(home, ".config"),
+                   UAK_NO_UPDATE_CHECK="1", XDG_DATA_HOME=os.path.join(home, ".local", "share"), UAK_NO_APP="1")
+        p = subprocess.run([tkpy, "-I", probe, SRC, apphome, docs], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           env=env, timeout=240)
+        try:
+            r = json.loads(p.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            r = {}
+        err = p.stderr.decode("utf-8", "replace")[-1500:]
+        mt = r.get("multitab") or [None] * 7
+        check("P1043-1 multiple tabs of the same project share one overlay.lock (closing one keeps it, closing all "
+              "releases it), number themselves #1/#2, show the '+' button, and deduplicate in companion_tabs",
+              mt == ["Alpha", ["Alpha #1", "Alpha #2"], True, ["Alpha"], False, "Alpha", True], (mt, err))
+        cc = r.get("concurrent") or [[], 0]
+        check("P1043-2 two concurrent active sessions auto-open a second pinned tab for the same project, and "
+              "closing that tab remembers dismissal so it does not auto-reopen",
+              len(cc[0]) == 2 and {row[2] for row in cc[0]} == {"sA", "sB"} and cc[1] == 1, (cc, err))
+        check("P1043-3 docking layout and saved named layouts are shared across all open project tabs and persisted "
+              "to settings.json",
+              r.get("layout") == [True, True], (r.get("layout"), err))
+        pop = r.get("popups") or [[], [], ""]
+        check("P1043-4 Plan and File Inspect windows open as frameless dark popups matching the overlay border "
+              "(LINE) with custom dark scrollbars (no native Tk Scrollbar)",
+              pop[0] == [True, True, pop[2], False] and pop[1] == [True, True, pop[2], False], (pop, err))
+        hr = r.get("home_restore") or [None] * 10
+        check("P1043-5 Home 'Hide not set up' filter and custom drag-and-drop project order work together and are "
+              "remembered across restarts alongside saved layouts and multi-tab restores",
+              hr[0] == ["Alpha", "Beta"] and hr[1] is True and hr[2] == ["Beta", "Alpha"] and
+              hr[3] == ["Beta", "Alpha", "Gamma"] and hr[4] is True and hr[5] is True and
+              hr[6] == ["Beta", "Alpha"] and hr[7].count("Alpha") == 2 and "Beta" in hr[7] and
+              hr[8] is True and hr[9] is True, (hr, err))
+    finally:
+        xproc.kill()
+
+
 def main():
     print("tree under test: %s" % SRC)
     for fn in (t_detect, t_files, t_uak_route, t_pipe, t_window, t_replace_retry, t_updates, t_companion,
-               t_installer):
+               t_installer, t_1043_multitab_home_layout):
         try:
             fn()
         except Exception as e:  # noqa: BLE001

@@ -939,7 +939,7 @@ questions waiting for the owner, what is not tested, and ideas not done. Replace
 the history.
 
 ## Current state
-- **Work:** finished: 10.42 is released (`UE_AgentKit_v10.42`). The public repository is
+- **Work:** finished: 10.43 is released (`UE_AgentKit_v10.43`). The public repository is
   https://github.com/joshua-woloszyn/ue-agentkit (no dash at the end since 10.4): its `releases/` folder holds the
   published version (`latest.json` says which), its `dev/` folder this tree (`dev/tree/`), the tools and fixtures
   (`dev/tools/`) and the docs, laid out as a work folder. Keep `dev/` in step with every release that is published;
@@ -947,31 +947,25 @@ the history.
   was made anew for 10.4: its history holds no setup file older than 10.3 (they held the owner's PC name) and the
   owner's commits carry the GitHub no-reply address. The tree, the docs and the tests hold made-up names (`devuser`,
   `DevPC`, `Dev_Main`) where the owner's Perforce user, PC name, and workspace name stood.
-- **Version:** 10.42 (after 10.41; the next one is 10.43). Every merge to `main` bumps `+0.01` with two decimal places
-  (`10.41` -> `10.42` -> ... -> `10.49` -> `10.50`; `11.00` -> `11.01`). Larger minor bumps require
+- **Version:** 10.43 (after 10.42; the next one is 10.44). Every merge to `main` bumps `+0.01` with two decimal places
+  (`10.41` -> `10.42` -> `10.43` -> ... -> `10.49` -> `10.50`; `11.00` -> `11.01`). Larger minor bumps require
   `--owner-approved-bump`, and major bumps (`X.00`) are always the owner's decision
   (`BUNDLE_FLAGS=--owner-approved-major`) with no breaking change to project updates. The kit's version is its own
   number, not an engine version: `CHECKED_ENGINE` is still 5.8.
-- **What changed in 10.42:**
-  - Standardized git commit and pull request descriptions in `rules/vcs-git.md` (with `AgentKit/.local/commit.txt`,
-    no AI/agent/AgentKit/role/user/`Co-Authored-By:` lines) and Plastic SCM / Unity Version Control checkin and merge
-    request descriptions in `rules/vcs-plastic.md` (with `AgentKit/.local/checkin.txt` and `-commentsfile=`), matching
-    `rules/vcs-perforce.md`, with pointers in `roles/director.md` and `instructions/digest.md`.
-  - Standardized the approval plan format in `roles/director.md` and `rules/reporting.md` (`# Plan:`, `## Goal`,
-    `## Steps`, `## Affected (not changed)`, `## Verification`, optional `## Risks and decisions`, `## Revision notes`),
-    aligned with `uak.py`'s `plan_steps()` and `plan_to_report()` overlay parsers.
-  - Added automated checks (`t_vcs_and_plan_formats`) in `dev/tools/test54_r3tx.py`.
-  - Earlier maintainer handoff notes (releases 6.1 through 10.3) are archived in `dev/HISTORY.md`; 10.41's full fix list
-    is in `dev/CHANGELOG.md`.
-- **Fixed:** none known
+- **What changed in 10.43:**
+  - Added full drag-and-dock overlay layouts (**Actions**, **Team**, **Files** can be dragged to split left/right/top/bottom or swap center and expand to fill their area), moveable splitters between sections, and right-click **Layout** presets (**Save layout as...**, switch/delete saved layouts, **Reset to default**) persisted across all projects in `settings.json` (`overlay.py`, `app.py`).
+  - Themed Plan (`open_list`) and File Inspect (`open_changes`) windows like the main overlay using custom frameless dark chrome (`_make_popup` with 1px `LINE` border, dark `PANEL` titlebar, resize grip) and dark canvas scrollbars (`_DarkScroll`) instead of white native OS frames/scrollbars (`overlay.py`).
+  - Added multi-tab support for the same project (`app.py`, `overlay.py`, `uak.py`): manual open via tab-strip **+**, right-click tab, overlay right-click, and Home **More...**, plus automatic second tab when a second concurrent active session starts on the same project (with dismissal memory, refcounted shared `overlay.lock`, `#1`/`#2` labels, per-tab session pinning, and non-Claude shell session attribution via `AgentKit/.local/shell-sessions.json`).
+  - Added remembered Home screen **Hide not set up** filter and drag-and-drop project card reordering in `app.py` (`hide_no_agent`, `project_order` in `settings.json`).
+  - Fixed Antigravity file diff capture (`uak.py` `change_records`, `HookCall`, `overlay.py` `read_changes`) for `write_file` (`Path`, `Content`, `Append`), `edit_file` (`Path`, `Target`, `Replacement`), casing variants, `rootConversationId` session grouping, and session-scoped `read_changes()`.
+  - Added automated checks `t_1043_overlay_and_antigravity` in `dev/tools/test_60.py` and `t_1043_multitab_home_layout` in `dev/tools/test_90_app.py`.
+  - Earlier maintainer handoff notes (releases 6.1 through 10.3) are archived in `dev/HISTORY.md`; 10.41 and 10.42 details are in `dev/CHANGELOG.md`.
+- **Fixed:**
+  - [4] Antigravity file changes missing in overlay File Inspect - `uak.py` (`change_records`, `HookCall`), `overlay.py` (`read_changes`) - `write_file` (`Path`/`Content`/`Append`) and `edit_file` (`Path`/`Target`/`Replacement`) missed diff capture, showing "No kept changes for this file in this task" (covered by `t_1043_overlay_and_antigravity` H1043-1 in `dev/tools/test_60.py`).
 - **Open bugs:** kept in their own file, `OPEN_BUGS.md` next to this one (in the tree:
   `tree/content/kit/OPEN_BUGS.md`), as a severity list. A bug that is fixed moves from there to "Fixed" above.
 - **Questions for the owner:** none open (the 6.0 report answers are archived in `dev/HISTORY.md`).
-- **Not tested:** everything under "Known limits": real Windows 10/11 PC (installer, desktop app, frameless window,
-  taskbar preview/button, `PassThrough`, `Get-CimInstance`, `uak.cmd`, PowerShell hooks), real macOS, real Perforce
-  server, real Unreal Editor (4.26–5.9, `AgentKitGraph` C++ compilation, Unreal Assistant panel), and real Antigravity,
-  Codex, Qwen Code, Factory Droid, and Goose sessions (tested with stand-ins and Xvfb on Linux; per-release details in
-  `dev/HISTORY.md`).
+- **Not tested:** everything under "Known limits": real Windows 10/11 PC (installer, desktop app, frameless main/Plan/File Inspect windows, live mouse drag-and-dock / border resize / Home drag-to-reorder visually on Windows DPI scaling, taskbar preview/button, `PassThrough`, `Get-CimInstance`, `uak.cmd`, PowerShell hooks), real macOS, real Perforce server, real Unreal Editor (4.26–5.9, `AgentKitGraph` C++ compilation, Unreal Assistant panel), and real Antigravity, Codex, Qwen Code, Factory Droid, and Goose sessions (tested with stand-ins and Xvfb on Linux; per-release details in `dev/HISTORY.md`).
 - **Ideas not done:** try the tests on a Mac, in WSL and in Git Bash; a check that every Python file in the tree
   compiles on the oldest supported Python (3.8); one shared hook line that both `sh` and cmd.exe can run for
   Antigravity, and one for Gemini CLI that bash and PowerShell can both run (each needs a Windows PC to try);

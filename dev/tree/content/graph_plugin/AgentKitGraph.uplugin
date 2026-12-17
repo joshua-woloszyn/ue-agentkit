@@ -1,7 +1,7 @@
 {
 	"FileVersion": 3,
-	"Version": 62,
-	"VersionName": "10.42",
+	"Version": 63,
+	"VersionName": "10.43",
 	"FriendlyName": "AgentKit Graph",
 	"Description": "UE AgentKit: exposes Blueprint graph export and import (the editor's own copy and paste text), node positions, comment boxes, custom-event RPC flags, variable replication, compile and graph screenshots to editor Python, so coding agents can read and write Blueprint graphs on engines without native MCP. Editor only; adds nothing to packaged builds.",
 	"Category": "Editor",
