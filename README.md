@@ -2,7 +2,7 @@
 
 Unreal Engine ready structure, rules, safety hooks, CLI tooling (`uak`), and a live desktop app / overlay window for AI coding agents.
 
-**Current version: 10.42** (kit version, not an Unreal Engine version; checked on UE 4.26–5.8, preview support for UE 5.9)
+**Current version: 10.43** (kit version, not an Unreal Engine version; checked on UE 4.26–5.8, preview support for UE 5.9)
 
 ## What it sets up
 
@@ -11,13 +11,13 @@ Unreal Engine ready structure, rules, safety hooks, CLI tooling (`uak`), and a l
 - **Safety hooks in 9 agents:** Claude Code, Codex, Copilot, Cursor, Gemini CLI, Google Antigravity, Qwen Code, Factory Droid, and Goose. Per-project rules (`AgentKit/custom/hooks.json` and `AgentKit/custom/hooks/*.json`) are sealed in the app folder so edits behind your back cannot loosen them.
 - **Shared engine CLI (`uak`):** `build`, `test`, `check` (`headers`, `includes`, `analyze`, `assets`, `refs`), `editor`, `py`, `console`, `logs`, `impact`, `backup`, `start`, `cl`, `handoff`, `status`, `doctor`, `rules`, `tidy`, `overlay`, and more.
 - **Live editor & Blueprint graph access:** Epic's native MCP on UE 5.8+, `AgentKitBridge` Python MCP plugin on UE 4.26–5.7, and opt-in C++ `AgentKitGraph` plugin for programmatic Blueprint graph layout and editing on UE 4.26–5.7.
-- **Desktop app, overlay & phone companion:** Windows desktop app (`UE AgentKit.exe`) with project tabs, live task/plan/file-diff overlay, Project rules editor, and optional local-network / Tailscale phone companion.
+- **Desktop app, overlay & phone companion:** Windows desktop app (`UE AgentKit.exe`) with project tabs (including multiple tabs per project for concurrent agents), drag-and-dock overlay layouts with moveable borders and saved presets, themed plan/diff windows, Home filter & drag-to-reorder project list, Project rules editor, and optional local-network / Tailscale phone companion.
 
 ## Install
 
 ### Windows (recommended: desktop app)
 
-1. Download [`UE_AgentKit_Setup_10.42.exe`](https://github.com/joshua-woloszyn/ue-agentkit/raw/main/releases/UE_AgentKit_Setup_10.42.exe).
+1. Download [`UE_AgentKit_Setup_10.43.exe`](https://github.com/joshua-woloszyn/ue-agentkit/raw/main/releases/UE_AgentKit_Setup_10.43.exe).
 2. Run it. If Windows says "Windows protected your PC", click **More info**, then **Run anyway**.
 3. Open **UE AgentKit**, pick your Unreal project, and click **Set up AgentKit**.
 
@@ -35,7 +35,7 @@ See [dev/QUICKSTART.md](dev/QUICKSTART.md) for the quick guide and [dev/README.m
 
 The app checks this repository for a newer version each time it starts (or click **...** > **Check for updates**). When one is ready, the banner offers **Update now**, which downloads and installs it. Individual projects are only updated when you click **Update AgentKit to ...** on them.
 
-If your app is 10.3 or older, it still queries the old repository address (`ue-agentkit-`) and stays silent. Install 10.42 by hand once (step 1 above); from 10.4 onward, in-app updates work again.
+If your app is 10.3 or older, it still queries the old repository address (`ue-agentkit-`) and stays silent. Install 10.43 by hand once (step 1 above); from 10.4 onward, in-app updates work again.
 
 ## Repository layout
 
