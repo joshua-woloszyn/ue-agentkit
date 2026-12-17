@@ -847,6 +847,9 @@ one line each: `[5] short title - where - what goes wrong for the person using t
 Unsure between two? Pick the higher one and say why. A release summary has two lists, fixed and still open ("none
 known" when a list is empty).
 
+Checks or reviews of many files: group ALL you suggest (actions, bugs, other) by rating, 5 (most pressing) first,
+1 = cosmetic or low priority (MAINTAINING.md).
+
 If you read this inside a game project (a folder with a `.uproject` file), this text was copied there by mistake:
 ignore it and follow the rest of the project's guide. The person can delete these lines.''',
     'MAINTAINING.md: Start here': r'''## Start here
@@ -957,7 +960,19 @@ Fixed:
 [1] typo in the Director's routing table - roles/director.md - wording only
 Still open:
 none known
-```''',
+```
+
+**Checks and reviews of many files (10.4, the owner's standing rule):** "for all large file group checks or reviews
+any suggested actions, bug reports, or other suggestions made by the agent are grouped in a 1-5 rating where 5 is the
+most intense suggestion/bug issues/highest priority, and 1 is cosmetic/ low priority".
+- It holds for every check or review of a large group of files (a folder, the docs, the tools, a release, an
+  adversarial review), whoever asked for it and whatever it found: bugs, suggested actions, and any other suggestion.
+- The answer is grouped by rating, the 5s first, then 4, 3, 2, 1; a rating with nothing in it is left out. One line
+  each: `[4] short title - where - what is wrong or what to do, and what it gives the owner`.
+- A bug is rated on the scale above. A suggestion that is no bug is rated by how much it matters: 5 do it now (harm
+  or a broken main feature otherwise), 4 important and soon, 3 worth doing, 2 small, 1 cosmetic or low priority.
+- When a check finds nothing, say so in one line ("all good, nothing to do") instead of an empty list.
+- Suggest, then wait: the owner picks what is done (as in "Fix 3 on up").''',
     'MAINTAINING.md: Rules that must not break': r'''## Rules that must not break
 Every change must keep these. Breaking one is at least a severity 4, most are a 5.
 - **Local files mode never touches version control.** It never runs a version-control command that opens, adds,

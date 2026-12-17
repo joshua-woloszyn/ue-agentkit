@@ -23,5 +23,8 @@ one line each: `[5] short title - where - what goes wrong for the person using t
 Unsure between two? Pick the higher one and say why. A release summary has two lists, fixed and still open ("none
 known" when a list is empty).
 
+Checks or reviews of many files: group ALL you suggest (actions, bugs, other) by rating, 5 (most pressing) first,
+1 = cosmetic or low priority (MAINTAINING.md).
+
 If you read this inside a game project (a folder with a `.uproject` file), this text was copied there by mistake:
 ignore it and follow the rest of the project's guide. The person can delete these lines.

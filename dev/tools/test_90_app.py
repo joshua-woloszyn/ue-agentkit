@@ -1895,7 +1895,7 @@ def t_updates():
           "SHA-256; without a proper checksum or with another file name there is no installer to fetch; a text that "
           "is no version is no release",
           good and good["version"] == "9.9" and good["url"] == up.DOWNLOADS + "UE_AgentKit_Setup_9.9.exe" and
-          up.DOWNLOADS == "https://raw.githubusercontent.com/joshua-woloszyn/ue-agentkit-/main/releases/" and
+          up.DOWNLOADS == "https://raw.githubusercontent.com/joshua-woloszyn/ue-agentkit/main/releases/" and
           up.API_LATEST == up.DOWNLOADS + "latest.json" and good["sha256"] == sha and v_form["version"] == "9.9" and
           elsewhere["url"] == "" and no_sum["url"] == "" and up.parse_release(doc(version="nightly")) is None and
           up.parse_release([]) is None, (good, elsewhere))
@@ -1931,6 +1931,13 @@ def t_updates():
             refused.append(True)
     left = os.listdir(os.path.join(WORK, "updates96b")) if os.path.isdir(os.path.join(WORK, "updates96b")) else []
     sent = " ".join("%s %s" % (u, h) for u, h in asked).lower()
+    check("P104-1 the owner: \"Keep name ue-agentkit\": the repository the app asks is "
+          "joshua-woloszyn/ue-agentkit, without the dash the old one had at its end, in every address the app "
+          "builds from it (the version file, the installer's folder, the page it opens)",
+          up.REPO == "joshua-woloszyn/ue-agentkit" and not up.REPO.endswith("-") and
+          up.API_LATEST == "https://raw.githubusercontent.com/joshua-woloszyn/ue-agentkit/main/releases/latest.json"
+          and up.PAGE == "https://github.com/joshua-woloszyn/ue-agentkit/tree/main/releases" and
+          "ue-agentkit-/" not in up.DOWNLOADS + up.PAGE + up.API_LATEST, (up.REPO, up.PAGE, up.API_LATEST))
     check("P96-3 the check says whether a newer version is online (and nothing when it cannot be reached); the "
           "installer is kept only when it has the checksum the release names (a wrong one, none, or another site: refused, "
           "nothing left behind); nothing about the computer or its projects is sent",

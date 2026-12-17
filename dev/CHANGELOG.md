@@ -2,6 +2,16 @@
 
 Versioning rule (see `MAINTAINING.md`): a version is read as a decimal number and every shipped change gets the next one: 7.0, 7.1 ... 7.9, 7.91, 7.92 ... 7.99, 7.991. A version never ends in 0 after the point (7.10 would read as 7.1), except X.0 for a new major version. A major bump is the owner's decision, suggested by an agent at most, and the bundler refuses it without `--owner-approved-major`.
 
+## 10.4
+
+The owner, asked how the old setup files (which held the PC name) should leave GitHub: "You recreate the repo", and, of the new repository's name: "Keep name ue-agentkit".
+
+What generated projects get that differs from 10.3: the version strings. What an existing project must do: click "Update AgentKit to 10.4" in the app (or run the new setup file once). What the owner of an installed app must do: install `UE_AgentKit_Setup_10.4.exe` by hand once.
+
+### Changed
+- The app's updates come from https://github.com/joshua-woloszyn/ue-agentkit (`updates.py` `REPO`; the repository's name had a dash at its end until 10.3). An app of 10.3 or older asks the old address and finds nothing there.
+- For whoever changes the kit (`AGENTS.md`, `MAINTAINING.md`): the owner's standing rule, "for all large file group checks or reviews any suggested actions, bug reports, or other suggestions made by the agent are grouped in a 1-5 rating where 5 is the most intense suggestion/bug issues/highest priority, and 1 is cosmetic/ low priority".
+
 ## 10.3
 
 The owner: "Do a adversarial code review, send me the bugs list before fixing anything", then, to the list: "Fix 3 on up". Two independent reviews of 10.2 (the hook; the app, setup and docs) and the maintainer's own attacks; every finding rated 3 or more is fixed.

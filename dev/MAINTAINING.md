@@ -115,6 +115,18 @@ Still open:
 none known
 ```
 
+**Checks and reviews of many files (10.4, the owner's standing rule):** "for all large file group checks or reviews
+any suggested actions, bug reports, or other suggestions made by the agent are grouped in a 1-5 rating where 5 is the
+most intense suggestion/bug issues/highest priority, and 1 is cosmetic/ low priority".
+- It holds for every check or review of a large group of files (a folder, the docs, the tools, a release, an
+  adversarial review), whoever asked for it and whatever it found: bugs, suggested actions, and any other suggestion.
+- The answer is grouped by rating, the 5s first, then 4, 3, 2, 1; a rating with nothing in it is left out. One line
+  each: `[4] short title - where - what is wrong or what to do, and what it gives the owner`.
+- A bug is rated on the scale above. A suggestion that is no bug is rated by how much it matters: 5 do it now (harm
+  or a broken main feature otherwise), 4 important and soon, 3 worth doing, 2 small, 1 cosmetic or low priority.
+- When a check finds nothing, say so in one line ("all good, nothing to do") instead of an empty list.
+- Suggest, then wait: the owner picks what is done (as in "Fix 3 on up").
+
 ## Versioning: MAJOR.MINOR
 - **A version is read as a decimal number, and every shipped change gets the next one** (the owner's rule since
   6.91). The next version: the last digit after the point goes up by one; when it is a 9, a 1 is added after it:
@@ -900,13 +912,14 @@ questions waiting for the owner, what is not tested, and ideas not done. Replace
 the history.
 
 ## Current state
-- **Work:** finished: 10.3 is released (`UE_AgentKit_v10.3`). Whether it is published and whether the repository's
-  `dev/` folder holds it: see the public repository (`releases/latest.json`, `dev/tree/src/agentkit/__init__.py`);
-  the owner decides each publication. `dev/` is laid out as a work folder (`dev/tree/`, `dev/tools/`, the docs);
-  keep it in step with every release that is published. Since 10.3 the tree, the docs and the tests hold made-up
-  names (`devuser`, `DevPC`) where the owner's Perforce user and PC name stood (the owner's choice: the repository
-  is public); the setup files of 10.2 and earlier still hold the PC name.
-- **Version:** 10.3 (after 10.2; the next one is 10.4). 10.0 is a major step by the owner's decision ("This can be v10
+- **Work:** finished: 10.4 is released (`UE_AgentKit_v10.4`). The public repository is
+  https://github.com/joshua-woloszyn/ue-agentkit (no dash at the end since 10.4): its `releases/` folder holds the
+  published version (`latest.json` says which), its `dev/` folder this tree (`dev/tree/`), the tools and fixtures
+  (`dev/tools/`) and the docs, laid out as a work folder. Keep `dev/` in step with every release that is published;
+  the owner decides each publication. The repository was made anew for 10.4: its history holds no setup file older
+  than 10.3 (they held the owner's PC name) and the owner's commits carry the GitHub no-reply address. The tree,
+  the docs and the tests hold made-up names (`devuser`, `DevPC`) where the owner's Perforce user and PC name stood.
+- **Version:** 10.4 (after 10.3; the next one is 10.5). 10.0 is a major step by the owner's decision ("This can be v10
   and experimental"), built with `--owner-approved-major` (BUNDLE_FLAGS), with no breaking change: a 9.x project
   updates as before. 9.0 was a major step by the owner's decision ("for this advance it to
   v9"), built with `--owner-approved-major` (BUNDLE_FLAGS), with no breaking change: an 8.x project updates as
@@ -914,6 +927,13 @@ the history.
   can be version 8"), built with `--owner-approved-major`, with no breaking change: a 7.x project updates as before.
   7.0 was a major step the same way ("Just make it 7.0"), as 6.0 was after 5.8. The kit's version is its own number,
   not an engine version: `CHECKED_ENGINE` is still 5.8.
+- **What changed in 10.4:** the owner, asked how the old setup files (with the PC name) should leave GitHub: "You
+  recreate the repo", and, of the new repository's name: "Keep name ue-agentkit". `updates.py` `REPO` is
+  `joshua-woloszyn/ue-agentkit` (it was `ue-agentkit-`); nothing else in the program changed. An app of 10.3 or
+  older asks the old address: once the old repository is deleted it finds nothing and says nothing (asked from
+  the menu: "Could not check for updates"), so 10.4 is installed by hand once. Test P104-1.
+  Also 10.4, the owner's standing rule for checks and reviews of many files (everything suggested is grouped
+  under a rating from 5 to 1): "Reporting bugs: severity 1-5" and the release folder's `AGENTS.md`.
 - **What changed in 10.3:** the owner: "Do a adversarial code review, send me the bugs list before fixing anything",
   then "Fix 3 on up": the 15 findings rated 3 or more of two independent reviews of 10.2 (list: `CHANGELOG.md`).
   - **The accepted copy** (finding [5]: one line the hook could not read switched every check off). The app's folder
@@ -1176,16 +1196,18 @@ the history.
   release pages, so a version is published as files in the repository (main, `releases/`), and the app reads those.
   - `updates.py`: `API_LATEST` is `releases/latest.json` on raw.githubusercontent.com, `DOWNLOADS` that folder,
     `parse_release` reads {"version", "file", "sha256", "size"} (the installer's name is fixed by the version).
-  - **Releasing** (after package.sh), in a clone of https://github.com/joshua-woloszyn/ue-agentkit-: put
+  - **Releasing** (after package.sh), in a clone of https://github.com/joshua-woloszyn/ue-agentkit (10.4: no dash
+    at the end any more): put
     `UE_AgentKit_Setup_<version>.exe` and `ue_agentkit_setup.cmd` in `releases/`, remove the installer of the version
     before, write `releases/latest.json` ({"version", "file", "sha256", "size"} of the installer), bring the README's
     version and link up to date, commit ("UE AgentKit <version>", no attribution lines) and push main. Never put
-    the zip or tools/ there (the tests name the owner's Perforce user). The app sees it within minutes (GitHub
+    the zip there. Since 10.3 the repository's `dev/` folder holds the tree, `tools/` and the docs (the tests
+    hold made-up names now): bring it up to date with the release. The app sees it within minutes (GitHub
     keeps the raw file for about five).
   - This replaces 9.6's "Releasing" note below (release pages, `gh release`).
 - **What changed in 9.6:** the owner: "versions are automatically updated online so I can have it check for
   updates", "Leave the "update agentkit to..." as the users option to update", the releases at
-  https://github.com/joshua-woloszyn/ue-agentkit- (public).
+  https://github.com/joshua-woloszyn/ue-agentkit- (public; the name until 10.3, see "What changed in 10.4").
   - `updates.py`: `version_key` / `newer` (the kit's decimal versions), `parse_release`, `check` (GitHub's
     releases/latest; UAK_UPDATE_API stands in for it), `download` (release files of that repository only, SHA-256
     from the asset's `digest` or a "<sha256>  <file>" line of the notes), `run_installer` (/S, detached), `Worker`

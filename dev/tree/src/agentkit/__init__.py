@@ -3,7 +3,7 @@
 # Versioning rule (content/kit/MAINTAINING.md): a version is read as a decimal number and every shipped change gets
 # the next one (7.0, 7.1 ... 7.9, 7.91, 7.92 ... 7.99, 7.991: never 7.10, which reads as 7.1); a major bump is the owner's
 # decision and the bundler refuses it without --owner-approved-major.
-VERSION = "10.3"
+VERSION = "10.4"
 SCHEMA_VERSION = 1
 # The newest Unreal Engine (major, minor) this kit was checked against; the same value as CHECKED_ENGINE in
 # content/runtime/uak.py. Setup accepts a newer engine and says plainly how far its editor-link text was checked.

@@ -1,6 +1,10 @@
 """9.6, the owner: "How can we set it up so that it doesn't need to be downloaded on my computer each time and
 versions are automatically updated online so I can have it check for updates ?" The owner's place for the releases:
-https://github.com/joshua-woloszyn/ue-agentkit- (public; each release has the Windows installer as a file).
+https://github.com/joshua-woloszyn/ue-agentkit (public; each release has the Windows installer as a file).
+
+10.4: the repository's name lost the dash at its end (the owner made the repository anew, without the old
+setup files and with the name "ue-agentkit"; the one named "ue-agentkit-" is gone). An app of 10.3 or
+older asks the old address and finds nothing: 10.4 is installed by hand once.
 
 9.7, the owner: "Do this all yourself, and do B": the releases are files in that repository itself (its main branch,
 folder releases/: latest.json names the newest version, its installer and the installer's SHA-256), put there with an
@@ -21,7 +25,7 @@ import re
 import subprocess
 import threading
 
-REPO = "joshua-woloszyn/ue-agentkit-"
+REPO = "joshua-woloszyn/ue-agentkit"
 BRANCH, FOLDER = "main", "releases"
 PAGE = "https://github.com/%s/tree/%s/%s" % (REPO, BRANCH, FOLDER)
 DOWNLOADS = "https://raw.githubusercontent.com/%s/%s/%s/" % (REPO, BRANCH, FOLDER)
