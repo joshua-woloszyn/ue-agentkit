@@ -47,7 +47,8 @@ Whenever a session ends, at any step and even with no build, hand off: update th
    change, or fails in a way the note does not expect: do not edit that test. Tell the owner (as a severity item) and
    ask whether to fix it first (a fix is a change of its own; see "Versioning"). You may go on with your change, but
    nothing ships until every test passes. If it still fails when you stop, say so in the note.
-5. Bump the version to the next one by "Versioning" (7.0 becomes 7.1, 7.9 becomes 7.91: never 7.10), in every
+5. Bump the version to the next one by "Versioning" (every merge to `main` goes up +0.01 with two decimal places:
+   10.4 becomes 10.41, 10.49 becomes 10.50, 11.00 becomes 11.01; larger bumps only when the owner asks), in every
    place under "Where the version lives", unless the
    tree already has a newer version than the release you started from (unfinished work). The docs get only the new
    version here: the README title, the QUICKSTART footer and an empty `## <new version>` heading in the CHANGELOG
@@ -77,7 +78,8 @@ Whenever a session ends, at any step and even with no build, hand off: update th
     It makes a NEW release folder and its `.zip` next to the work folder, after it compares with the work folder's
     `ue_agentkit_setup.cmd` and runs every test again. It never replaces or deletes a release folder or zip: it
     refuses an existing name and any other build of the same version. Put `BUNDLE_FLAGS=--owner-approved-major` in
-    front only when the owner asked for a major bump; no other flag is accepted.
+    front only when the owner asked for a major bump (`X.00`), or `BUNDLE_FLAGS=--owner-approved-bump` when the owner
+    asked for a larger minor bump; no other flag is accepted.
 11. Report to the owner in plain, short words: what changed, what is not tested, and two severity lists, highest
     first: fixed, and still open ("none known" when a list is empty). When the work is unfinished, give the full path
     of the work folder and say that the next session must be opened in it (or be given that path).
@@ -128,36 +130,29 @@ most intense suggestion/bug issues/highest priority, and 1 is cosmetic/ low prio
 - Suggest, then wait: the owner picks what is done (as in "Fix 3 on up").
 
 ## Versioning: MAJOR.MINOR
-- **A version is read as a decimal number, and every shipped change gets the next one** (the owner's rule since
-  6.91). The next version: the last digit after the point goes up by one; when it is a 9, a 1 is added after it:
-  7.0, 7.1 ... 7.9, 7.91, 7.92 ... 7.99, 7.991. **Never a version like 7.10, 7.20 or 7.90**: it reads as 7.1, 7.2
-  or 7.9.
-  The part after the point never ends in 0 and never starts with 0 (7.09 reads as less than 7.9); the one
-  exception is X.0, a new major version. `tools/bundle.py` (`version_problem`, `next_version`) and
-  `tools/package.sh` refuse any other version. 7.0 was first shipped as 6.10 (by mistake), then as 6.91: the
-  folders `UE_AgentKit_v6.10` and `UE_AgentKit_v6.91` and their zips were that build under its earlier names (the
-  owner had them deleted when 7.1 was made: quality-of-life item 8 of the 7.0 report), and
-  `RENAMED` in `tools/bundle.py` reads a `released.txt` of 6.10 as 6.91.
-- **One change, one version.** A change is anything that alters what the
-  kit generates or does, or the docs it ships with: a rule, a role, a skill, a command, a flag, a hook decision, a
-  template, a fix, a doc fix. One addition, one bump, one changelog entry; do not batch several additions into one
-  bump (unless the owner asks for them in one release), and do not ship a change under the version that is already
-  released. Fixes for bugs found while a release is being made, before it is sent, go into that release (5.7 and
-  6.0 took their review fixes this way).
+- **Every merge to `main` bumps the version by `+0.01` (always two decimal places), or more whenever the owner asks**
+  (the owner's standing rule since 10.41). Versions are still read and ordered as decimal numbers: `10.4` -> `10.41`
+  -> ... -> `10.49` -> `10.50` -> `10.51` ... `10.99`; a new major version is `X.00` (`11.00` -> `11.01` -> ... ->
+  `11.09` -> `11.10`). After `X.99`, if the owner has not asked for a major bump, the next step is `X.991` (`X.992`
+  ... `X.999` -> `X.9991`) so no major bump happens by accident. `tools/bundle.py` (`version_problem`, `next_version`)
+  and `tools/package.sh` enforce this rule. Earlier 1-decimal releases (`6.91`..`10.4`) still compare as decimals
+  (`10.4` == `10.40` < `10.41`); `RENAMED` in `tools/bundle.py` keeps reading a `released.txt` of `6.10` as `6.91`.
+- **One change, one version.** Every merge to `main` (and every shipped change: a rule, a role, a skill, a command, a
+  flag, a hook decision, a template, a fix, a doc fix) bumps the version and gets a CHANGELOG entry. Do not batch
+  unrelated additions into one bump unless the owner asks for them together, and never ship a change under a version
+  that is already released. Fixes for bugs found while a release is being made, before it is sent, go into that
+  release.
 - **A docs-only change** (only `README.md`, `QUICKSTART.md`, `CHANGELOG.md`, `NOTES_RESOLVED.md` or `AGENTS.md` in the
-  work folder) still bumps MINOR when the owner wants it shipped (to the next version), with its own CHANGELOG entry. Generated files then
-  differ only in version strings, so `PREV_CHANGED` stays `{}`. A check for it is optional; if you add one, put it in
-  `tools/test57_handoff.py` (`t_archive_docs`). A change to `AGENTS.md` also needs its copy in `PINNED` updated (see
-  "Testing").
-- **MAJOR bumps (6.x to 7.0) are the owner's decision.** An agent may suggest one and say why (a breaking change to
-  the generated layout, the manifest or the answers; a redesign of the hierarchy), but never makes it unless the
-  owner says so explicitly in that conversation. The real build (`tools/package.sh`) refuses a major bump without
-  `--owner-approved-major`; `tools/released.txt` records the last version built for release. Test builds
+  work folder) still bumps MINOR when the owner wants it shipped (to the next `+0.01` version), with its own
+  CHANGELOG entry. Generated files then differ only in version strings, so `PREV_CHANGED` stays `{}`. A check for it
+  is optional; if you add one, put it in `tools/test57_handoff.py` (`t_archive_docs`). A change to `AGENTS.md` also
+  needs its copy in `PINNED` updated (see "Testing").
+- **Larger minor bumps and MAJOR bumps (`10.xx` to `11.00`) are the owner's decision.** An agent may suggest a larger
+  bump and say why, but never makes one unless the owner asks explicitly in that conversation. The real build
+  (`tools/package.sh`) refuses a larger minor bump without `--owner-approved-bump` and refuses a major bump (`X.00`)
+  without `--owner-approved-major`; `tools/released.txt` records the last version built for release. Test builds
   (`--no-record`) skip this check and never change that file, so the tests also pass for the next major version's
-  tree. The step from 5.8 to 6.0 was such a decision: the owner asked for it because that release was a big one. It
-  broke nothing: a 5.x project updates as before. No 5.9 release exists (6.0 follows 5.8), so do not look for one.
-  The step from 6.91 to 7.0 was one too ("Just make it 7.0"): the same build, renamed, and nothing broke (a 6.x
-  project updates as before).
+  tree. (History: `6.0` followed `5.8` with no `5.9` release, and `7.0` followed `6.91` by owner decision.)
 - Rebuilding a version that was never sent (fixing the build itself before anyone has it) is allowed, only when the
   owner asks: the old build is moved out of the output folder first (`tools/package.sh` refuses any other build of
   the same version there), and `UAK_PREV_RELEASE` is set to the last release that was really sent, for the
@@ -944,21 +939,31 @@ questions waiting for the owner, what is not tested, and ideas not done. Replace
 the history.
 
 ## Current state
-- **Work:** finished: 10.4 is released (`UE_AgentKit_v10.4`). The public repository is
+- **Work:** finished: 10.41 is released (`UE_AgentKit_v10.41`). The public repository is
   https://github.com/joshua-woloszyn/ue-agentkit (no dash at the end since 10.4): its `releases/` folder holds the
   published version (`latest.json` says which), its `dev/` folder this tree (`dev/tree/`), the tools and fixtures
   (`dev/tools/`) and the docs, laid out as a work folder. Keep `dev/` in step with every release that is published;
-  the owner decides each publication. The repository was made anew for 10.4: its history holds no setup file older
-  than 10.3 (they held the owner's PC name) and the owner's commits carry the GitHub no-reply address. The tree,
-  the docs and the tests hold made-up names (`devuser`, `DevPC`, `Dev_Main`) where the owner's Perforce user, PC name,
-  and workspace name stood.
-- **Version:** 10.4 (after 10.3; the next one is 10.5). Major bumps (6.0, 7.0, 8.0, 9.0, 10.0) are always the owner's
-  decision (`BUNDLE_FLAGS=--owner-approved-major`) with no breaking change to project updates. The kit's version is
-  its own number, not an engine version: `CHECKED_ENGINE` is still 5.8.
-- **What changed in 10.4:** the repository moved to `joshua-woloszyn/ue-agentkit` (`updates.py` `REPO` updated; test
-  P104-1) and the owner's standing 1–5 grouping rule for large file group checks and reviews was added to
-  `MAINTAINING.md` and `AGENTS.md`. Earlier maintainer handoff notes (releases 6.1 through 10.3) are archived in
-  `dev/HISTORY.md` (user-facing notes remain in `dev/CHANGELOG.md`).
+  every merge to `main` bumps the version by `+0.01` (two decimal places, or more when the owner asks). The repository
+  was made anew for 10.4: its history holds no setup file older than 10.3 (they held the owner's PC name) and the
+  owner's commits carry the GitHub no-reply address. The tree, the docs and the tests hold made-up names (`devuser`,
+  `DevPC`, `Dev_Main`) where the owner's Perforce user, PC name, and workspace name stood.
+- **Version:** 10.41 (after 10.4; the next one is 10.42). Every merge to `main` bumps `+0.01` with two decimal places
+  (`10.41` -> ... -> `10.49` -> `10.50`; `11.00` -> `11.01`). Larger minor bumps require `--owner-approved-bump`, and
+  major bumps (`X.00`) are always the owner's decision (`BUNDLE_FLAGS=--owner-approved-major`) with no breaking change
+  to project updates. The kit's version is its own number, not an engine version: `CHECKED_ENGINE` is still 5.8.
+- **What changed in 10.41:**
+  - Merged the full `dev/` audit pass fixing every rating 5, 4, and 3 issue across runtime hooks, setup/sealing,
+    `AgentKitBridge` and `AgentKitGraph` plugins, Windows installer/launcher, dev/test tools, and manuals/docs.
+  - Merged PR #1 (`feat/perforce-submission-format`): plain, team-facing Perforce submission description format in
+    `vcs-perforce.md`, `director.md`, `uak-task/SKILL.md`, and `digest.md`, plus clean `uak cl` changelist
+    descriptions without AgentKit boilerplate (tests `t_p4_submit_format` in `test54_r3tx.py` and section `G` in
+    `integration_test.sh`).
+  - Added the owner's standing `+0.01` two-decimal merge-to-`main` versioning rule across root `AGENTS.md`,
+    `.agents/rules/development-rules.md`, `dev/AGENTS.md`, `dev/MAINTAINING.md`, `docs/CONTRIBUTING.md`,
+    `tools/bundle.py`, `tools/package.sh`, `tools/build_installer.sh`, `tools/installer/installer.nsi`, and the
+    versioning tests (`test57_handoff.py`, `test_60.py`).
+  - Earlier maintainer handoff notes (releases 6.1 through 10.3) are archived in `dev/HISTORY.md` (user-facing notes
+    remain in `dev/CHANGELOG.md`).
 - **Fixed:**
   - [5] tests failed in a fresh git checkout and wrote into `.git` - `dev/tools/testpaths.py` - default scratch folder
     now stays outside any enclosing `.git` repository (check H104-6)
@@ -974,10 +979,11 @@ the history.
     targets inside `.git`, and `package.sh`/`run_tests.sh` fall back to `../releases/ue_agentkit_setup.cmd`
   - [3] a typo in `--agents` silently removed agents and hooks - `cli.py` - explicit unknown agent IDs now abort
     cleanly while stale saved IDs still warn and filter (checks H104-1a..c)
-  - [3] `state.version_tuple` used integer tuples instead of decimal ordering - `state.py` - aligned with the 6.91
-    decimal versioning rule (`7.911 < 7.92`; checks M-2, H104-4)
+  - [3] `state.version_tuple` used integer tuples instead of decimal ordering - `state.py` - aligned with the decimal
+    versioning rule (`7.911 < 7.92`, `10.4 < 10.41 < 10.50 < 11.00 < 11.01`; checks M-2, H104-4)
   - [3] 9.9 hook detection missed `f="..."` lines, Codex `commandWindows`, Qwen `disableAllHooks`, and Goose
-    `disabledPlugins` - `writer.py`, `generate.py`, `uak.py` (check H104-4)
+    `disabledPlugins`, and `uak doctor` crashed on Qwen Code projects reading `.qwen/settings.json` - `writer.py`,
+    `generate.py`, `uak.py` (checks F-07, H104-4)
   - [3] `loads_jsonc` could strip commas inside string literals, bridge `_coerce`/`read_lines_from`/`_op_int` had
     parsing and UTF-16/oversized-line bugs, and `AgentKitGraphLibrary` mutated before full validation - `util.py`,
     `agentkit_bridge`, `AgentKitGraphLibrary.cpp` (checks H104-4, H104-5)

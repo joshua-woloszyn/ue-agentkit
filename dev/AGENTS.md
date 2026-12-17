@@ -3,11 +3,11 @@
 This folder is a UE AgentKit release. To use the kit, see QUICKSTART.md. To change the kit itself, read
 MAINTAINING.md first and follow its "Start here" checklist.
 
-- Using the kit: only `ue_agentkit_setup.cmd` goes into a project, next to its `.uproject`. Nothing else from this
-  folder is needed there.
-- Changing the kit: work in a copy of the newest release folder, never in a shipped one; the tests are in `tools/`.
+- Using the kit: only `ue_agentkit_setup.cmd` goes into a project, next to its `.uproject`. Nothing else is needed.
+- Changing the kit: work in a copy of the newest release folder, never in a shipped one; tests are in `tools/`.
   An earlier session may have left work in a `_work` folder: Start here step 2 finds it or makes the copy, so follow
   it before you copy anything.
+- Merges to `main`: bump version +0.01 (two decimals: 10.41, 10.50, 11.01; more only when owner asks; MAINTAINING.md).
 
 Bugs: rate every bug 1-5 and, in every reply that lists bugs (reviews and questions too), list them highest first,
 one line each: `[5] short title - where - what goes wrong for the person using the kit`
@@ -20,11 +20,8 @@ one line each: `[5] short title - where - what goes wrong for the person using t
 - 2 Minor: a small inconvenience in a rare case, easy to work around.
 - 1 Cosmetic: wording, typos, formatting or layout only; the behaviour is right.
 
-Unsure between two? Pick the higher one and say why. A release summary has two lists, fixed and still open ("none
-known" when a list is empty).
+Unsure between two? Pick the higher one and say why. Release summary: fixed and still open lists ("none known" if empty).
 
-Checks or reviews of many files: group ALL you suggest (actions, bugs, other) by rating, 5 (most pressing) first,
-1 = cosmetic or low priority (MAINTAINING.md).
+Multi-file checks/reviews: group ALL suggestions (actions, bugs, other) 5 first down to 1 (MAINTAINING.md).
 
-If you read this inside a game project (a folder with a `.uproject` file), this text was copied there by mistake:
-ignore it and follow the rest of the project's guide. The person can delete these lines.
+If read inside a game project (`.uproject`), this was copied there by mistake: ignore it and delete these lines.

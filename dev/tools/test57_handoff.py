@@ -268,7 +268,7 @@ def t_bundle_major(version):
         return
     before = open(released, "rb").read()
     m = re.match(r"\s*(\d+)\.", before.decode("utf-8", "replace"))
-    major = "%d.0" % (int(m.group(1)) + 1) if m else "6.0"
+    major = "%d.00" % (int(m.group(1)) + 1) if m else "6.00"
     work = testpaths.work_dir("test57_major_")
     tree = os.path.join(work, "tree")
     shutil.copytree(SRC, tree, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
@@ -288,9 +288,9 @@ def t_bundle_major(version):
     check("the real build of a %s tree still needs --owner-approved-major, and released.txt is unchanged" % major,
           real.returncode != 0 and "--owner-approved-major" in out and not os.path.exists(os.path.join(work, "real.cmd"))
           and open(released, "rb").read() == before, out[-600:])
-    # a version that is certainly not the tree's: when the tree itself is the next major version (6.0 after 5.8),
+    # a version that is certainly not the tree's: when the tree itself is the next major version (6.00 after 5.8),
     # `major` is the tree's own version, and the build would stop at the major step instead
-    not_tree = major if major != version else "%d.0" % (int(major.split(".")[0]) + 1)
+    not_tree = major if major != version else "%d.00" % (int(major.split(".")[0]) + 1)
     other = subprocess.run([sys.executable, "-I", bundle, SRC, os.path.join(work, "other.cmd"), "--version", not_tree],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     out = other.stdout.decode("utf-8", "replace")
@@ -346,10 +346,14 @@ def t_package_refusals(version):
         else:
             os.makedirs(os.path.join(work, d, entry))
     os.makedirs(os.path.join(work, "out_ok"))                   # a good output folder
-    bad = "%s.%s0" % (m.group(1), ver.split(".")[1])            # a version that ends in 0 after the point (6.910)
+    bad = "%s.%s0" % (m.group(1), ver.split(".")[1])            # 3-decimal version ending in 0 (e.g. 10.420)
     os.makedirs(os.path.join(rel, "badtree", "src", "agentkit"))
     with open(os.path.join(rel, "badtree", "src", "agentkit", "__init__.py"), "w") as fh:
         fh.write('VERSION = "%s"\n' % bad)
+    bad1 = "%s.5" % m.group(1)                                  # 1-decimal version (must use two decimal places)
+    os.makedirs(os.path.join(rel, "badtree1", "src", "agentkit"))
+    with open(os.path.join(rel, "badtree1", "src", "agentkit", "__init__.py"), "w") as fh:
+        fh.write('VERSION = "%s"\n' % bad1)
     os.makedirs(os.path.join(work, "elsewhere", "sub"))
     os.symlink(work, os.path.join(rel, "up_link"))               # a link to the folder above the release's parent
     os.symlink(os.path.join(work, "elsewhere", "sub"), os.path.join(rel, "lnk"))   # lnk/.. is elsewhere/, not rel/
@@ -369,7 +373,7 @@ def t_package_refusals(version):
         ("a name without the tree's version", ["tree", os.path.join(work, "out_ok"), "UE_AgentKit_vX"], {}),
         ("a name with something added to the version", ["tree", os.path.join(work, "out_ok"), name + "_fix"], {}),
         ("a name that only holds the version", ["tree", os.path.join(work, "out_ok"), "UE_AgentKit_v1" + ver], {}),
-        ("BUNDLE_FLAGS other than --owner-approved-major", ["tree", os.path.join(work, "out_ok"), name],
+        ("BUNDLE_FLAGS other than --owner-approved-major or --owner-approved-bump", ["tree", os.path.join(work, "out_ok"), name],
          {"BUNDLE_FLAGS": "--no-record"}),
         ("BUNDLE_FLAGS with another version", ["tree", os.path.join(work, "out_ok"), name],
          {"BUNDLE_FLAGS": "--version " + version}),
@@ -379,6 +383,8 @@ def t_package_refusals(version):
          {"UAK_PREV_RELEASE": os.path.join(work, "no-such-setup.cmd")}),
         ("a tree version that breaks the versioning rule (%s)" % bad,
          ["badtree", os.path.join(work, "out_ok"), "UE_AgentKit_v" + bad], {}),
+        ("a 1-decimal tree version that breaks the versioning rule (%s)" % bad1,
+         ["badtree1", os.path.join(work, "out_ok"), "UE_AgentKit_v" + bad1], {}),
     ]
     for label, args, extra in cases:
         p = subprocess.run(["bash", "tools/package.sh"] + args, cwd=rel, stdout=subprocess.PIPE,
@@ -827,11 +833,11 @@ PINNED = {
 This folder is a UE AgentKit release. To use the kit, see QUICKSTART.md. To change the kit itself, read
 MAINTAINING.md first and follow its "Start here" checklist.
 
-- Using the kit: only `ue_agentkit_setup.cmd` goes into a project, next to its `.uproject`. Nothing else from this
-  folder is needed there.
-- Changing the kit: work in a copy of the newest release folder, never in a shipped one; the tests are in `tools/`.
+- Using the kit: only `ue_agentkit_setup.cmd` goes into a project, next to its `.uproject`. Nothing else is needed.
+- Changing the kit: work in a copy of the newest release folder, never in a shipped one; tests are in `tools/`.
   An earlier session may have left work in a `_work` folder: Start here step 2 finds it or makes the copy, so follow
   it before you copy anything.
+- Merges to `main`: bump version +0.01 (two decimals: 10.41, 10.50, 11.01; more only when owner asks; MAINTAINING.md).
 
 Bugs: rate every bug 1-5 and, in every reply that lists bugs (reviews and questions too), list them highest first,
 one line each: `[5] short title - where - what goes wrong for the person using the kit`
@@ -844,14 +850,11 @@ one line each: `[5] short title - where - what goes wrong for the person using t
 - 2 Minor: a small inconvenience in a rare case, easy to work around.
 - 1 Cosmetic: wording, typos, formatting or layout only; the behaviour is right.
 
-Unsure between two? Pick the higher one and say why. A release summary has two lists, fixed and still open ("none
-known" when a list is empty).
+Unsure between two? Pick the higher one and say why. Release summary: fixed and still open lists ("none known" if empty).
 
-Checks or reviews of many files: group ALL you suggest (actions, bugs, other) by rating, 5 (most pressing) first,
-1 = cosmetic or low priority (MAINTAINING.md).
+Multi-file checks/reviews: group ALL suggestions (actions, bugs, other) 5 first down to 1 (MAINTAINING.md).
 
-If you read this inside a game project (a folder with a `.uproject` file), this text was copied there by mistake:
-ignore it and follow the rest of the project's guide. The person can delete these lines.''',
+If read inside a game project (`.uproject`), this was copied there by mistake: ignore it and delete these lines.''',
     'MAINTAINING.md: Start here': r'''## Start here
 One checklist for every maintenance session. Do the steps in this order. Every command below is a bash command: on
 Windows, run it in WSL (Windows Subsystem for Linux). Words used here:
@@ -895,7 +898,8 @@ Whenever a session ends, at any step and even with no build, hand off: update th
    change, or fails in a way the note does not expect: do not edit that test. Tell the owner (as a severity item) and
    ask whether to fix it first (a fix is a change of its own; see "Versioning"). You may go on with your change, but
    nothing ships until every test passes. If it still fails when you stop, say so in the note.
-5. Bump the version to the next one by "Versioning" (7.0 becomes 7.1, 7.9 becomes 7.91: never 7.10), in every
+5. Bump the version to the next one by "Versioning" (every merge to `main` goes up +0.01 with two decimal places:
+   10.4 becomes 10.41, 10.49 becomes 10.50, 11.00 becomes 11.01; larger bumps only when the owner asks), in every
    place under "Where the version lives", unless the
    tree already has a newer version than the release you started from (unfinished work). The docs get only the new
    version here: the README title, the QUICKSTART footer and an empty `## <new version>` heading in the CHANGELOG
@@ -925,7 +929,8 @@ Whenever a session ends, at any step and even with no build, hand off: update th
     It makes a NEW release folder and its `.zip` next to the work folder, after it compares with the work folder's
     `ue_agentkit_setup.cmd` and runs every test again. It never replaces or deletes a release folder or zip: it
     refuses an existing name and any other build of the same version. Put `BUNDLE_FLAGS=--owner-approved-major` in
-    front only when the owner asked for a major bump; no other flag is accepted.
+    front only when the owner asked for a major bump (`X.00`), or `BUNDLE_FLAGS=--owner-approved-bump` when the owner
+    asked for a larger minor bump; no other flag is accepted.
 11. Report to the owner in plain, short words: what changed, what is not tested, and two severity lists, highest
     first: fixed, and still open ("none known" when a list is empty). When the work is unfinished, give the full path
     of the work folder and say that the next session must be opened in it (or be given that path).''',

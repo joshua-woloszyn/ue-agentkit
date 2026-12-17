@@ -8,6 +8,12 @@ This repository holds the published releases (`releases/`) and the development f
 
 ## Standing development rules
 
+### Version bump on every merge to `main`
+Every time anything is merged to `main`, bump the kit version up by **`+0.01`** (or more whenever the owner requests it):
+- Always write two decimal places (`10.4` → `10.41` → ... → `10.49` → `10.50` → `10.51`; `11.00` → `11.01`).
+- Keep **major bumps** (`10.xx` → `11.00`) owner-approved only (`--owner-approved-major`); without approval, `10.99` steps to `10.991`. Larger minor bumps (more than `+0.01`) require owner request (`--owner-approved-bump`).
+- Update every version location listed in [dev/MAINTAINING.md](dev/MAINTAINING.md) (`Where the version lives`) and rebuild `releases/` when shipping.
+
 ### Large file group checks and reviews (1–5 rating)
 For all large file group checks or reviews, any suggested actions, bug reports, or other suggestions made by the agent MUST be grouped in a **1–5 rating** where **5** is the most intense suggestion/bug/highest priority and **1** is cosmetic/low priority:
 - Group by rating, **5 first** down to **1** (omit empty ratings).

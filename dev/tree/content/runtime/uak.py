@@ -93,7 +93,7 @@ except ImportError:  # pragma: no cover
     def _html_unescape(s):
         return s
 
-UAK_VERSION = "10.4"
+UAK_VERSION = "10.41"
 # The newest Unreal Engine this kit was checked against (the same value as CHECKED_ENGINE in setup's
 # agentkit/__init__.py). On a newer engine everything still runs, but what the kit says about the editor link (how its
 # MCP server starts, tool names, Python) describes this version: `uak doctor` and setup say so.
@@ -6042,7 +6042,8 @@ def _doctor_kit(checks, p):
         if a == "qwen":
             qraw = ""
             try:
-                qraw = read_text(os.path.join(p.workspace, ".qwen", "settings.json"))
+                qws = os.path.normpath(os.path.join(p.dir, str(cfg_get(p.config, "workspace") or ".")))
+                qraw = read_text(os.path.join(qws, ".qwen", "settings.json"))
             except (OSError, IOError):
                 pass
             if qraw and "exec sh " not in qraw and "sh \"" not in qraw:

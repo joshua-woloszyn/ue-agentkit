@@ -6089,6 +6089,13 @@ def t_major_version():
           "7.991 < 10.0 (matching projects.version_tuple and bundle.py's 6.91 decimal rule)",
           tuples == sorted(tuples) and len(set(tuples)) == len(tuples) and
           [t[:2] for t in tuples] == [kit_tuple(v) for v in KIT_VERSIONS], tuples)
+    two_dec = ("10.4", "10.41", "10.49", "10.50", "10.51", "10.99", "10.991", "11.00", "11.01", "11.09", "11.10")
+    two_tuples = [kit_state.version_tuple(v) for v in two_dec]
+    check("M-2 setup orders two-decimal +0.01 versions cleanly: 10.4 < 10.41 < 10.49 < 10.50 < 10.99 < 10.991 < "
+          "11.00 < 11.01 < 11.09 < 11.10",
+          two_tuples == sorted(two_tuples) and len(set(two_tuples)) == len(two_tuples) and
+          kit_state.version_tuple("10.4") == kit_state.version_tuple("10.40") and
+          kit_state.version_tuple("10.5") == kit_state.version_tuple("10.50"), two_tuples)
     # the guard itself for every pair of those versions: a setup file of kit `mine_v` on a project of kit `theirs`
     wrong, tree_version = [], kit_state.VERSION
 
@@ -6118,7 +6125,7 @@ def t_major_version():
     proj2, env2 = new_project("mv_guard")
     rc, out = setup(proj2, env2, NATIVE)
     wrong = []
-    for v in KIT_VERSIONS + (version, "%d.%s1" % (mine[0], mine[1]), "%d.0" % (mine[0] + 1)):
+    for v in KIT_VERSIONS + (version, "%d.%s1" % (mine[0], mine[1]), "%d.00" % (mine[0] + 1)):
         generated_by(proj2, v)
         before = files_of(proj2, skip=())
         rc2, out2 = setup(proj2, env2, ["--yes"])
@@ -6140,42 +6147,76 @@ def t_major_version():
         shutil.copy(os.path.join(HERE, f), tools)
     released = os.path.join(tools, "released.txt")
     bundler = load("bundle_under_test_60", os.path.join(tools, "bundle.py"))
-    # 6.91: the owner's rule: a version is read as a decimal number, so after 6.9 comes 6.91 (never 6.10, which reads
-    # as 6.1), then 6.92 ... 6.99, 6.991; a released.txt of 6.10 (the build renamed 6.91) is read as 6.91
-    steps = (("5.8", "5.8", False, "ok"), ("6.8", "6.9", False, "ok"), ("5.8", "5.10", False, "no"),
-             ("5.8", "6.0", False, "major"), ("5.8", "6.0", True, "ok"), ("5.8", "6.1", True, "no"),
-             ("5.8", "10.0", True, "no"), ("6.9", "6.10", False, "no"), ("6.9", "6.91", False, "ok"),
-             ("6.9", "6.92", False, "no"), ("6.9", "6.09", False, "no"), ("6.91", "6.92", False, "ok"),
-             ("6.98", "6.99", False, "ok"), ("6.99", "6.991", False, "ok"), ("6.99", "6.100", False, "no"),
-             ("6.10", "6.91", False, "ok"), ("6.10", "6.11", False, "no"), ("6.10", "6.92", False, "ok"),
-             ("6.9", "7.0", False, "major"), ("6.91", "7.0", True, "ok"),
-             ("6.0", "6.1", False, "ok"), ("6.0", "6.0", False, "ok"), ("6.0", "5.8", False, "no"),
-             ("6.0", "7.0", False, "major"), ("6.0", "10.0", True, "no"), ("9.9", "9.10", False, "no"),
-             ("9.9", "9.91", False, "ok"), ("9.9", "10.0", False, "major"), ("9.9", "10.0", True, "ok"),
-             ("10.0", "10.1", False, "ok"), ("10.0", "11.0", True, "ok"), ("10.0", "6.1", False, "no"))
+    # 10.41: the owner's standing rule: every merge to main goes up +0.01 with two decimal places (10.4 -> 10.41,
+    # 10.49 -> 10.50 -> 10.51, 10.99 -> 10.991 without a major bump; 11.00 -> 11.01). Larger minor bumps need
+    # --owner-approved-bump; major bumps (X.00) need --owner-approved-major; released.txt of 6.10 reads as 6.91.
+    steps = (
+        ("5.8", "5.8", False, False, "ok"),
+        ("10.4", "10.4", False, False, "ok"),
+        ("10.4", "10.41", False, False, "ok"),
+        ("10.4", "10.5", False, False, "no"),
+        ("10.4", "10.40", False, True, "no"),
+        ("10.4", "10.50", False, False, "bump"),
+        ("10.4", "10.50", False, True, "ok"),
+        ("10.41", "10.41", False, False, "ok"),
+        ("10.41", "10.42", False, False, "ok"),
+        ("10.41", "10.420", False, False, "no"),
+        ("10.41", "10.40", False, False, "no"),
+        ("10.41", "10.50", False, False, "bump"),
+        ("10.41", "10.50", False, True, "ok"),
+        ("10.49", "10.50", False, False, "ok"),
+        ("10.50", "10.51", False, False, "ok"),
+        ("10.98", "10.99", False, False, "ok"),
+        ("10.99", "10.991", False, False, "ok"),
+        ("10.991", "10.992", False, False, "ok"),
+        ("10.99", "10.100", False, False, "no"),
+        ("10.99", "11.00", False, False, "major"),
+        ("10.99", "11.00", True, False, "ok"),
+        ("10.99", "11.0", True, False, "no"),
+        ("11.00", "11.01", False, False, "ok"),
+        ("11.09", "11.10", False, False, "ok"),
+        ("10.41", "11.00", False, False, "major"),
+        ("10.41", "11.00", True, False, "ok"),
+        ("10.41", "11.01", True, True, "no"),
+        ("10.41", "12.00", True, False, "no"),
+        ("6.10", "6.91", False, False, "ok"),
+        ("6.10", "6.92", False, False, "ok"),
+        ("6.9", "6.91", False, False, "ok"),
+        ("7.0", "7.01", False, False, "ok"),
+    )
     wrong = []
-    for was, new, owner, expect in steps:
+    for was, new, owner_major, owner_bump, expect in steps:
         write(released, was + "\n")
         try:
-            bundler.check_version_step(new, owner)
+            bundler.check_version_step(new, owner_major, owner_bump)
             got = "ok"
         except SystemExit as e:
-            got = "major" if "is a MAJOR version bump" in str(e) and "--owner-approved-major" in str(e) else "no"
+            msg = str(e)
+            if "is a MAJOR version bump" in msg and "--owner-approved-major" in msg:
+                got = "major"
+            elif "--owner-approved-bump" in msg and "skips ahead" in msg:
+                got = "bump"
+            else:
+                got = "no"
         if got != expect:
-            wrong.append((was, new, owner, got, expect))
-    nexts = dict((v, bundler.next_version(v)) for v in ("6.8", "6.9", "6.91", "6.99", "6.991", "7.0", "6.10"))
-    check("M-3 the bundler's version step follows the versioning rule: the released version again or the next one "
-          "passes (6.91 after 6.9, 6.991 after 6.99), never a version that ends in 0 after the point (6.10 reads as "
-          "6.1) or starts with 0 there; X.0 after any (X-1).y is the major step and needs the owner's flag; a "
-          "released.txt of 6.10 counts as 6.91; everything else is refused (%d cases)" % len(steps),
-          not wrong and nexts == {"6.8": "6.9", "6.9": "6.91", "6.91": "6.92", "6.99": "6.991", "6.991": "6.992",
-                                  "7.0": "7.1", "6.10": "6.92"}, (wrong, nexts))
+            wrong.append((was, new, owner_major, owner_bump, got, expect))
+    nexts = dict((v, bundler.next_version(v)) for v in (
+        "6.8", "6.9", "6.91", "6.99", "6.991", "7.0", "6.10", "10.4", "10.49", "10.50", "11.00", "11.09"))
+    check("M-3 the bundler's version step follows the +0.01 two-decimal rule: rebuilds and +0.01 steps pass (10.4 -> "
+          "10.41, 10.49 -> 10.50, 10.99 -> 10.991, 11.00 -> 11.01); larger minor bumps need --owner-approved-bump; "
+          "X.00 major bumps need --owner-approved-major; 1-decimal/3-decimal non-.991+ and downgrades are refused "
+          "(%d cases)" % len(steps),
+          not wrong and nexts == {
+              "6.8": "6.81", "6.9": "6.91", "6.91": "6.92", "6.99": "6.991", "6.991": "6.992",
+              "7.0": "7.01", "6.10": "6.92", "10.4": "10.41", "10.49": "10.50", "10.50": "10.51",
+              "11.00": "11.01", "11.09": "11.10"}, (wrong, nexts))
     # the tree's own step from the release before it, as a real (recorded) build in that copy
-    # the version before this tree's, by the versioning rule (6.91 follows 6.9, 6.92 follows 6.91, 6.9 follows 6.8)
     minor_text = version.split(".")[1]
     if not mine[1]:
-        before_v = "%d.8" % (mine[0] - 1)
-    elif len(minor_text) > 1 and minor_text.endswith("1") and minor_text[-2] == "9":
+        before_v = "%d.99" % (mine[0] - 1)
+    elif len(minor_text) == 2:
+        before_v = "%d.%02d" % (mine[0], int(minor_text) - 1)
+    elif len(minor_text) > 2 and minor_text.endswith("1") and minor_text[-2] == "9":
         before_v = "%d.%s" % (mine[0], minor_text[:-1])
     else:
         before_v = "%d.%s%d" % (mine[0], minor_text[:-1], int(minor_text[-1]) - 1)
@@ -6184,7 +6225,7 @@ def t_major_version():
     plain = subprocess.run([sys.executable, "-I", os.path.join(tools, "bundle.py"), SRC, built], cwd=WORK,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     plain_out = plain.stdout.decode("utf-8", "replace")
-    if mine[1] == 0:        # this tree is a major step: refused without the owner's flag, built with it
+    if not mine[1]:        # this tree is a major step: refused without the owner's flag, built with it
         refused = plain.returncode != 0 and not os.path.exists(built) and read(released).strip() == before_v and \
             "%s -> %s is a MAJOR version bump" % (before_v, version) in plain_out
         flagged = subprocess.run([sys.executable, "-I", os.path.join(tools, "bundle.py"), SRC, built,

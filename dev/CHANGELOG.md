@@ -1,6 +1,34 @@
 # UE AgentKit changelog
 
-Versioning rule (see `MAINTAINING.md`): a version is read as a decimal number and every shipped change gets the next one: 7.0, 7.1 ... 7.9, 7.91, 7.92 ... 7.99, 7.991. A version never ends in 0 after the point (7.10 would read as 7.1), except X.0 for a new major version. A major bump is the owner's decision, suggested by an agent at most, and the bundler refuses it without `--owner-approved-major`.
+Versioning rule (see `MAINTAINING.md`): every merge to `main` bumps the version by `+0.01` with two decimal places (`10.4` -> `10.41` -> ... -> `10.49` -> `10.50` -> `10.51`; `11.00` -> `11.01`), or more when the owner asks. Versions are ordered as decimal numbers. Larger minor bumps need `--owner-approved-bump` and major bumps (`X.00`) need `--owner-approved-major` (without approval, `X.99` steps to `X.991`).
+
+## 10.41
+
+Merges the full `dev/` audit pass (fixing every rating 5, 4, and 3 issue across runtime, setup, plugins, installer, tools, and docs), adds the Perforce submission description formatting rule, and adopts the standing `+0.01` per-merge two-decimal versioning rule.
+
+What generated projects get that differs from 10.4: updated `AgentKit/tools/uak.py` and `overlay.py` (hook hardening, `uak backup --restore` label fix, clean Perforce changelist descriptions, project-rules session-start summary), updated rules/roles/skills (Perforce submission description format, Live Coding and `AgentKitGraph` accuracy, Kit Doctor/Director project-rules awareness, report scratch path), updated `AgentKitBridge` and `AgentKitGraph` plugin sources, and 10.41 version strings. What an existing project must do: click "Update AgentKit to 10.41" in the app (or run the new setup file once). Projects with the opt-in `AgentKitGraph` C++ plugin should close the editor and run `uak build` then `uak graph-selftest` once after updating.
+
+### Added
+- **Perforce submission description format:** `AgentKit/rules/vcs-perforce.md`, `AgentKit/roles/director.md`, `AgentKit/skills/uak-task/SKILL.md`, and `AGENTS.md` now define a plain, team-facing changelist description layout (brief summary line, indented `What:` bullets, indented `How verified:` bullets, ASCII `- ` dashes, no mention of AI/agents/AgentKit/roles/user). `uak cl` no longer appends AgentKit boilerplate to new changelist descriptions.
+- **Standing `+0.01` merge-to-`main` versioning rule:** every merge to `main` bumps the version by `+0.01` with two decimal places (`10.41`, `10.50`, `11.00`, `11.01`), enforced in `tools/bundle.py` and `tools/package.sh` (with `--owner-approved-bump` for larger minor bumps and `--owner-approved-major` for `X.00` major bumps), and documented in root `AGENTS.md`, `.agents/rules/development-rules.md`, `dev/AGENTS.md`, `dev/MAINTAINING.md`, and `docs/CONTRIBUTING.md`.
+- **Developer documentation & repository hygiene:** added root `.gitignore`, root `AGENTS.md` / `CLAUDE.md`, `docs/ARCHITECTURE.md`, `docs/CONTRIBUTING.md`, `dev/HISTORY.md` (archiving 5.x–10.3 maintainer notes), and `libegl1` in `.agents/environment.json`.
+
+### Fixed
+- [5] Running tests in a fresh git checkout failed and wrote temporary files into `.git` (`dev/tools/testpaths.py` now defaults its scratch folder outside any enclosing `.git` repo) (severity 5).
+- [4] Agents could overwrite setup launchers (`AgentKit/agentkit`, `agentkit.cmd`, `ue_agentkit_setup.cmd`) without asking; `uak.py` now denies edit and shell writes to setup launchers (severity 4).
+- [4] Fresh CLI-only setups without an existing app folder left default rules unsealed so hand edits immediately loosened checks; `cli.py` (`seal_new_rules`) now creates `app_home()` and seals rules on every OS (severity 4).
+- [4] Goose plugin hook configs, `~/.qwen`/`~/.factory`/`~/.config/goose`, `apply_patch` `Move to`, and `ue_graph_compile(save=true)` had hook policy gaps; all are now guarded in `uak.py` (severity 4).
+- [4] Windows installer (`installer.nsi`) deleted `runtime` and `app` in any chosen folder; deletions are now guarded on AgentKit-owned markers, and `launcher.c` bounds-checks paths and command lengths; `build_installer.sh` avoids C octal errors on leading-zero two-decimal minor versions (severity 4).
+- [4] `run_setup.sh` and `package.sh` allowed outputs inside a git checkout and skipped previous-release checks in `dev/`; both refuse `.git` targets and fall back to `../releases/ue_agentkit_setup.cmd` (severity 4).
+- [3] A typo in `--agents` silently dropped agents and hooks; explicit unknown agent IDs now abort with an error while stale saved IDs still warn and filter (`cli.py`) (severity 3).
+- [3] `state.version_tuple` compared integer tuples instead of decimal ordering; aligned with decimal ordering across setup, app, and updater (`state.py`) (severity 3).
+- [3] Hook detection missed `f="..."` lines, Codex `commandWindows`, Qwen `disableAllHooks`, and Goose `disabledPlugins`, and `uak doctor` crashed on Qwen Code projects when reading `.qwen/settings.json` (`writer.py`, `generate.py`, `uak.py`) (severity 3).
+- [3] `loads_jsonc` could strip commas inside string literals, `AgentKitBridge` had coercion/UTF-16/line-cap issues, and `AgentKitGraphLibrary` mutated graphs before full validation (`util.py`, `agentkit_bridge`, `AgentKitGraphLibrary.cpp`) (severity 3).
+- [3] `uak backup --restore` showed "Saving a backup copy" in status/overlay; session-start and agent texts ignored per-project rule switches, claimed Live Coding worked without an editor link, omitted `AgentKitGraph`, and pointed `/report` at the system temp folder (`uak.py`, `overlay.py`, rules/roles/skills) (severity 3).
+- [3] Full test run from a path with spaces omitted `art/` and `installer/` (`run_tests.sh`), test fixtures contained non-placeholder workspace names (`test_60.py`, `fakep4_state.py`), and `QUICKSTART.md` / `README.md` / `OPEN_BUGS.md` / `MAINTAINING.md` had stale or buried sections (severity 3).
+
+### Still open
+See `OPEN_BUGS.md`.
 
 ## 10.4
 

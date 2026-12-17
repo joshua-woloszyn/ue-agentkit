@@ -18,7 +18,7 @@
 #     TREE, or the docs folder (real paths are compared: relative paths, trailing slashes and links make no
 #     difference);
 #   - when the previous release is not known (see UAK_PREV_RELEASE), BUNDLE_FLAGS holds anything but
-#     --owner-approved-major, or UAK_ONLY_TESTS is set (a release runs every test).
+#     --owner-approved-major or --owner-approved-bump, or UAK_ONLY_TESTS is set (a release runs every test).
 # Optional environment variables:
 #   UAK_DOCS          the folder holding the release docs to ship (README.md, CHANGELOG.md, QUICKSTART.md,
 #                     NOTES_RESOLVED.md, AGENTS.md, CLAUDE.md); default: the folder that holds tools/ (release archive)
@@ -27,7 +27,7 @@
 #                     before (apart from version strings and PREV_CHANGED) and that its projects update cleanly;
 #                     default in the release archive: the setup file in the folder that holds tools/, which is the
 #                     previous release until you ship. Packaging refuses when it is not set or the file does not exist.
-#   BUNDLE_FLAGS      only --owner-approved-major, and only when the owner asked for a major bump
+#   BUNDLE_FLAGS      only --owner-approved-major (X.00) or --owner-approved-bump (larger minor bump), when owner asked
 #   and every variable tools/run_tests.sh reads (UAK_OLD_RELEASES, UAK_REAL_PACKAGES, ...).
 #
 # Steps: the refusals above; run every test (tools/run_tests.sh TREE); build the setup file for real (this is the only
@@ -53,11 +53,11 @@ refuse() { echo "package: REFUSED: $*"; echo "Nothing was built, changed or dele
 [ -d "$OUT" ] || refuse "the output folder $OUT does not exist (make it first, or use .. for the folder above your work folder)"
 VERSION=$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' "$TREE/src/agentkit/__init__.py")
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+$ ]] || refuse "the tree's VERSION ('$VERSION') is not MAJOR.MINOR"
-# the versioning rule (MAINTAINING.md, Versioning): read as a decimal number, so the part after the point never ends
-# in 0 (6.10 reads as 6.1) or starts with 0, apart from X.0 (a new major version); after 6.9 comes 6.91
-[[ "$VERSION" =~ ^[0-9]+\.(0|[1-9]|[1-9][0-9]*[1-9])$ ]] || refuse "the tree's VERSION ('$VERSION') breaks the versioning rule: a version is read as a decimal number, so it never ends in 0 after the point (6.10 reads as 6.1) and never has a 0 right after it; after 6.9 comes 6.91, then 6.92 (MAINTAINING.md, Versioning)"
+# the versioning rule (MAINTAINING.md, Versioning): two decimal places (+0.01 per merge to main: 10.41, 10.50,
+# 11.00, 11.01), or .991+ after .99 when a major bump has not been approved yet
+[[ "$VERSION" =~ ^[0-9]+\.([0-9]{2}|99+[1-9])$ ]] || refuse "the tree's VERSION ('$VERSION') breaks the versioning rule: use two decimal places (e.g. 10.41, 10.50, 11.00; after X.99 comes X.991 without a major bump) (MAINTAINING.md, Versioning)"
 [ "$NAME" = "UE_AgentKit_v$VERSION" ] || refuse "NAME must be exactly UE_AgentKit_v$VERSION, the tree's version (got '$NAME')"
-case "${BUNDLE_FLAGS:-}" in ""|--owner-approved-major) ;; *) refuse "BUNDLE_FLAGS may only be --owner-approved-major (got '$BUNDLE_FLAGS'): a release is always a real, recorded build" ;; esac
+case "${BUNDLE_FLAGS:-}" in ""|--owner-approved-major|--owner-approved-bump) ;; *) refuse "BUNDLE_FLAGS may only be --owner-approved-major or --owner-approved-bump (got '$BUNDLE_FLAGS'): a release is always a real, recorded build" ;; esac
 [ -z "${UAK_ONLY_TESTS:-}" ] || refuse "UAK_ONLY_TESTS is set: a release runs every test (unset it)"
 [ -z "${UAK_60_ONLY:-}" ] || refuse "UAK_60_ONLY is set: a release runs every test (unset it)"
 # 9.0: a release ships the Windows installer of the UE AgentKit app (tools/build_installer.sh): its tools must be here

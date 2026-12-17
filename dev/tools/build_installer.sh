@@ -98,14 +98,15 @@ python3 -I -X utf8 "$SETUP" --extract "$STAGE/kit" > /dev/null || refuse "$SETUP
 echo "== the icon and UE AgentKit.exe"
 python3 -I "$HERE/installer/make_icon.py" "$STAGE/kit/content/runtime/overlay.py" "$PAY/app.ico" || refuse "the icon could not be made"
 cp "$HERE/installer/launcher.c" "$HERE/installer/launcher.rc" "$STAGE/build/" && cp "$PAY/app.ico" "$STAGE/build/"
-printf '#define UAK_VER_COMMA %s,%s,0,0\n#define UAK_VER_TEXT "%s"\n' "$MAJOR" "$MINOR" "$VERSION" > "$STAGE/build/version.h"
+MINOR_NUM=$((10#$MINOR))
+printf '#define UAK_VER_COMMA %s,%s,0,0\n#define UAK_VER_TEXT "%s"\n' "$MAJOR" "$MINOR_NUM" "$VERSION" > "$STAGE/build/version.h"
 (cd "$STAGE/build" && x86_64-w64-mingw32-windres launcher.rc -O coff -o launcher_res.o &&
   x86_64-w64-mingw32-gcc -municode -mwindows -O2 -s -Wall -o "UE AgentKit.exe" launcher.c launcher_res.o -luser32 -lkernel32) ||
   refuse "UE AgentKit.exe could not be built"
 cp "$STAGE/build/UE AgentKit.exe" "$PAY/" || exit 1
 
 echo "== the installer"
-makensis -V2 -DVERSION="$VERSION" -DSTAGE="$PAY" -DOUTFILE="$OUT" "$HERE/installer/installer.nsi" ||
+makensis -V2 -DVERSION="$VERSION" -DVI_VERSION="${MAJOR}.${MINOR_NUM}.0.0" -DSTAGE="$PAY" -DOUTFILE="$OUT" "$HERE/installer/installer.nsi" ||
   refuse "makensis failed"
 [ -s "$OUT" ] || refuse "makensis wrote no installer"
 DONE=1

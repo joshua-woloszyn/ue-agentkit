@@ -29,7 +29,10 @@ OutFile "${OUTFILE}"
 InstallDir "$LOCALAPPDATA\Programs\${APP}"
 InstallDirRegKey HKCU "${UNINST_KEY}" "InstallLocation"
 BrandingText "${APP} ${VERSION}"
-VIProductVersion "${VERSION}.0.0"
+!ifndef VI_VERSION
+  !define VI_VERSION "${VERSION}.0.0"
+!endif
+VIProductVersion "${VI_VERSION}"
 VIAddVersionKey "ProductName" "${APP}"
 VIAddVersionKey "FileDescription" "${APP} ${VERSION} installer"
 VIAddVersionKey "FileVersion" "${VERSION}"
