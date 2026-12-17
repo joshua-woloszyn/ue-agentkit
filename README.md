@@ -2,13 +2,13 @@
 
 Unreal Engine ready structure, rules, hooks and more for AI coding agents, and an agent overview window for task tracking.
 
-**Current version: 10.3**
+**Current version: 10.4**
 
 ## Install
 
 **Windows**
 
-1. Download [`UE_AgentKit_Setup_10.3.exe`](https://github.com/joshua-woloszyn/ue-agentkit-/raw/main/releases/UE_AgentKit_Setup_10.3.exe).
+1. Download [`UE_AgentKit_Setup_10.4.exe`](https://github.com/joshua-woloszyn/ue-agentkit/raw/main/releases/UE_AgentKit_Setup_10.4.exe).
 2. Run it. If Windows says "Windows protected your PC", click **More info**, then **Run anyway**.
 3. Open **UE AgentKit**, pick your Unreal project, and click **Set up AgentKit**.
 
@@ -16,13 +16,15 @@ The app installs for your user only and brings its own Python.
 
 **macOS / Linux (or without the app)**
 
-1. Download [`ue_agentkit_setup.cmd`](https://github.com/joshua-woloszyn/ue-agentkit-/raw/main/releases/ue_agentkit_setup.cmd).
+1. Download [`ue_agentkit_setup.cmd`](https://github.com/joshua-woloszyn/ue-agentkit/raw/main/releases/ue_agentkit_setup.cmd).
 2. Put it next to your `.uproject` file.
 3. Run `python3 ue_agentkit_setup.cmd`.
 
 ## Updates
 
 The app checks this repository for a newer version each time it starts (or click **...** > **Check for updates**). When one is ready, the home screen shows **Update now**, which downloads and installs it. Your projects are only updated when you click **Update AgentKit to ...** on them.
+
+If your app is 10.3 or older: it still looks for updates at this repository's old address and finds nothing. Install the newest version by hand once (step 1 above); from 10.4 on the app updates itself again.
 
 ## What is in `releases/`
 
