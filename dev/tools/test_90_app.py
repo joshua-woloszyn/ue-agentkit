@@ -501,7 +501,7 @@ def t_uak_route():
     start = text.split("if overlay_on(p):           # 6.3: the overlay window comes with every session", 1)[-1][:700]
     check("P90-8b an agent's session start asks the app for its project's tab every time (opened, or brought to the "
           "front with the window: the owner's choice); without the app the project's window starts when it is not open",
-          "app_open(p, focus=True, auto=True)" in start and
+          "app_open(p, focus=True, auto=True" in start and
           start.index("app_command()") < start.index("overlay_launch(p)") and
           "elif not overlay_running(p):" in start, start[:300])
     os.environ["UAK_APP_HOME"] = home
@@ -2205,10 +2205,254 @@ def t_1043_multitab_home_layout():
         xproc.kill()
 
 
+PROBE_1045 = r'''
+import json, os, sys, time
+sys.path.insert(0, os.path.join(sys.argv[1], "src"))
+apphome, docs = sys.argv[2], sys.argv[3]
+os.environ["UAK_APP_HOME"] = apphome
+import tkinter as tk
+import tkinter.font as tkfont
+from agentkit import app as appmod, projects
+
+def pump(root, secs=0.4):
+    end = time.time() + secs
+    while time.time() < end:
+        try:
+            root.update()
+        except tk.TclError:
+            break
+        time.sleep(0.02)
+
+def write_act(proj_dir, events):
+    path = os.path.join(proj_dir, "AgentKit", ".local", "activity.jsonl")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        for ev in events:
+            fh.write(json.dumps(ev) + "\n")
+
+def make_app(open_first=None):
+    root = tk.Tk()
+    root.geometry("920x640+40+40")
+    ovmod = appmod.load_overlay(apphome)
+    A = appmod.App(root, tk, tkfont, ovmod, apphome, projects.load_settings(apphome), ["x"], None,
+                   open_first=open_first)
+    pump(root, 1.3)
+    return root, A
+
+out = {}
+now = time.time()
+alpha_dir = os.path.join(docs, "Alpha")
+
+# Case 1: Session A asking a question (waiting) + Session B started after A and actively running.
+# User had only 1 tab open (pinned to waiting sA) when closing the app window -> reopen opens BOTH live tabs,
+# focuses actively running sB immediately, shows task-name labels, keeps sB dot "work" (blue) & sA dot "wait" (amber),
+# suppresses duplicate waiting banner on sB, and companion_tabs puts sB first.
+write_act(alpha_dir, [
+    {"ts": now - 40, "session": "sA", "kind": "prompt", "what": "Fix door key"},
+    {"ts": now - 35, "session": "sA", "kind": "wait", "what": "Asking you a question", "detail": "Which key?"},
+    {"ts": now - 20, "session": "sB", "kind": "prompt", "what": "Build shader"},
+    {"ts": now - 10, "session": "sB", "kind": "edit", "what": "Editing Shader.cpp", "files": ["Source/Shader.cpp"]},
+])
+projects.save_settings(apphome, {
+    "open": [alpha_dir],
+    "open_tabs": [{"dir": alpha_dir, "session": "sA"}],
+    "active_tab": 0,
+})
+r1, A1 = make_app()
+by1 = dict((p.name, p) for p in A1.projects)
+tabs1 = A1.tabs_of(by1["Alpha"])
+t1_info = [(t.session, t.display_name(), t.state, bool(t.waiting)) for t in tabs1]
+cur1_sid = A1.current.session if A1.current else None
+comp1_front = A1.companion_tabs()[0][1].front().session if A1.companion_tabs() else None
+A1.quit()
+saved_after_1 = projects.load_settings(apphome)
+out["case1_wait_run_reopen"] = [t1_info, cur1_sid, comp1_front,
+                                [x.get("session") for x in (saved_after_1.get("open_tabs") or [])]]
+
+# Case 2: Session A asked a question AND IS NOW STOPPED (stop) + Session B is currently running.
+# Even if saved settings had 1 tab pinned to stopped sA (and auto_open is False!), reopening automatically switches
+# that finished tab to running sB and focuses it immediately.
+write_act(alpha_dir, [
+    {"ts": now - 40, "session": "sA", "kind": "prompt", "what": "Fix door key"},
+    {"ts": now - 35, "session": "sA", "kind": "wait", "what": "Asking you a question", "detail": "Which key?"},
+    {"ts": now - 30, "session": "sA", "kind": "stop"},
+    {"ts": now - 20, "session": "sB", "kind": "prompt", "what": "Build shader"},
+    {"ts": now - 10, "session": "sB", "kind": "edit", "what": "Editing Shader.cpp", "files": ["Source/Shader.cpp"]},
+])
+projects.save_settings(apphome, {
+    "auto_open": False,
+    "open": [alpha_dir],
+    "open_tabs": [{"dir": alpha_dir, "session": "sA"}],
+    "active_tab": 0,
+})
+r2, A2 = make_app()
+by2 = dict((p.name, p) for p in A2.projects)
+tabs2 = A2.tabs_of(by2["Alpha"])
+out["case2_stopped_run_reopen"] = [
+    [(t.session, t.state) for t in tabs2],
+    A2.current.session if A2.current else None,
+]
+A2.quit()
+
+# Case 3: Close ALL tabs of Alpha (dismissed), click Open overlay from Home -> clears dismissals, opens both live
+# sessions (sA waiting + sB running) and focuses running sB. Close sA while auto_open=False -> sB's dot stays "work"
+# while sB.waiting becomes True, clicking banner (focus_session) reopens sA, and closing sA + clicking '+' opens sA!
+write_act(alpha_dir, [
+    {"ts": now - 40, "session": "sA", "kind": "prompt", "what": "Fix door key"},
+    {"ts": now - 35, "session": "sA", "kind": "wait", "what": "Asking you a question", "detail": "Which key?"},
+    {"ts": now - 20, "session": "sB", "kind": "prompt", "what": "Build shader"},
+    {"ts": now - 10, "session": "sB", "kind": "edit", "what": "Editing Shader.cpp", "files": ["Source/Shader.cpp"]},
+])
+projects.save_settings(apphome, {"auto_open": False, "open": []})
+r3, A3 = make_app()
+by3 = dict((p.name, p) for p in A3.projects)
+A3.selected = by3["Alpha"]
+A3.do_open_overlay()
+pump(r3, 0.4)
+reopened_sids = [t.session for t in A3.tabs_of(by3["Alpha"])]
+reopened_cur = A3.current.session if A3.current else None
+# Close both tabs -> both added to dismissed_sessions
+for t in list(A3.tabs_of(by3["Alpha"])):
+    A3.close_tab(t)
+pump(r3, 0.2)
+# Click Open overlay again -> clears dismissals, reopens both live tabs and focuses running sB
+A3.selected = by3["Alpha"]
+A3.do_open_overlay()
+pump(r3, 0.4)
+after_close_all_sids = [t.session for t in A3.tabs_of(by3["Alpha"])]
+after_close_all_cur = A3.current.session if A3.current else None
+# Close waiting sA tab only -> sB tab stays blue ("work"), sB.waiting becomes True
+tab_sa = next(t for t in A3.tabs_of(by3["Alpha"]) if t.session == "sA")
+tab_sb = next(t for t in A3.tabs_of(by3["Alpha"]) if t.session == "sB")
+A3.close_tab(tab_sa)
+pump(r3, 0.4)
+sb_state_unshown, _ = tab_sb.status()
+sb_waiting_unshown = bool(tab_sb.waiting)
+# Clicking '+' (new_tab=True) with auto_open=False picks unclaimed sA instead of cloning sB
+t_plus = A3.open_tab(by3["Alpha"], focus=True, new_tab=True)
+pump(r3, 0.3)
+plus_sid = t_plus.session if t_plus else None
+# Close sA again and test focus_session("sA") (what clicking the waiting banner calls)
+A3.close_tab(t_plus)
+pump(r3, 0.2)
+tab_sb.focus_session("sA")
+pump(r3, 0.3)
+banner_focus_sid = A3.current.session if A3.current else None
+A3.quit()
+out["case3_dismiss_plus_banner"] = [
+    sorted(reopened_sids), reopened_cur,
+    sorted(after_close_all_sids), after_close_all_cur,
+    sb_state_unshown, sb_waiting_unshown, plus_sid, banner_focus_sid,
+]
+
+# Case 4: Finished tab switches automatically to a new running session starting later (len(live) == 1),
+# stale/rotated saved session falls back cleanly, and session-start request with session opens/focuses that session.
+write_act(alpha_dir, [
+    {"ts": now - 20, "session": "sB", "kind": "prompt", "what": "Build shader"},
+    {"ts": now - 15, "session": "sB", "kind": "edit", "what": "Editing Shader.cpp", "files": ["Source/Shader.cpp"]},
+])
+projects.save_settings(apphome, {
+    "auto_open": True,
+    "open": [alpha_dir],
+    "open_tabs": [{"dir": alpha_dir, "session": "sMISSING"}],
+    "active_tab": 0,
+})
+r4, A4 = make_app()
+by4 = dict((p.name, p) for p in A4.projects)
+stale_recovered_sid = A4.tabs_of(by4["Alpha"])[0].effective_session()
+# Force pin to sB, then stop sB and start brand-new sC -> tab switches automatically from finished sB to running sC
+t4 = A4.tabs_of(by4["Alpha"])[0]
+t4.session = "sB"
+t4.ov.pin_session("sB")
+t4.manual_pin = False
+with open(os.path.join(alpha_dir, "AgentKit", ".local", "activity.jsonl"), "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"ts": now - 5, "session": "sB", "kind": "stop"}) + "\n")
+    fh.write(json.dumps({"ts": now - 2, "session": "sC", "kind": "prompt", "what": "New task C"}) + "\n")
+    fh.write(json.dumps({"ts": now - 1, "session": "sC", "kind": "edit", "what": "Editing C.cpp",
+                         "files": ["Source/C.cpp"]}) + "\n")
+pump(r4, 1.2)
+switched_to_sc = t4.session
+# Now while sC is live, a session-start request for sD arrives -> opens a second tab for sD and focuses sD
+projects.write_request(apphome, {"open": alpha_dir, "focus": True, "auto": True, "session": "sD"})
+pump(r4, 0.8)
+sd_tabs = [t.session for t in A4.tabs_of(by4["Alpha"])]
+sd_cur = A4.current.session if A4.current else None
+A4.quit()
+out["case4_reuse_stale_session_req"] = [stale_recovered_sid, switched_to_sc, sorted(sd_tabs), sd_cur]
+
+print(json.dumps(out))
+'''
+
+
+def t_1045_multisession_reopen():
+    """10.45: multi-session close & reopen, waiting/stopped vs running priority, task-name tab labels,
+    per-tab status dots, waiting banner suppression, dismissal reset, '+' smart session pick, and finished-tab reuse."""
+    print("\n== 10.45: multi-session close & reopen, focus priority, tab labels, and tab reuse")
+    tkpy = tk_python()
+    xvfb = shutil.which("Xvfb")
+    if os.name == "nt" or not tkpy or not xvfb:
+        testpaths.skip("test_90 P1045: needs a Python with tkinter and Xvfb")
+        return
+    setup = bundle()
+    home = os.path.join(WORK, "home1045")
+    docs = os.path.join(home, "Documents", "Unreal Projects")
+    engine = os.path.join(testpaths.FIXTURES, "UE_5.7")
+    proj = os.path.join(docs, "Alpha")
+    testpaths.copy_fixture(os.path.join(testpaths.FIXTURES, "proj_template"), proj)
+    for f in os.listdir(proj):
+        if f.endswith(".uproject"):
+            os.rename(os.path.join(proj, f), os.path.join(proj, "Alpha.uproject"))
+    subprocess.run([sys.executable, "-I", "-X", "utf8", setup, "--project", os.path.join(proj, "Alpha.uproject"),
+                    "--engine", engine, "--yes", "--agents", "claude"], cwd=proj, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=300, env=dict(os.environ, UAK_NO_APP="1"))
+    apphome = os.path.join(WORK, "apphome1045")
+    display = ":%d" % (74 + os.getpid() % 16)
+    xproc = subprocess.Popen([xvfb, display, "-screen", "0", "1400x900x24"], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(1.0)
+        probe = os.path.join(WORK, "probe_1045.py")
+        write(probe, PROBE_1045)
+        env = dict(os.environ, DISPLAY=display, HOME=home, XDG_CONFIG_HOME=os.path.join(home, ".config"),
+                   UAK_NO_UPDATE_CHECK="1", XDG_DATA_HOME=os.path.join(home, ".local", "share"), UAK_NO_APP="1")
+        p = subprocess.run([tkpy, "-I", probe, SRC, apphome, docs], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           env=env, timeout=240)
+        try:
+            r = json.loads(p.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            r = {}
+        err = p.stderr.decode("utf-8", "replace")[-1500:]
+        c1 = r.get("case1_wait_run_reopen") or [[], None, None, []]
+        by_sid = dict((row[0], row) for row in c1[0])
+        check("P1045-1 reopening the window with a waiting session (sA) and an actively running session (sB) opens "
+              "both tabs, focuses sB right away, labels tabs with task names, keeps sB's dot blue ('work') with no "
+              "duplicate waiting banner, sends sB first to companion, and persists pinned sessions on quit",
+              set(by_sid.keys()) == {"sA", "sB"} and c1[1] == "sB" and c1[2] == "sB" and
+              by_sid["sA"][1] == "Alpha \u00b7 Fix door key" and by_sid["sB"][1] == "Alpha \u00b7 Build shader" and
+              by_sid["sA"][2] == "wait" and by_sid["sB"][2] == "work" and by_sid["sB"][3] is False and
+              set(c1[3]) == {"sA", "sB"}, (c1, err))
+        c2 = r.get("case2_stopped_run_reopen") or [[], None]
+        check("P1045-2 reopening the window when saved Tab 1 was pinned to a stopped question session (sA) and sB is "
+              "actively running automatically switches Tab 1 to sB and focuses it (even with auto_open off)",
+              c2[0] == [["sB", "work"]] and c2[1] == "sB", (c2, err))
+        c3 = r.get("case3_dismiss_plus_banner") or [None] * 8
+        check("P1045-3 Open overlay clears dismissed sessions and focuses the running session; closing a waiting tab "
+              "surfaces the waiting alert on the running tab without turning its dot amber; '+' picks the unclaimed "
+              "session even with auto_open off; clicking the waiting banner opens & focuses the waiting tab",
+              c3 == [["sA", "sB"], "sB", ["sA", "sB"], "sB", "work", True, "sA", "sA"], (c3, err))
+        c4 = r.get("case4_reuse_stale_session_req") or [None] * 4
+        check("P1045-4 stale saved session pins fall back to live sessions, a finished auto-pinned tab switches "
+              "automatically to a new running session starting later, and a session-start request with session opens "
+              "and focuses a tab for that session",
+              c4 == ["sB", "sC", ["sC", "sD"], "sD"], (c4, err))
+    finally:
+        xproc.kill()
+
+
 def main():
     print("tree under test: %s" % SRC)
     for fn in (t_detect, t_files, t_uak_route, t_pipe, t_window, t_replace_retry, t_updates, t_companion,
-               t_installer, t_1043_multitab_home_layout):
+               t_installer, t_1043_multitab_home_layout, t_1045_multisession_reopen):
         try:
             fn()
         except Exception as e:  # noqa: BLE001

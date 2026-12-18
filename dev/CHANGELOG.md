@@ -2,6 +2,32 @@
 
 Versioning rule (see `MAINTAINING.md`): every merge to `main` bumps the version by `+0.01` with two decimal places (`10.4` -> `10.41` -> ... -> `10.49` -> `10.50` -> `10.51`; `11.00` -> `11.01`), or more when the owner asks. Versions are ordered as decimal numbers. Larger minor bumps need `--owner-approved-bump` and major bumps (`X.00`) need `--owner-approved-major` (without approval, `X.99` steps to `X.991`).
 
+## 10.45
+
+Fixes all multi-session close/reopen, session priority, tab reuse, waiting alert, and Antigravity question-detection bugs when running two or more agents in the same project.
+
+What generated projects get that differs from 10.44: updated `AgentKit/tools/overlay.py` (running-over-waiting priority in `Board`, stale pin fallback, tab-aware waiting banner suppression and click-to-switch, standalone Agent session menu, pinned history scoping), updated `AgentKit/tools/uak.py` (Antigravity `ask_question` and blocking `notify_user` wait detection, session ID passed in `app_open` from `session-start`, per-session `notice_line` dedup), and 10.45 version strings. Neither plugin's code changed: no rebuild is needed after this update. What an existing project must do: click "Update AgentKit to 10.45" in the app (or run the new setup file once).
+
+### Fixed
+- [5] Closing and reopening the app window dropped which session and tab you were watching - `app.py`, `projects.py` - now saves per-tab session IDs (`open_tabs`) and `active_tab`, reopens tabs for all live (running + waiting) sessions on startup, and focuses the actively running session right away (severity 5).
+- [5] Pinned tab stayed stuck on a stopped/finished session while a newer agent ran - `app.py` (`_reconcile_project_sessions`, `open_tab`) - an auto-pinned tab whose session finished or stopped now automatically switches to a new running session even when only one session is live, while keeping separate tabs whenever 2+ sessions are live at once (severity 5).
+- [5] Older waiting or stopped session beat the actively running session - `overlay.py` (`Board._best_feed`, `Board.active_sessions`), `app.py` (`_best_tab`) - actively running sessions now always outrank waiting-for-input and stopped sessions, and `active_sessions()` orders running first then waiting (severity 5).
+- [4] Closing tabs blocked the running session from reopening when opening the project again - `app.py` (`do_open_overlay`, `open_tab`, `_request`) - manually opening a project's overlay now clears prior tab dismissals, opens all live sessions, and focuses the actively running tab (severity 4).
+- [4] Antigravity `ask_question` (and blocking `notify_user`) logged as generic `"Working"` instead of waiting for your answer - `uak.py` (`describe_call`) - now mapped to `kind="wait"` so paused questions are clearly distinguished from active work (severity 4).
+- [4] Session-start auto-open dropped the session ID and focused the first/stopped tab - `uak.py` (`app_open`, `cmd_hook`), `app.py` (`_request`) - `session-start` now sends `call.session` so the app opens or reuses a tab for that exact session and focuses it, with a 30s grace window before its first activity line arrives (severity 4).
+- [4] Clicking `+` (New tab) cloned Tab 1 instead of opening another session - `app.py` (`_pick_unclaimed_session`, `open_tab`) - manual new tabs now pick an unclaimed live or recent session even when auto-open is off (severity 4).
+- [3] Running tab turned amber and flashed when another tab already showed a waiting session - `overlay.py` (`others_waiting`, `_release`), `app.py` (`Tab.status`, `Tab.open_sessions`, `Tab.focus_session`) - each tab's dot now shows strictly its own session's status; waiting banners and amber borders are suppressed when that waiting session already has its own open tab, and clicking an unshown waiting banner opens/switches to that session's tab (severity 3).
+- [3] Multi-tab labels did not distinguish tasks - `app.py` (`Tab.display_name`, `_statuses`) - multiple tabs of the same project now show short task names (`MyGame · Fix doors`, falling back to `MyGame #2` when unnamed) and resize the tab strip dynamically as task names appear (severity 3).
+- [3] Saved pinned session became a blank tab after log rotation or history clear - `overlay.py` (`Board.front`), `app.py` (`_reconcile_project_sessions`) - stale missing pins now fall back cleanly to the live/latest session without polluting `Board.feeds` (severity 3).
+- [3] Multiple tabs for one project raced on `overlay.show` and history auto-exit - `overlay.py` (`show`, `_feed`), `app.py` (`Tab.focus_best_tab`) - `overlay.show` now focuses the best active tab, and pinned tabs only exit history view on new requests in their own session (severity 3).
+- [3] Pinning a session from the menu was not saved immediately - `app.py` (`Tab.session_changed`) - now persists `open_tabs` right away and tracks manual pins so the app does not override an intentionally pinned historical session (severity 3).
+- [3] Phone companion only sent the first tab of a project - `app.py` (`companion_tabs`) - now selects the most active tab per project so a stopped Tab 1 never hides a running Tab 2 (severity 3).
+- [2] Standalone overlay hid the Agent session switcher - `overlay.py` (`_menu`) - now shown in standalone windows too, ordered running first then waiting then stopped/idle (severity 2).
+- [2] Delayed permission notice could log a duplicate wait across concurrent sessions - `uak.py` (`notice_line`) - now filters `_last_log_line` by `call.session` (severity 2).
+
+### Still open
+See `OPEN_BUGS.md`.
+
 ## 10.44
 
 Fixes the glitchy duplicate loading bar in the overlay window so there is one smooth loading bar at the top under the headline.

@@ -939,7 +939,7 @@ questions waiting for the owner, what is not tested, and ideas not done. Replace
 the history.
 
 ## Current state
-- **Work:** finished: 10.44 is released (`UE_AgentKit_v10.44`). The public repository is
+- **Work:** finished: 10.45 is released (`UE_AgentKit_v10.45`). The public repository is
   https://github.com/joshua-woloszyn/ue-agentkit (no dash at the end since 10.4): its `releases/` folder holds the
   published version (`latest.json` says which), its `dev/` folder this tree (`dev/tree/`), the tools and fixtures
   (`dev/tools/`) and the docs, laid out as a work folder. Keep `dev/` in step with every release that is published;
@@ -947,17 +947,35 @@ the history.
   was made anew for 10.4: its history holds no setup file older than 10.3 (they held the owner's PC name) and the
   owner's commits carry the GitHub no-reply address. The tree, the docs and the tests hold made-up names (`devuser`,
   `DevPC`, `Dev_Main`) where the owner's Perforce user, PC name, and workspace name stood.
-- **Version:** 10.44 (after 10.43; the next one is 10.45). Every merge to `main` bumps `+0.01` with two decimal places
-  (`10.41` -> `10.42` -> `10.43` -> `10.44` -> ... -> `10.49` -> `10.50`; `11.00` -> `11.01`). Larger minor bumps
+- **Version:** 10.45 (after 10.44; the next one is 10.46). Every merge to `main` bumps `+0.01` with two decimal places
+  (`10.41` -> `10.42` -> `10.43` -> `10.44` -> `10.45` -> ... -> `10.49` -> `10.50`; `11.00` -> `11.01`). Larger minor bumps
   require `--owner-approved-bump`, and major bumps (`X.00`) are always the owner's decision
   (`BUNDLE_FLAGS=--owner-approved-major`) with no breaking change to project updates. The kit's version is its own
   number, not an engine version: `CHECKED_ENGINE` is still 5.8.
-- **What changed in 10.44:**
-  - Fixed a closure-variable reuse bug in `overlay.py` (`Overlay._draw_body`) where the docked panel layout loop overwrote `y0` captured by the `sweep()` animation, causing a glitchy flashing bar at the top and a second glitchy bar between docked panels. Bound `ry=rule_y` by value in `sweep()` and renamed the loop coordinates to `bx0, by0, bx1, by1` so one smooth loading bar animates under the headline.
-  - Added regression test `t_1044_sweep_bar` (`H1044-1`) in `dev/tools/test_60.py`.
-  - Earlier maintainer handoff notes (releases 6.1 through 10.3) are archived in `dev/HISTORY.md`; 10.41–10.43 details are in `dev/CHANGELOG.md`.
+- **What changed in 10.45:**
+  - Fixed multi-session close/reopen, focus priority, tab reuse, waiting alerts, and Antigravity question detection across `app.py`, `projects.py`, `overlay.py`, and `uak.py`:
+    - Persists per-tab session IDs (`open_tabs`) and `active_tab`, reopens tabs for all live (running + waiting) sessions on startup/manual open, and focuses the actively running session right away.
+    - Prioritizes actively running sessions over waiting-for-input and stopped sessions in `Board._best_feed`, `Board.active_sessions`, and `App._best_tab`; auto-switches finished/idle auto-pinned tabs to new running sessions (even with 1 live session) while preserving separate tabs for 2+ concurrent live sessions and respecting manual pins and a 30s grace window for freshly started sessions.
+    - Multi-tab labels now show short task names (`MyGame · Task`, falling back to `#N` when unnamed), each tab's dot shows strictly its own session's state, duplicate waiting banners/amber borders are suppressed when the waiting session already has its own open tab (and clicking an unshown waiting banner opens/switches to that session's tab), `+` picks unclaimed live/recent sessions, `companion_tabs()` picks the most active tab per project, and standalone overlay menus include the Agent session switcher.
+    - `uak.py` recognizes Antigravity `ask_question` and blocking `notify_user` as `kind="wait"`, passes `call.session` in `app_open` from `session-start`, and scopes `notice_line` dedup per session.
+  - Added regression tests `t_1045_multisession` (`H1045-1..3`) in `dev/tools/test_60.py` and `t_1045_multisession_reopen` (`P1045-1..4`) in `dev/tools/test_90_app.py`.
+  - Earlier maintainer handoff notes (releases 6.1 through 10.3) are archived in `dev/HISTORY.md`; 10.41–10.44 details are in `dev/CHANGELOG.md`.
 - **Fixed:**
-  - [3] Glitchy duplicate loading bar in overlay - `overlay.py` (`Overlay._draw_body`) - `sweep()` captured `y0` which the panel layout loop overwrote with `boxes["files"][1]`, flashing a bar at the top on full redraws and drawing a second glitchy bar between docked panels at 30 fps (covered by `t_1044_sweep_bar` H1044-1 in `dev/tools/test_60.py`).
+  - [5] Closing and reopening the window dropped pinned sessions and active tab - `app.py`, `projects.py` - persisted `open_tabs` and `active_tab`, reopen live sessions, and focus the actively running session (`P1045-1`, `P1045-2`).
+  - [5] Pinned tab stayed stuck on a stopped session while a newer agent ran - `app.py` (`_reconcile_project_sessions`, `open_tab`) - finished/idle auto-pinned tabs now switch automatically to new running sessions (`P1045-2`, `P1045-4`).
+  - [5] Older waiting/stopped session beat the actively running session - `overlay.py` (`Board._best_feed`, `Board.active_sessions`), `app.py` (`_best_tab`) - running now outranks waiting and stopped (`H1045-1`, `P1045-1`).
+  - [4] Closing tabs blocked running sessions from reopening on Open overlay - `app.py` (`do_open_overlay`, `open_tab`) - manual open clears prior dismissals (`P1045-3`).
+  - [4] Antigravity `ask_question` and blocking `notify_user` not recognized as `wait` - `uak.py` (`describe_call`) - mapped to `kind="wait"` (`H1045-3`).
+  - [4] Session-start auto-open dropped session ID and focused Tab 1 - `uak.py` (`app_open`, `cmd_hook`), `app.py` (`_request`) - forwards `call.session` and opens/focuses that session (`H1045-3`, `P1045-4`).
+  - [4] Clicking `+` (New tab) cloned Tab 1 - `app.py` (`_pick_unclaimed_session`, `open_tab`) - picks unclaimed live/recent session (`P1045-3`).
+  - [3] Running tab turned amber/flashed when another tab already showed a waiting session - `overlay.py` (`others_waiting`, `_release`), `app.py` (`Tab.status`, `Tab.open_sessions`, `Tab.focus_session`) - per-tab dots, suppressed duplicate waiting banner/border, and click-to-switch (`H1045-2`, `P1045-1`, `P1045-3`).
+  - [3] Multi-tab labels lacked task names - `app.py` (`Tab.display_name`, `_statuses`) - shows short task names (`P1045-1`).
+  - [3] Stale saved session pin created a blank tab after log rotation/clear - `overlay.py` (`Board.front`), `app.py` (`_reconcile_project_sessions`) - falls back cleanly (`H1045-1`, `P1045-4`).
+  - [3] Multi-tabs raced on `overlay.show` and history auto-exit - `overlay.py` (`show`, `_feed`), `app.py` (`Tab.focus_best_tab`) - focuses best active tab and scopes history exit to pinned session (`H1045-2`).
+  - [3] Pinning a session from the menu was not saved immediately - `app.py` (`Tab.session_changed`) - persists immediately and tracks manual pin.
+  - [3] Phone companion sent only Tab 1 per project - `app.py` (`companion_tabs`) - picks the most active tab per project (`P1045-1`).
+  - [2] Standalone overlay hid Agent session switcher - `overlay.py` (`_menu`) - exposed in standalone mode too (`H1045-2`).
+  - [2] Delayed permission notice could duplicate `wait` across concurrent sessions - `uak.py` (`notice_line`) - scoped per session (`H1045-3`).
 - **Open bugs:** kept in their own file, `OPEN_BUGS.md` next to this one (in the tree:
   `tree/content/kit/OPEN_BUGS.md`), as a severity list. A bug that is fixed moves from there to "Fixed" above.
 - **Questions for the owner:** none open (the 6.0 report answers are archived in `dev/HISTORY.md`).

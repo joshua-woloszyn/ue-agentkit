@@ -90,12 +90,22 @@ def _write_json(path, doc):
 
 def load_settings(home):
     """The app's settings: {"folders": [added folders], "on_top", "alpha", "geometry", "view", "snap", "zoom",
-    "open": [project folders with a tab], "last": the project picked last}."""
+    "open": [project folders with a tab], "open_tabs": [{"dir", "session"}], "active_tab", "last": the project picked last}."""
     doc = _read_json(os.path.join(home, SETTINGS), {})
     folders = doc.get("folders")
     doc["folders"] = [str(f) for f in folders if isinstance(f, str) and f.strip()] if isinstance(folders, list) else []
     opened = doc.get("open")
     doc["open"] = [str(f) for f in opened if isinstance(f, str)] if isinstance(opened, list) else []
+    if "open_tabs" in doc:
+        raw_tabs = doc.get("open_tabs")
+        clean = []
+        if isinstance(raw_tabs, list):
+            for item in raw_tabs:
+                if isinstance(item, dict) and isinstance(item.get("dir"), str) and item["dir"].strip():
+                    sid = item.get("session")
+                    sid = str(sid).strip() or None if isinstance(sid, str) else None
+                    clean.append({"dir": item["dir"], "session": sid})
+        doc["open_tabs"] = clean
     return doc
 
 

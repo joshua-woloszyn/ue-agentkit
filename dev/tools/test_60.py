@@ -19214,6 +19214,202 @@ def t_1044_sweep_bar():
           (draw_ys, anim_ys[:6], steps_top, files_top))
 
 
+def t_1045_multisession():
+    """10.45: multi-session priority (running beats waiting/stopped), stale pin fallback, tab-aware waiting
+    banners & click-to-switch, standalone Agent session menu, pinned history scoping, and Antigravity
+    ask_question / session-aware hooks."""
+    import types
+    print("\n== 10.45: multi-session priority, alerts, Antigravity wait & session hooks")
+    ov = load("ov1045", os.path.join(SRC, "content", "runtime", "overlay.py"))
+    now = time.time()
+
+    # 1. Board priority: running beats waiting even if waiting has a newer prompt; active_sessions puts running first;
+    # stopped session drops from active_sessions; stale pin falls back without polluting feeds.
+    board = ov.Board(["uak-gameplay-engineer"])
+    for ev in (
+        {"ts": now - 40, "session": "sA", "kind": "prompt", "what": "Ask user about layout"},
+        {"ts": now - 35, "session": "sA", "kind": "wait", "what": "Asking you a question", "detail": "Which layout?"},
+        {"ts": now - 30, "session": "sB", "kind": "prompt", "what": "Build shader fix"},
+        {"ts": now - 25, "session": "sB", "kind": "edit", "what": "Editing Shader.cpp", "files": ["Source/Shader.cpp"]},
+    ):
+        board.add(ev)
+    acts_order = [sid for sid, _f in board.active_sessions(now=now)]
+    front_run = board.front().session
+    # Even if sA gets a newer prompt + wait AFTER sB started, actively running sB still stays in front
+    board.add({"ts": now - 20, "session": "sA", "kind": "prompt", "what": "Follow-up question"})
+    board.add({"ts": now - 18, "session": "sA", "kind": "wait", "what": "Asking you a question", "detail": "Confirm?"})
+    board.add({"ts": now - 15, "session": "sB", "kind": "read", "what": "Reading Shader.h"})
+    front_still_run = board.front().session
+    acts_still = [sid for sid, _f in board.active_sessions(now=now)]
+    # Pinning to a rotated/missing session falls back to live front without inserting a blank ghost feed
+    board.pin_session("sGONE")
+    fallback_sid = board.front().session
+    ghost_created = "sGONE" in board.feeds
+    board.pin_session(None)
+    # Once sA stops, active_sessions contains only running sB
+    board.add({"ts": now - 10, "session": "sA", "kind": "stop"})
+    acts_after_stop = [sid for sid, _f in board.active_sessions(now=now)]
+    check("H1045-1 Board prioritizes actively running sessions over waiting/stopped ones (even when waiting has a "
+          "newer prompt), lists running before waiting in active_sessions, and falls back cleanly on missing pins",
+          acts_order == ["sB", "sA"] and front_run == "sB" and front_still_run == "sB" and
+          acts_still == ["sB", "sA"] and fallback_sid == "sB" and not ghost_created and
+          acts_after_stop == ["sB"],
+          (acts_order, front_run, front_still_run, acts_still, fallback_sid, ghost_created, acts_after_stop))
+
+    # 2. Tab-aware others_waiting suppression, task:waits click routing, standalone Agent session menu, pinned history
+    b2 = ov.Board(["uak-gameplay-engineer"])
+    for ev in (
+        {"ts": now - 40, "session": "sA", "kind": "prompt", "what": "Question task"},
+        {"ts": now - 35, "session": "sA", "kind": "wait", "what": "Asking you a question", "detail": "Pick option"},
+        {"ts": now - 30, "session": "sB", "kind": "prompt", "what": "Active coding task"},
+        {"ts": now - 25, "session": "sB", "kind": "edit", "what": "Editing Code.cpp", "files": ["Source/Code.cpp"]},
+    ):
+        b2.add(ev)
+    b2.pin_session("sB")
+    w = overlay_window_71(ov, b2, w=480, h=560)
+    w.clock = now
+    w.t0 = now - 50
+    focused_sids = []
+    open_set = {"sA"}
+    w.embedded = True
+    w.host = types.SimpleNamespace(
+        pin=lambda: None, alpha=1.0, fade=False, on_top=True, toggle_fade=lambda: None,
+        open_another_tab=lambda: None, session_changed=lambda _ov, _s: None,
+        open_sessions=lambda exclude_self=False: set(open_set),
+        focus_session=lambda sid: focused_sids.append(sid),
+        tabs_width=lambda: 80, corner_width=lambda _c: 40,
+        frameless=False, body_hidden=lambda: False,
+        get_layout=lambda: ov.layout_copy(ov.DEFAULT_LAYOUT),
+        set_layout=lambda _t: None, get_layouts=lambda: {},
+        save_named_layout=lambda _n, _t: None, delete_named_layout=lambda _n: None,
+    )
+    # When sA already has its own open tab, others_waiting on sB's tab is suppressed
+    suppressed = w.others_waiting(now)
+    # When sA's tab is closed (not in open_sessions), others_waiting shows sA and clicking task:waits calls focus_session
+    open_set.clear()
+    shown_waits = [f.session for f in w.others_waiting(now)]
+    w.draw()
+    hit = next((z for z in w.zones if z[4] == "task:waits"), None)
+    if hit:
+        w.drag = ("task:waits", 0, 0, 0, 0, 0, 0, False)
+        w._release(types.SimpleNamespace(x=10, y=10, x_root=10, y_root=10))
+    # Standalone right-click menu exposes Agent session with running listed before waiting
+    menus = []
+
+    class RecMenu1045(object):
+        def __init__(self, *a, **k):
+            self.items = []
+            menus.append(self)
+
+        def add_command(self, label="", **k):
+            self.items.append(("cmd", label))
+
+        def add_cascade(self, label="", menu=None, **k):
+            self.items.append(("cascade", label, menu))
+
+        def add_separator(self):
+            pass
+
+        def tk_popup(self, *a):
+            pass
+
+        def grab_release(self):
+            pass
+
+    w.embedded = False
+    w.host = None
+    w.tk = type("Tk1045", (w.tk,), {"Menu": RecMenu1045})
+    w._menu(types.SimpleNamespace(x=10, y=10, x_root=10, y_root=10, widget=None))
+    sess_menu = next((m for parent in menus for t, lb, *r in parent.items if t == "cascade" and lb == "Agent session"
+                      for m in r[:1]), None)
+    sess_labels = [lb for t, lb, *_r in (sess_menu.items if sess_menu else []) if t == "cmd"]
+    run_idx = next((i for i, lb in enumerate(sess_labels) if "(running)" in lb), -1)
+    wait_idx = next((i for i, lb in enumerate(sess_labels) if "(waiting)" in lb), -1)
+    # Pinned tab viewing history is not kicked out by a new prompt in another session
+    b2.add({"ts": now - 5, "session": "sA", "kind": "stop"})
+    b2.add({"ts": now - 4, "session": "sA", "kind": "prompt", "what": "Earlier task A"})
+    b2.pin_session("sA")
+    w.sel = b2.feeds["sA"].history[0].key()
+    w.hist_mark = b2.last
+    w.live_requests = b2.feeds["sA"].requests
+    b2.add({"ts": now - 2, "session": "sB", "kind": "stop"})
+    b2.add({"ts": now - 1, "session": "sB", "kind": "prompt", "what": "New task in B"})
+    w._feed()
+    kept_history = w.sel is not None
+    check("H1045-2 others_waiting hides sessions open in another tab, clicking an unshown waiting banner routes to "
+          "host.focus_session, standalone menu offers Agent session (running before waiting), and another session's "
+          "prompt does not clear a pinned tab's history view",
+          suppressed == [] and shown_waits == ["sA"] and focused_sids == ["sA"] and
+          w.sel is not None and sess_menu is not None and 0 <= run_idx < wait_idx and kept_history,
+          (suppressed, shown_waits, focused_sids, sess_labels, kept_history))
+
+    # 3. uak.py: Antigravity ask_question / blocking notify_user, notice_line per-session dedup, app_open session
+    proj, _env = new_project("p1045")
+    p = uak.Project(proj)
+    os.makedirs(p.local_dir, exist_ok=True)
+    call_ask = uak.HookCall("antigravity", "pre-tool", {
+        "conversationId": "ag-sess-1",
+        "toolCall": {"name": "ask_question", "args": {"questions": [{"question": "Use dark mode?"}]}},
+    })
+    d_ask = uak.describe_call(call_ask, p)
+    call_nb = uak.HookCall("antigravity", "pre-tool", {
+        "conversationId": "ag-sess-1",
+        "toolCall": {"name": "notify_user", "args": {"BlockedOnUser": True, "Message": "Ready to review"}},
+    })
+    d_nb = uak.describe_call(call_nb, p)
+    call_nnb = uak.HookCall("antigravity", "pre-tool", {
+        "conversationId": "ag-sess-1",
+        "toolCall": {"name": "notify_user", "args": {"BlockedOnUser": False, "Message": "Progress update"}},
+    })
+    d_nnb = uak.describe_call(call_nnb, p)
+    # notice_line per-session dedup: sA waits, sB writes a line, then sA gets delayed permission_prompt -> no dup wait
+    uak.append_activity(p, {"kind": "wait", "session": "sA", "what": "Waiting for your yes"})
+    uak.append_activity(p, {"kind": "read", "session": "sB", "what": "Reading File.cpp"})
+    call_notice = uak.HookCall("claude", "activity", {
+        "session_id": "sA", "hook_event_name": "Notification",
+        "notification_type": "permission_prompt", "message": "Approve command",
+    })
+    uak.notice_line(p, call_notice)
+    act_lines = [json.loads(ln) for ln in read(uak.activity_path(p)).splitlines() if ln.strip()]
+    sa_waits = [e for e in act_lines if e.get("session") == "sA" and e.get("kind") == "wait"]
+    # app_open passes session only when provided
+    apph = os.path.join(WORK, "apph1045")
+    os.makedirs(apph, exist_ok=True)
+    exe = os.path.join(apph, "fakeapp")
+    write(exe, "x")
+    write(os.path.join(apph, "app.json"), json.dumps({"command": [exe]}))
+    old_env = (os.environ.get("UAK_APP_HOME"), os.environ.get("UAK_NO_APP"))
+    os.environ["UAK_APP_HOME"] = apph
+    os.environ.pop("UAK_NO_APP", None)
+    orig_running, orig_spawn = uak.app_running, uak.spawn_detached
+    try:
+        uak.app_running = lambda: True
+        uak.spawn_detached = lambda *a, **k: None
+        uak.app_open(p, focus=True, auto=True, session="ag-sess-1")
+        req_dir = os.path.join(apph, "requests")
+        reqs_with = [json.loads(read(os.path.join(req_dir, n))) for n in sorted(os.listdir(req_dir))]
+        for n in os.listdir(req_dir):
+            os.remove(os.path.join(req_dir, n))
+        uak.app_open(p, focus=True, auto=True)
+        reqs_without = [json.loads(read(os.path.join(req_dir, n))) for n in sorted(os.listdir(req_dir))]
+    finally:
+        uak.app_running, uak.spawn_detached = orig_running, orig_spawn
+        if old_env[0] is None:
+            os.environ.pop("UAK_APP_HOME", None)
+        else:
+            os.environ["UAK_APP_HOME"] = old_env[0]
+        if old_env[1] is not None:
+            os.environ["UAK_NO_APP"] = old_env[1]
+    check("H1045-3 Antigravity ask_question and blocking notify_user log kind=wait, notice_line deduplicates per "
+          "session across concurrent activity, and app_open forwards session when provided",
+          (d_ask or {}).get("kind") == "wait" and "Use dark mode?" in (d_ask or {}).get("detail", "") and
+          (d_nb or {}).get("kind") == "wait" and (d_nnb or {}).get("kind") != "wait" and
+          len(sa_waits) == 1 and
+          len(reqs_with) == 1 and reqs_with[0].get("session") == "ag-sess-1" and
+          len(reqs_without) == 1 and "session" not in reqs_without[0],
+          (d_ask, d_nb, d_nnb, sa_waits, reqs_with, reqs_without))
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -19253,7 +19449,7 @@ def main():
                t_83_snap_flush, t_92_taskbar_preview, t_94_crash_fixes, t_98_file_changes,
                t_99_more_hooks, t_99_hook_review, t_99_test_file, t_99_checks, t_991_revised_plan,
                t_101_patch_audit, t_102_project_rules, t_103_review_fixes, t_104_audit_fixes,
-               t_1043_overlay_and_antigravity, t_1044_sweep_bar):
+               t_1043_overlay_and_antigravity, t_1044_sweep_bar, t_1045_multisession):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

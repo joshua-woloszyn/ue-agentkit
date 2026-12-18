@@ -429,17 +429,51 @@ class Tab(object):
     reference to the project's overlay.lock while open. Multiple tabs for the same project share one lock and can each
     follow a different agent session."""
 
-    def __init__(self, app, project, session=None):
+    def __init__(self, app, project, session=None, pinned_at=None):
         self.app, self.project = app, project
         self.session = str(session).strip() if session else None
+        self.manual_pin = False
+        self.pinned_at = (0.0 if pinned_at is None and not self.session else
+                          (time.time() if pinned_at is None else float(pinned_at)))
+        self._drawn_name = ""
         self.frame = app.tk.Frame(app.body, bg=BG)
         self.ov, self.lock, self.has_lock, self.state, self.why, self.waiting = None, None, False, "idle", "", False
+
+    def effective_session(self):
+        """The session ID this tab is currently showing (pinned ID, or its Board's front session)."""
+        if self.session:
+            return self.session
+        if self.ov is not None and hasattr(self.ov.feed, "front"):
+            try:
+                sid = str(getattr(self.ov.feed.front(), "session", "") or "").strip()
+                if sid:
+                    return sid
+            except Exception:  # noqa: BLE001
+                pass
+        return None
 
     def display_name(self):
         same = self.app.tabs_of(self.project)
         if len(same) <= 1 or self not in same:
             return self.project.name
-        return "%s #%d" % (self.project.name, same.index(self) + 1)
+
+        def _hint(t):
+            if t.ov is not None and hasattr(t.ov.feed, "front"):
+                try:
+                    title = (t.ov.feed.front().title() or "").strip()
+                    if title:
+                        return self.app.ovmod.short(title, 22)
+                except Exception:  # noqa: BLE001
+                    pass
+            return ""
+
+        hint = _hint(self)
+        if not hint:
+            return "%s #%d" % (self.project.name, same.index(self) + 1)
+        label = "%s \u00b7 %s" % (self.project.name, hint)
+        if sum(1 for t in same if _hint(t) == hint) > 1:
+            label = "%s #%d" % (label, same.index(self) + 1)
+        return label
 
     # what Overlay asks of its host ------------------------------------------------------------------------------
     @property
@@ -456,6 +490,28 @@ class Tab(object):
     def focus_tab(self, ov=None):
         self.app.show_tab(self, raise_window=True)
 
+    def focus_best_tab(self):
+        best = self.app._best_tab(self.app.tabs_of(self.project)) or self
+        self.app.show_tab(best, raise_window=True)
+
+    def focus_session(self, sid):
+        sid = str(sid or "").strip()
+        if sid:
+            self.app.dismissed_sessions.get(self.project.key(), set()).discard(sid)
+            self.app.open_tab(self.project, focus=True, session=sid)
+        else:
+            self.app.show_tab(self, raise_window=True)
+
+    def open_sessions(self, exclude_self=False):
+        out = set()
+        for t in self.app.tabs_of(self.project):
+            if exclude_self and t is self:
+                continue
+            sid = t.effective_session()
+            if sid:
+                out.add(sid)
+        return out
+
     def close_tab(self, ov=None):
         self.app.close_tab(self)
 
@@ -467,8 +523,13 @@ class Tab(object):
 
     def session_changed(self, ov, sid):
         self.session = str(sid).strip() if sid else None
+        self.manual_pin = bool(getattr(ov, "manual_pin", False) and self.session)
+        self.pinned_at = time.time() if self.session else 0.0
+        if self.session:
+            self.app.dismissed_sessions.get(self.project.key(), set()).discard(self.session)
+        self.app._remember_tabs()
         self.app.titles_dirty = True
-        self.app.draw_strip()
+        self.app._layout()
 
     def get_layout(self):
         return self.app.get_layout()
@@ -594,7 +655,8 @@ class Tab(object):
             pass
 
     def status(self, now=None):
-        """The tab's state for its dot and the taskbar (overlay.status_state) and its headline block."""
+        """10.45: this tab's own session state for its dot (never overridden by another open tab's waiting) and its
+        headline block. `self.waiting` tracks unshown waiting sessions for the banner and taskbar."""
         ov = self.ov
         if ov is None:
             return "idle", {}
@@ -603,7 +665,7 @@ class Tab(object):
             v = ov.feed.view(now)
             waiting = bool(ov.others_waiting(now))
             self.waiting = waiting          # 9.4: for the taskbar button too ("another session asks")
-            return self.app.ovmod.status_state(v, waiting), v
+            return self.app.ovmod.status_state(v, False), v
         except Exception:  # noqa: BLE001
             return "idle", {}
 
@@ -743,8 +805,19 @@ class App(object):
         self._apply_window()
         self.show_home()
         self.refresh()
-        for folder in list(settings.get("open") or []):
-            self.pending.append({"open": folder, "focus": False, "quiet": True, "new_tab": True})
+        self._startup_restore = False
+        self._saved_active_tab = settings.get("active_tab")
+        saved_tabs = settings.get("open_tabs")
+        if isinstance(saved_tabs, list) and saved_tabs:
+            for item in saved_tabs:
+                if isinstance(item, dict) and item.get("dir"):
+                    self.pending.append({"open": item["dir"], "session": item.get("session"), "focus": False,
+                                         "quiet": True, "new_tab": True, "restore": True})
+                    self._startup_restore = True
+        else:
+            for folder in list(settings.get("open") or []):
+                self.pending.append({"open": folder, "focus": False, "quiet": True, "new_tab": True, "restore": True})
+                self._startup_restore = True
         if open_first:
             self.pending.append({"open": open_first, "focus": True})
         if os.name == "nt":
@@ -1398,31 +1471,112 @@ class App(object):
                 if t.session == session:
                     return t
             return None
-        return same[0]
+        return self._best_tab(same) or same[0]
 
-    def open_tab(self, project, focus=True, tries=0, new_tab=False, session=None):
+    def _tab_rank(self, tab):
+        """10.45: rank a tab so actively running beats waiting-for-input, which beats finished/idle."""
+        state, _v = tab.status()
+        prio = {"work": 4, "wait": 3, "blocked": 2, "done": 1, "idle": 0}.get(state, 0)
+        last_ts, started_ts = 0.0, 0.0
+        if tab.ov is not None and hasattr(tab.ov.feed, "front"):
+            try:
+                f = tab.ov.feed.front()
+                last_ts = float(getattr(f, "last", 0.0) or 0.0)
+                started_ts = float(getattr(f, "task_started", 0.0) or 0.0)
+            except Exception:  # noqa: BLE001
+                pass
+        return (prio, last_ts, started_ts, 1 if tab is self.current else 0)
+
+    def _best_tab(self, tabs=None):
+        pool = self.tabs if tabs is None else list(tabs)
+        if not pool:
+            return None
+        return max(pool, key=self._tab_rank)
+
+    def _pick_unclaimed_session(self, project):
+        """10.45: pick an unclaimed live (or recent) session when the user clicks '+' / 'New tab'."""
+        same = self.tabs_of(project)
+        ov = next((t.ov for t in same if t.ov is not None), None)
+        if ov is None or not hasattr(ov.feed, "active_sessions"):
+            return None
+        now = ov.now()
+        claimed = set(s for s in (t.effective_session() for t in same) if s)
+        for sid, _f in ov.feed.active_sessions(now):
+            if sid and sid not in claimed:
+                return sid
+        feeds = getattr(ov.feed, "feeds", None) or {}
+        recent = sorted((sid for sid in feeds if sid and sid not in claimed),
+                        key=lambda k: (-(feeds[k].last or 0.0), k))
+        return recent[0] if recent else None
+
+    def _is_tab_reusable(self, tab, feeds, live_set, now, now_wall):
+        """10.45: True when `tab` is an auto-pinned tab whose session has finished/stopped (safe to switch to a
+        new running session); False for live sessions, manual pins, and freshly started sessions (< 30s grace)."""
+        if tab.manual_pin or not tab.session or tab.session in live_set:
+            return False
+        if tab.session not in feeds:
+            return (now_wall - tab.pinned_at) > 30.0
+        f = feeds[tab.session]
+        if not f.finished and now - (f.last or 0.0) <= 30.0:
+            return False
+        return True
+
+    def open_tab(self, project, focus=True, tries=0, new_tab=False, session=None, restore=False,
+                 clear_dismissed=False):
         """Open a project's overlay as a tab. With new_tab=True, opens another tab for the same project so multiple
         agents can be watched side by side on separate tasks."""
+        session = str(session).strip() if session else None
+        if clear_dismissed:
+            self.dismissed_sessions.pop(project.key(), None)
         tab = None
         if not new_tab:
             if session:
                 tab = self.tab_of(project, session=session)
                 if tab is None:
-                    # Claim an existing unpinned tab of this project if one is free
-                    for cand in self.tabs_of(project):
+                    same = self.tabs_of(project)
+                    # 1) Claim an existing unpinned tab of this project if one is free
+                    for cand in same:
                         if cand.session is None:
                             tab = cand
-                            tab.session = session
-                            if tab.ov is not None:
-                                tab.ov.pin_session(session)
                             break
+                    # 2) 10.45: Reuse a finished/idle auto-pinned tab when no unpinned tab is free
+                    if tab is None and same:
+                        ov0 = next((t.ov for t in same if t.ov is not None), None)
+                        now0 = ov0.now() if ov0 is not None else time.time()
+                        feeds0 = (getattr(ov0.feed, "feeds", None) or {}) if ov0 is not None else {}
+                        live_set = set(s for s, _f in ov0.feed.active_sessions(now0)) if (
+                            ov0 is not None and hasattr(ov0.feed, "active_sessions")) else set()
+                        now_wall = time.time()
+                        for cand in same:
+                            if self._is_tab_reusable(cand, feeds0, live_set, now0, now_wall):
+                                tab = cand
+                                break
+                    if tab is not None:
+                        tab.session = session
+                        tab.manual_pin = False
+                        tab.pinned_at = time.time()
+                        if tab.ov is not None:
+                            tab.ov.pin_session(session)
             else:
                 tab = self.tab_of(project)
+        elif session is None and not restore:
+            # 10.45: manual '+' / 'New tab': pick another unclaimed live/recent session instead of cloning Tab 1
+            pick = self._pick_unclaimed_session(project)
+            if pick:
+                for cand in self.tabs_of(project):
+                    if cand.session is None:
+                        eff = cand.effective_session()
+                        if eff and eff != pick:
+                            cand.session = eff
+                            cand.pinned_at = time.time()
+                            if cand.ov is not None:
+                                cand.ov.pin_session(eff)
+                session = pick
         if tab is None:
             if project.kit_version is None:
                 self.scan_label.configure(text="%s is not set up yet: set up AgentKit first." % project.name)
                 return None
-            tab = Tab(self, project, session=session)
+            tab = Tab(self, project, session=session, pinned_at=0.0 if restore else None)
             try:
                 opened = tab.open(self.ovmod)
             except Exception as exc:  # noqa: BLE001
@@ -1434,7 +1588,8 @@ class App(object):
                 tab.close()
                 if tries < 8:       # the project's own window was asked to close: again in a moment
                     self.root.after(500, lambda: self.open_tab(project, focus, tries + 1, new_tab=new_tab,
-                                                               session=session))
+                                                               session=session, restore=restore,
+                                                               clear_dismissed=clear_dismissed))
                 else:
                     self.scan_label.configure(text="The overlay of %s cannot open: %s." % (project.name, tab.why))
                 return None
@@ -1448,14 +1603,18 @@ class App(object):
             if session:
                 self.dismissed_sessions.get(project.key(), set()).discard(session)
             self._remember_tabs()
+        if clear_dismissed and not new_tab and not restore:
+            self._reconcile_project_sessions(project, focus_new=False, open_live=True)
+            if session is None:
+                tab = self._best_tab(self.tabs_of(project)) or tab
         if focus:
             self.show_tab(tab, raise_window=True)
-        self.draw_strip()
+        self._layout()
         return tab
 
     def do_open_overlay(self):
         if self.selected is not None:
-            self.open_tab(self.selected, focus=True)
+            self.open_tab(self.selected, focus=True, clear_dismissed=True)
 
     def close_project_tabs(self, project):
         for t in list(self.tabs_of(project)):
@@ -1476,10 +1635,14 @@ class App(object):
                 self.show_tab(self.tabs[min(i, len(self.tabs) - 1)])
             else:
                 self.show_home()
-        self.draw_strip()
+        else:
+            self._layout()
 
     def _remember_tabs(self):
         self.settings["open"] = [t.project.dir for t in self.tabs]
+        self.settings["open_tabs"] = [{"dir": t.project.dir, "session": t.session} for t in self.tabs]
+        self.settings["active_tab"] = (self.tabs.index(self.current)
+                                       if (self.current is not None and self.current in self.tabs) else "home")
         projects.save_settings(self.home, self.settings)
 
     # -- the strip of tabs and the corner's menu (9.1) ------------------------------------------------------------
@@ -1797,19 +1960,31 @@ class App(object):
             smenu = tk.Menu(m, tearoff=0)
             pinned = getattr(tab.ov.feed, "pinned_session", None)
             smenu.add_command(label=("\u2713 " if not pinned else "     ") + "Auto (follow latest)",
-                              command=lambda ov=tab.ov: ov.pin_session(None))
+                              command=lambda ov=tab.ov: ov.pin_session(None, manual=True))
             feeds = getattr(tab.ov.feed, "feeds", None) or {}
             now_s = tab.ov.now()
             real_sids = [sid for sid in feeds if sid]
             if real_sids:
                 smenu.add_separator()
-                for sid in sorted(real_sids, key=lambda k: -(feeds[k].last or 0.0)):
+
+                def _sk(k):
+                    f = feeds[k]
+                    if f.working(now_s) and not f.asks(now_s) and now_s - f.news() <= self.ovmod.QUIET_AFTER_LONG:
+                        g = 0
+                    elif f.asks(now_s):
+                        g = 1
+                    else:
+                        g = 2
+                    return (g, -(f.last or 0.0), k)
+
+                for sid in sorted(real_sids, key=_sk):
                     f = feeds[sid]
                     st = "waiting" if f.asks(now_s) else (
-                        "running" if f.working(now_s) and now_s - f.news() <= self.ovmod.QUIET_AFTER_LONG else "idle")
+                        "running" if f.working(now_s) and now_s - f.news() <= self.ovmod.QUIET_AFTER_LONG else
+                        ("stopped" if f.finished else "idle"))
                     title = self.ovmod.short(f.task or (f.current or {}).get("what") or sid, 36)
                     smenu.add_command(label=("\u2713 " if pinned == sid else "     ") + "%s (%s)" % (title, st),
-                                      command=lambda ov=tab.ov, s_id=sid: ov.pin_session(s_id))
+                                      command=lambda ov=tab.ov, s_id=sid: ov.pin_session(s_id, manual=True))
             m.add_cascade(label="Agent session", menu=smenu)
         m.add_separator()
         m.add_command(label="Close this tab", command=lambda t=tab: self.close_tab(t))
@@ -1921,11 +2096,18 @@ class App(object):
         self._companion_fill()
 
     def companion_tabs(self):
-        seen, out = set(), []
+        by_proj, order = {}, []
         for t in self.tabs:
-            if t.ov is not None and t.project.key() not in seen:
-                seen.add(t.project.key())
-                out.append((t.project.name, t.ov.feed))
+            if t.ov is None:
+                continue
+            k = t.project.key()
+            if k not in by_proj:
+                order.append(k)
+            by_proj.setdefault(k, []).append(t)
+        out = []
+        for k in order:
+            best = self._best_tab(by_proj[k]) or by_proj[k][0]
+            out.append((best.project.name, best.ov.feed))
         return out
 
     def _companion(self, force=False):
@@ -2912,10 +3094,44 @@ class App(object):
                 log("asked to close (a request)")
                 self.quit()
                 return
+        restore_reqs = [r for r in todo if r.get("restore")]
+        other_reqs = [r for r in todo if not r.get("restore")]
+        for req in restore_reqs:
+            try:
+                self._request(req)
+            except Exception:  # noqa: BLE001
+                log_exception("app: a restore request went wrong (%s)" % str(req)[:200])
+        if self._startup_restore:
+            self._startup_restore = False
+            try:
+                self._reconcile_restored_tabs(had_explicit_focus=any(r.get("focus") for r in other_reqs))
+            except Exception:  # noqa: BLE001
+                log_exception("app: reconciling restored tabs went wrong")
+        for req in other_reqs:
             try:
                 self._request(req)
             except Exception:  # noqa: BLE001
                 log_exception("app: a request went wrong (%s)" % str(req)[:200])
+
+    def _reconcile_restored_tabs(self, had_explicit_focus=False):
+        """10.45: after restoring saved tabs on startup, open tabs for all live (running + waiting) sessions of
+        restored projects, re-bind dead/unpinned tabs, and focus the actively running session right away."""
+        seen = set()
+        for t in list(self.tabs):
+            k = t.project.key()
+            if k in seen:
+                continue
+            seen.add(k)
+            self._reconcile_project_sessions(t.project, focus_new=False, open_live=True)
+        if had_explicit_focus or self.current is not None or not self.tabs:
+            return
+        best = self._best_tab(self.tabs)
+        if best is not None and best.status()[0] in ("work", "wait", "blocked"):
+            self.show_tab(best)
+            return
+        saved_active = getattr(self, "_saved_active_tab", None)
+        if isinstance(saved_active, int) and 0 <= saved_active < len(self.tabs):
+            self.show_tab(self.tabs[saved_active])
 
     def _request(self, req):
         if req.get("show"):
@@ -2933,80 +3149,159 @@ class App(object):
                 self.projects.append(p)
                 self._fill()
             focus = bool(req.get("focus"))
+            req_session = req.get("session")
             if req.get("auto") and self.tabs_of(p):
-                # 10.43: a session-start auto request while this project already has a tab open — poll the log once
-                # and auto-open a second tab if a concurrent agent session just started
+                # 10.43 / 10.45: a session-start auto request while this project already has a tab open — poll the log
+                # once, switch an idle/finished tab or open a second tab for the new session, and focus it.
                 for t in self.tabs_of(p):
                     if t.ov is not None:
                         try:
                             t.ov._feed()
                         except Exception:  # noqa: BLE001
                             pass
+                if req_session:
+                    self.open_tab(p, focus=focus, session=req_session)
+                    return
                 opened = self._check_concurrent_sessions(focus_new=focus, only_project=p, include_fresh=True)
                 if opened:
                     return
-            self.open_tab(p, focus=focus, new_tab=bool(req.get("new_tab")), session=req.get("session"))
+            is_restore = bool(req.get("restore"))
+            self.open_tab(p, focus=focus, new_tab=bool(req.get("new_tab")), session=req_session,
+                          restore=is_restore, clear_dismissed=(not is_restore and not req.get("auto")))
+
+    def _reconcile_project_sessions(self, project, focus_new=False, include_fresh=False, open_live=False):
+        """10.45: reconcile open tabs of `project` against its live (running + waiting) sessions:
+        - clear stale pins whose session left the log (rotation/clear) and duplicate pins
+        - switch unpinned or auto-pinned finished/idle tabs to unclaimed live sessions (running before waiting)
+        - open a new tab for any remaining live session when `open_live` or `self.auto_open` is True
+        - separate remaining duplicate unpinned tabs onto distinct recent sessions."""
+        tabs = self.tabs_of(project)
+        if not tabs:
+            return []
+        ov = next((t.ov for t in tabs if t.ov is not None), None)
+        if ov is None or not hasattr(ov.feed, "active_sessions"):
+            return []
+        now = ov.now()
+        feeds = getattr(ov.feed, "feeds", None) or {}
+        live = [sid for sid, _f in ov.feed.active_sessions(now)]
+        if include_fresh:
+            for sid, f in feeds.items():
+                if sid and sid not in live and now - (f.last or 0.0) <= 60.0:
+                    live.append(sid)
+        live_set = set(live)
+        key = project.key()
+        dismissed = self.dismissed_sessions.get(key)
+        if dismissed:
+            dismissed.intersection_update(live_set)
+        changed = False
+        now_wall = time.time()
+        # 1) Clear stale pins whose session is no longer in this activity log (restored from a previous run
+        # after log rotation/clear, or a session with no lines after 30s — never a freshly started session).
+        if feeds:
+            for t in tabs:
+                if t.session and t.session not in feeds and (now_wall - t.pinned_at > 30.0):
+                    t.session = None
+                    t.manual_pin = False
+                    t.pinned_at = 0.0
+                    if t.ov is not None:
+                        t.ov.pin_session(None)
+                    changed = True
+        # 2) Deduplicate two auto-pinned tabs locked to the exact same session
+        seen_pins = set()
+        for t in tabs:
+            if t.session:
+                if t.session in seen_pins and not t.manual_pin:
+                    t.session = None
+                    t.pinned_at = 0.0
+                    if t.ov is not None:
+                        t.ov.pin_session(None)
+                    changed = True
+                else:
+                    seen_pins.add(t.session)
+        opened = []
+        claimed = set(t.session for t in tabs if t.session)
+        unclaimed = [s for s in live if s not in claimed and (open_live or not dismissed or s not in dismissed)]
+        # A single unpinned tab with <= 1 live session already follows Board.front() cleanly in Auto mode
+        need_assign = bool(unclaimed) and not (len(tabs) == 1 and tabs[0].session is None and len(live) <= 1)
+        if need_assign:
+            for sid in unclaimed:
+                target = next((t for t in tabs if t.session is None), None)
+                if target is None:
+                    # 10.45: reuse an auto-pinned tab whose session has finished/stopped
+                    target = next((t for t in tabs if self._is_tab_reusable(t, feeds, live_set, now, now_wall)), None)
+                if target is not None:
+                    target.session = sid
+                    target.manual_pin = False
+                    target.pinned_at = now_wall
+                    claimed.add(sid)
+                    if target.ov is not None:
+                        target.ov.pin_session(sid)
+                    changed = True
+                elif open_live or self.auto_open:
+                    nt = self.open_tab(project, focus=focus_new, new_tab=True, session=sid)
+                    if nt is not None:
+                        claimed.add(sid)
+                        tabs.append(nt)
+                        opened.append(nt)
+        # 3) Separate any remaining unpinned tabs when 2+ tabs exist for this project
+        tabs = self.tabs_of(project)
+        if len(tabs) >= 2 and any(t.session is None for t in tabs):
+            claimed = set(t.session for t in tabs if t.session)
+            pool = [s for s in live if s not in claimed]
+            pool += sorted((sid for sid in feeds if sid and sid not in claimed and sid not in live_set),
+                           key=lambda k: (-(feeds[k].last or 0.0), k))
+            for t in tabs:
+                if t.session is None and pool:
+                    pick = pool.pop(0)
+                    t.session = pick
+                    t.manual_pin = False
+                    t.pinned_at = now_wall
+                    claimed.add(pick)
+                    if t.ov is not None:
+                        t.ov.pin_session(pick)
+                    changed = True
+        if changed:
+            self._remember_tabs()
+            self.titles_dirty = True
+            self._layout()
+        return opened
 
     def _check_concurrent_sessions(self, focus_new=False, only_project=None, include_fresh=False):
-        """10.43: when auto_open is on and 2+ concurrent agent sessions are active in the same project, pin existing
-        unpinned tabs and auto-open a tab per extra active session (skipping sessions the owner manually closed)."""
-        if not self.auto_open:
-            return []
+        """10.43 / 10.45: keep open project tabs synced with live sessions (switch finished tabs to new running
+        sessions, separate duplicate unpinned tabs, and auto-open extra tabs when auto_open is on)."""
         by_proj = {}
         for t in self.tabs:
-            by_proj.setdefault(t.project.key(), []).append(t)
+            by_proj.setdefault(t.project.key(), t.project)
         opened = []
         only_key = only_project.key() if only_project is not None else None
-        for key, tabs in list(by_proj.items()):
+        for key, proj in list(by_proj.items()):
             if only_key is not None and key != only_key:
                 continue
-            ov = next((t.ov for t in tabs if t.ov is not None), None)
-            if ov is None or not hasattr(ov.feed, "active_sessions"):
-                continue
-            now = ov.now()
-            live = [sid for sid, _f in ov.feed.active_sessions(now)]
-            if include_fresh:
-                for sid, f in (getattr(ov.feed, "feeds", None) or {}).items():
-                    if sid and sid not in live and now - (f.last or 0.0) <= 60.0:
-                        live.append(sid)
-            dismissed = self.dismissed_sessions.get(key)
-            if dismissed:
-                dismissed.intersection_update(set(live))
-            if len(live) < 2:
-                continue
-            claimed = set(t.session for t in tabs if t.session)
-            # First pin any unpinned open tab of this project to an unclaimed active session
-            for t in tabs:
-                if t.session is None:
-                    pick = next((s for s in live if s not in claimed), None)
-                    if pick:
-                        t.session = pick
-                        claimed.add(pick)
-                        if t.ov is not None:
-                            t.ov.pin_session(pick)
-            # Then auto-open a new tab for each remaining concurrent active session
-            for sid in live:
-                if sid in claimed or (dismissed and sid in dismissed):
-                    continue
-                nt = self.open_tab(tabs[0].project, focus=focus_new, new_tab=True, session=sid)
-                if nt is not None:
-                    claimed.add(sid)
-                    opened.append(nt)
+            opened.extend(self._reconcile_project_sessions(proj, focus_new=focus_new, include_fresh=include_fresh,
+                                                           open_live=False))
         return opened
 
     def _statuses(self):
         self._check_concurrent_sessions(focus_new=False)
-        changed = False
+        changed, names_changed = False, False
         best, best_tab, best_v = -1, None, {}
+        any_unshown_waiting = False
         for t in self.tabs:
             state, v = t.status()
             if state != t.state:
                 t.state, changed = state, True
+            if t.waiting:
+                any_unshown_waiting = True
+            dname = t.display_name()
+            if dname != t._drawn_name:
+                t._drawn_name, names_changed = dname, True
             if URGENCY.get(state, 0) > best:
                 best, best_tab, best_v = URGENCY.get(state, 0), t, v
-        if changed:
+        if names_changed:
+            self._layout()
+        elif changed:
             self.draw_strip()
-        if changed or self.titles_dirty:
+        if changed or names_changed or self.titles_dirty:
             self.titles_dirty = False
             title = "UE AgentKit"
             if self.current is not None:
@@ -3024,7 +3319,7 @@ class App(object):
             name = best_tab.display_name() if best_tab else "UE AgentKit"
             plan = getattr(best_tab.ov.feed, "plan", None) if best_tab and best_tab.ov else None
             v = best_v if best_tab else {"kind": "idle"}
-            self.button.round(name, v, bool(best_tab.waiting) if best_tab else False, plan or [])
+            self.button.round(name, v, bool(any_unshown_waiting), plan or [])
 
     def quit(self):
         if self.closing:
@@ -3057,6 +3352,9 @@ class App(object):
     def _save_at_quit(self):
         self.settings["maximized"] = bool(self.maximized)
         self.settings["open"] = [t.project.dir for t in self.tabs]
+        self.settings["open_tabs"] = [{"dir": t.project.dir, "session": t.session} for t in self.tabs]
+        self.settings["active_tab"] = (self.tabs.index(self.current)
+                                       if (self.current is not None and self.current in self.tabs) else "home")
         self.settings.pop("snap", None)         # 9.1: no snapping any more
         projects.save_settings(self.home, self.settings)
 

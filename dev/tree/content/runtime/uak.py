@@ -93,7 +93,7 @@ except ImportError:  # pragma: no cover
     def _html_unescape(s):
         return s
 
-UAK_VERSION = "10.44"
+UAK_VERSION = "10.45"
 # The newest Unreal Engine this kit was checked against (the same value as CHECKED_ENGINE in setup's
 # agentkit/__init__.py). On a newer engine everything still runs, but what the kit says about the editor link (how its
 # MCP server starts, tool names, Python) describes this version: `uak doctor` and setup say so.
@@ -16638,11 +16638,16 @@ def describe_call(call, project):
             if inp.get("merge") is True:
                 out["merge"] = True         # 7.98: Cursor's todo_write with merge: only the steps it names change
         return out
-    if low == "askuserquestion":
+    if low in ("askuserquestion", "ask_question", "ask_user", "request_user_input"):
         first = ""
         if isinstance(inp.get("questions"), list) and inp["questions"] and isinstance(inp["questions"][0], dict):
             first = str(inp["questions"][0].get("question") or "")
+        elif isinstance(inp.get("question"), str):
+            first = inp["question"]
         return {"kind": "wait", "what": "Asking you a question", "detail": _plain(first, 90)}
+    if low == "notify_user" and (inp.get("BlockedOnUser") is True or inp.get("blocked_on_user") is True):
+        msg = str(inp.get("Message") or inp.get("message") or "")
+        return {"kind": "wait", "what": "Waiting for your answer", "detail": _plain(msg, 90)}
     if low == "exitplanmode":
         out = {"kind": "wait", "what": "Waiting for you to approve the plan", "detail": ""}
         steps = plan_steps(plan_text(inp), project.dir)
@@ -17063,7 +17068,7 @@ def notice_line(project, call):
     if kind not in ("permission_prompt", "elicitation_dialog", "elicitation_url_dialog"):
         return
     try:
-        last = _last_log_line(activity_path(project))
+        last = _last_log_line(activity_path(project), session=call.session or None)
         if isinstance(last, dict) and last.get("kind") == "wait" and last.get("session") == call.session and \
                 time.time() - float(last.get("ts") or 0) < 30:
             return
@@ -18066,7 +18071,7 @@ def app_auto_open():
     return not (isinstance(doc, dict) and doc.get("auto_open") is False)
 
 
-def app_open(project, focus=True, auto=False):
+def app_open(project, focus=True, auto=False, session=None):
     """Ask the app for this project's overlay tab (focus: shown, and the window in front). Returns (True, "app")
     when the app has it or was started for it; (False, why) without the app. auto: the request comes from a
     session's start, not from the owner (the app drops it when "open by itself" is off)."""
@@ -18078,8 +18083,13 @@ def app_open(project, focus=True, auto=False):
     folder = os.path.join(app_home(), "requests")
     ensure_dir(folder)
     name = "%.6f-%d.json" % (time.time(), os.getpid())
-    _write_small(os.path.join(folder, name + ".tmp"), json.dumps(dict(
-        {"open": project.dir, "focus": bool(focus)}, **({"auto": True} if auto else {}))))
+    req = {"open": project.dir, "focus": bool(focus)}
+    if auto:
+        req["auto"] = True
+    sid = str(session or "").strip()
+    if sid:
+        req["session"] = sid
+    _write_small(os.path.join(folder, name + ".tmp"), json.dumps(req))
     os.replace(os.path.join(folder, name + ".tmp"), os.path.join(folder, name))
     if not app_running():
         spawn_detached(cmd + ["--open", project.dir], cwd=project.dir, quiet=True,
@@ -18570,7 +18580,7 @@ def cmd_hook(ctx, a):
                     elif app_command():
                         # 9.0, the owner chose: an agent that starts working opens its project's tab of the app, or
                         # brings it to the front when it is open (and the app with it)
-                        app_open(p, focus=True, auto=True)
+                        app_open(p, focus=True, auto=True, session=call.session or None)
                     elif not overlay_running(p):
                         overlay_launch(p)
                 except Exception as exc:  # noqa: BLE001 - never worth a failed session start

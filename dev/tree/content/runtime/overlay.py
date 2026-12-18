@@ -2714,25 +2714,47 @@ class Board(object):
         self.last = 0.0
         self._front = None
         self._merged = None         # (how many lines were read, the list): the other tasks, by their start
+        self._placeholder = None    # temporary empty Feed when pinned before any log lines exist
         if not hasattr(self, "pinned_session"):
             self.pinned_session = None
 
     def pin_session(self, sid):
         """10.43: lock this Board to one agent session (None: follow the latest active session)."""
         self.pinned_session = str(sid).strip() if sid else None
+        self._placeholder = None
         self._merged = None
 
+    def _is_running(self, feed, now):
+        """10.45: True when `feed` is actively working right now (not waiting on a question and not quiet)."""
+        return bool(feed.working(now) and not feed.asks(now) and now - feed.news() <= QUIET_AFTER_LONG)
+
+    def _best_feed(self, now=None):
+        """10.45: choose the front session: actively running beats waiting-for-input, which beats finished/idle."""
+        if not self.feeds:
+            return None
+        now = self.last if now is None else now
+        running = [f for f in self.feeds.values() if self._is_running(f, now)]
+        if running:
+            return max(running, key=lambda f: (f.task_started, f.last))
+        waiting = [f for f in self.feeds.values() if f.asks(now) and now - f.news() <= QUIET_AFTER_LONG]
+        if waiting:
+            return max(waiting, key=lambda f: (f.task_started, f.last))
+        return max(self.feeds.values(), key=lambda f: (f.last, f.task_started))
+
     def active_sessions(self, now=None):
-        """Real sessions (non-empty id) currently working or waiting, oldest task first."""
+        """Real sessions (non-empty id) currently working or waiting: actively running first (newest first),
+        then waiting for input (newest first)."""
         now = self.last if now is None else now
         out = []
         for sid, f in self.feeds.items():
             if not sid:
                 continue
-            if (f.working(now) and now - f.news() <= QUIET_AFTER_LONG) or f.asks(now):
-                out.append((sid, f))
-        out.sort(key=lambda pair: (pair[1].task_started or pair[1].last or 0.0, pair[0]))
-        return out
+            running = self._is_running(f, now)
+            if running or f.asks(now):
+                out.append((sid, f, running))
+        out.sort(key=lambda item: (0 if item[2] else 1, -(item[1].last or 0.0), -(item[1].task_started or 0.0),
+                                   item[0]))
+        return [(sid, f) for sid, f, _r in out]
 
     def _new(self, sid):
         feed = Feed(())
@@ -2809,18 +2831,26 @@ class Board(object):
         feed.add(e)
         self.last = max(self.last, feed.last)
         self._merged = None
-        # of the sessions at work, those with recent news (6.9: a session that went silent while it asked the human,
-        # its program closed, took the window over each time another session finished a turn)
-        at_work = [f for f in self.feeds.values() if f.working(self.last) and self.last - f.news() <= QUIET_AFTER_LONG]
-        self._front = max(at_work, key=lambda f: f.task_started) if at_work else \
-            max(self.feeds.values(), key=lambda f: f.last)
+        # 6.9 / 10.45: actively running sessions take precedence over waiting-for-input sessions; a question left
+        # unanswered past QUIET_AFTER_LONG no longer hijacks the window when another session finishes.
+        self._front = self._best_feed(self.last)
 
     def front(self):
         pinned = getattr(self, "pinned_session", None)
         if pinned:
             if pinned in self.feeds:
                 return self.feeds[pinned]
-            return self._new(pinned)
+            # 10.45: if the pinned session is no longer in this activity log (e.g. log rotated or cleared),
+            # fall back to the active/latest session instead of showing an empty blank tab.
+            if self.feeds:
+                return self._front if self._front is not None else self._best_feed(self.last)
+            ph = getattr(self, "_placeholder", None)
+            if ph is None or ph.session != pinned:
+                ph = Feed(())
+                ph.roles = self.roles
+                ph.session = pinned
+                self._placeholder = ph
+            return ph
         if self._front is None:
             self._front = self._new("")
         return self._front
@@ -6689,7 +6719,12 @@ class Overlay(object):
             return
         if not moved and zone.startswith("task:"):
             if zone in self.targets:
-                self.pick(self.targets[zone])
+                target = self.targets[zone]
+                if zone == "task:waits" and getattr(self, "embedded", False) and \
+                        hasattr(self.host, "focus_session") and getattr(target, "session", ""):
+                    self.host.focus_session(target.session)
+                else:
+                    self.pick(target)
             return
         if zone.startswith("bar:"):
             return
@@ -6864,25 +6899,37 @@ class Overlay(object):
         lay.add_separator()
         lay.add_command(label="Reset to default", command=self.reset_layout)
         m.add_cascade(label="Layout", menu=lay)
-        if getattr(self, "embedded", False):
-            if hasattr(self.host, "open_another_tab"):
-                m.add_command(label="New tab for this project", command=self.host.open_another_tab)
+        if getattr(self, "embedded", False) and hasattr(self.host, "open_another_tab"):
+            m.add_command(label="New tab for this project", command=self.host.open_another_tab)
+        if hasattr(self.feed, "pin_session"):
             smenu = tk.Menu(m, tearoff=0)
             pinned = getattr(self.feed, "pinned_session", None)
             smenu.add_command(label=("\u2713 " if not pinned else "     ") + "Auto (follow latest)",
-                              command=lambda: self.pin_session(None))
+                              command=lambda: self.pin_session(None, manual=True))
             feeds = getattr(self.feed, "feeds", None) or {}
             now_s = self.now()
             real_sids = [sid for sid in feeds if sid]
             if real_sids:
                 smenu.add_separator()
-                for sid in sorted(real_sids, key=lambda k: -(feeds[k].last or 0.0)):
+
+                def _sk(k):
+                    f = feeds[k]
+                    if f.working(now_s) and not f.asks(now_s) and now_s - f.news() <= QUIET_AFTER_LONG:
+                        g = 0
+                    elif f.asks(now_s):
+                        g = 1
+                    else:
+                        g = 2
+                    return (g, -(f.last or 0.0), k)
+
+                for sid in sorted(real_sids, key=_sk):
                     f = feeds[sid]
                     st = "waiting" if f.asks(now_s) else (
-                        "running" if f.working(now_s) and now_s - f.news() <= QUIET_AFTER_LONG else "idle")
+                        "running" if f.working(now_s) and now_s - f.news() <= QUIET_AFTER_LONG else
+                        ("stopped" if f.finished else "idle"))
                     title = short(f.task or (f.current or {}).get("what") or sid, 36)
                     smenu.add_command(label=("\u2713 " if pinned == sid else "     ") + "%s (%s)" % (title, st),
-                                      command=lambda s_id=sid: self.pin_session(s_id))
+                                      command=lambda s_id=sid: self.pin_session(s_id, manual=True))
             m.add_cascade(label="Agent session", menu=smenu)
         m.add_command(label=self.list_words() + " of this task", command=self.open_list,
                       state="normal" if self.list_doc else "disabled")
@@ -6931,10 +6978,11 @@ class Overlay(object):
         finally:
             m.grab_release()
 
-    def pin_session(self, sid):
+    def pin_session(self, sid, manual=False):
         """10.43: lock this overlay to one agent session (None: follow the latest active session)."""
         if hasattr(self.feed, "pin_session"):
             self.feed.pin_session(sid)
+        self.manual_pin = bool(manual and sid)
         self.sel, self.sel_feed, self.page = None, None, False
         self.list_key = None
         self.sync_list()
@@ -7160,7 +7208,10 @@ class Overlay(object):
         """`uak overlay` was run while the window is open: back from the taskbar or dock, and in front of the
         other windows. 9.0: a tab: the app shows it (its window comes back and to the front)."""
         if getattr(self, "embedded", False):
-            self.host.focus_tab(self)
+            if hasattr(self.host, "focus_best_tab"):
+                self.host.focus_best_tab()
+            else:
+                self.host.focus_tab(self)
             return
         try:
             state = str(self.root.state())
@@ -7177,10 +7228,16 @@ class Overlay(object):
         self._apply_window()
 
     def others_waiting(self, now):
-        """7.1: the other sessions that wait for the human's yes right now (Board.waiting). [] when that cannot be
-        told: it is never worth a round of the window or a drawing."""
+        """7.1: the other sessions that wait for the human's yes right now (Board.waiting). 10.45: in the app,
+        exclude sessions that already have their own open tab (that tab's amber dot shows them). [] when that cannot
+        be told: it is never worth a round of the window or a drawing."""
         try:
-            return list(self.feed.waiting(now))
+            found = list(self.feed.waiting(now))
+            if found and getattr(self, "embedded", False) and hasattr(self.host, "open_sessions"):
+                opened = set(self.host.open_sessions(exclude_self=True) or ())
+                if opened:
+                    found = [f for f in found if getattr(f, "session", "") not in opened]
+            return found
         except Exception as exc:  # noqa: BLE001
             self._trouble(exc)
             return []
@@ -7698,7 +7755,10 @@ class Overlay(object):
                 except Exception as exc:  # noqa: BLE001 - a line nobody can read is one line less, not the end
                     self._trouble(exc)
             self.archive.scan()
-        asked = getattr(self.feed, "requests", 0)
+        if getattr(self.feed, "pinned_session", None) and hasattr(self.feed, "front"):
+            asked = getattr(self.feed.front(), "requests", 0)
+        else:
+            asked = getattr(self.feed, "requests", 0)
         if self.sel is not None or self.page:
             # the history is put away when a question for the human comes in while it is open, and when a new
             # request starts
