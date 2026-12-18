@@ -638,9 +638,13 @@ def _new_host_hook_notes(ids):
 
 
 def counts_runs(adapter):
-    """True when this agent's hook lines have an event for a specialist's start: only then does the touched-files
-    log hold the runs that `uak touched --summary` counts."""
-    events = (adapter.get("hooks") or {}).get("events") or []
+    """True when this agent's hook lines have an event for a specialist's start (or tracks subagent starts via
+    invoke_subagent / rootConversationId): only then does the touched-files log hold the runs that `uak touched
+    --summary` counts."""
+    hooks = adapter.get("hooks") or {}
+    if hooks.get("counts_runs"):
+        return True
+    events = hooks.get("events") or []
     return any(isinstance(e, dict) and e.get("event") == "subagent-start" for e in events)
 
 
@@ -1013,9 +1017,13 @@ def overlay_note(facts, enabled):
     others = [short_name(a.name) for aid, a in enabled.items()
               if not a.get("hooks") or not facts.get("hooks") or aid in missing]
     if hooked:
+        extras = []
+        if "Claude Code" in hooked:
+            extras.append("Claude Code also tells it about reads, searches and hand-offs through background hook lines")
+        if "Google Antigravity" in hooked:
+            extras.append("Antigravity also reports reads, searches and subagent hand-offs")
         feed = "In %s the hooks tell it what each action is%s." % (
-            join_names(hooked), "; Claude Code also tells it about reads, searches and hand-offs, through hook "
-            "lines that run in the background and never hold it up" if "Claude Code" in hooked else "")
+            join_names(hooked), ("; " + "; ".join(extras)) if extras else "")
         if others:
             feed += " In %s it shows only what the agents write themselves with `%s now`." % (join_names(others), uak)
     else:
@@ -1063,8 +1071,11 @@ def hooks_notes(hook_files, written, facts, vcs_name, guessed=False):
                          join_names(none), "it" if len(none) == 1 else "them", "its" if len(none) == 1 else "their",
                          "its" if len(none) == 1 else "their"))
     claude_hooks = "claude" in ids
-    # hosts that read their settings only from the folder they are started in (never from a parent folder)
+    # hosts that read their settings only from the folder they are started in (never from a parent folder;
+    # Antigravity walks upward only inside git/jj repositories, not Perforce/Plastic/plain folders)
     start_ids = ("claude", "gemini", "factory", "qwen", "goose")
+    if facts.get("vcs") != "git":
+        start_ids = start_ids + ("antigravity",)
     start_only_rows = [(i, name, path) for i, name, path in hook_files if path in written and i in start_ids]
     start_only = [name for _i, name, _p in start_only_rows]
     if start_only:

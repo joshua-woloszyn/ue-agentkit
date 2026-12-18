@@ -96,6 +96,9 @@ def parse_args(argv):
     p.add_argument("--delegation", choices=list(profile.DELEGATION),
                    help="strict (the default for a new setup): only specialists change project files; flexible: "
                         "the Director may do small work itself. A project keeps the one it has")
+    p.add_argument("--spawn-agents", dest="spawn_agents", choices=list(profile.SPAWN_AGENTS),
+                   help="whether the Director may create or spawn extra ad-hoc agents beyond the installed "
+                        "specialists: never (not allowed), ask (at user's request, default), or always")
     graph = p.add_mutually_exclusive_group()
     graph.add_argument("--graph-plugin", dest="graph_plugin", action="store_true", default=None,
                        help="install the AgentKitGraph C++ editor plugin (Blueprint graph read/write for agents; "
@@ -458,6 +461,8 @@ class Session(object):
             answers["bridge_activation"] = self.args.bridge_activation
         if self.args.delegation:
             answers["delegation"] = self.args.delegation
+        if self.args.spawn_agents:
+            answers["spawn_agents"] = self.args.spawn_agents
         if self.args.hooks is not None:
             answers["hooks"] = bool(self.args.hooks)
         if self.args.graph_plugin is not None:
@@ -635,8 +640,9 @@ class Session(object):
         c.say("  game: %s, editor link: %s" % (answers.get("game_mode"), link))
         c.say("  code: %s, features: %s" % (profile.LANGS.get(answers.get("lang"), answers.get("lang")),
                                              ", ".join(answers.get("features") or []) or "none"))
-        c.say("  autonomy: %s, delegation: %s, hooks: %s, graph plugin: %s, overlay window: %s" % (
+        c.say("  autonomy: %s, delegation: %s, spawn agents: %s, hooks: %s, graph plugin: %s, overlay window: %s" % (
             answers.get("autonomy") or "balanced", answers.get("delegation") or profile.DEFAULT_DELEGATION,
+            answers.get("spawn_agents") or profile.DEFAULT_SPAWN_AGENTS,
             "on" if answers.get("hooks") is not False else "off", "yes" if answers.get("graph_plugin") else "no",
             "on" if answers.get("overlay") is True else "off"))
         if answers.get("readonly_mcp"):
@@ -1240,6 +1246,8 @@ class Session(object):
                                     vcs_kind=self.det.vcs, vcs_files=result.facts["vcs_files"],
                                     readonly_roles=[r.id for r in result.roster.roles.values()
                                                     if r.meta.get("readonly")],
+                                    specialist_roles=[r.id for r in result.roster.roles.values()
+                                                      if r.meta.get("tier") != "director"],
                                     accepted=self.accepted_now)
             self.state.save_manifest(plan.entries, workspace_rel)
             if not local:
@@ -2191,9 +2199,9 @@ def dispatch(s, args, prompter, answers, first_run):
         s.console.say("")
         s.console.say(NO_TERMINAL)         # 7.1: said once, instead of skipping the questions without a word
     flags_only = bool(args.agents is not None or args.add_agent or args.remove_agent or args.delegation or
-                      args.hooks is not None or args.bridge_activation or args.graph_plugin is not None or
-                      args.vcs_files or args.readonly_mcp is not None or args.overlay is not None or
-                      args.editor_port is not None)
+                      args.spawn_agents or args.hooks is not None or args.bridge_activation or
+                      args.graph_plugin is not None or args.vcs_files or args.readonly_mcp is not None or
+                      args.overlay is not None or args.editor_port is not None)
     if not args.yes and not flags_only and prompter.interactive:
         if first_run:
             answers = s.quick_wizard(answers)

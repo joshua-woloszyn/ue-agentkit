@@ -60,7 +60,7 @@ applies_to: ["**"]
 
 ### Scratch files
 - Scripts, exports and notes you make for yourself (a check script, a comparison, a dump of a graph) go in `{{ paths.agentkit }}.local/scratch/`: it is inside the project, never in version control, and writing there needs nobody's yes. Make the folder when it is not there.
-- Anywhere else outside the workspace (the system's temp folder, your home folder, another project) waits for the human's yes{% if hooks %} (the hooks{{ hooks_scope }} ask){% endif %}, and the work stands still until they answer, which can take hours.{% if agents:claude %} Claude Code's own scratch folder (in the temp folder), its plans and auto memory are fine too: the hooks know them.{% endif %}
+- Anywhere else outside the workspace (the system's temp folder, your home folder, another project) waits for the human's yes{% if hooks %} (the hooks{{ hooks_scope }} ask){% endif %}, and the work stands still until they answer, which can take hours.{% if agents:claude %} Claude Code's own scratch folder (in the temp folder), its plans and auto memory are fine too: the hooks know them.{% endif %}{% if agents:antigravity %} Antigravity's own conversation `brain/` artifacts folder is fine too: the hooks know it.{% endif %}
 - Read-only roles write no files at all, scratch files included: they read, run read-only commands and report.
 
 ### When another tool's instructions disagree with these rules

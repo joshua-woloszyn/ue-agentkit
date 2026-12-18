@@ -168,11 +168,12 @@ Keeping this file up to date (in the tree: `tree/content/kit/OPEN_BUGS.md`):
   third of a second per action)
 - [2] a question can stay on the overlay while the allowed action runs - `note_activity`, `Feed.add` ("after") -
   the hook learns of the yes only when the action has ended
-- [2] in Cursor, Copilot, Gemini CLI and Antigravity the overlay shows no reads and searches - their hook lines -
-  only edits, commands and editor calls reach `uak hook` there
-- [2] the overlay's checklist needs Claude Code - `activity_event` - no other agent passes its step list to a
-  hook, so the part is not drawn there; and the shape of TaskCreate's answer was not seen in a real session (if
-  the number is not found, states go to the steps from the top down)
+- [2] in Cursor, Copilot and Gemini CLI the overlay shows no reads and searches - their hook lines - only edits,
+  commands and editor calls reach `uak hook` there (Antigravity's hooks see every tool call)
+- [2] the overlay's checklist depends on the agent sending its step list to a hook - `activity_event` - Claude Code's
+  `TodoWrite`/`TaskCreate`/`TaskUpdate` and Antigravity's `update_steps` feed it; other agents do not pass their step
+  list to a hook, so the part is not drawn there, and the shape of Claude Code's `TaskCreate` answer was not seen in a
+  real session (if the number is not found, states go to the steps from the top down)
 - [2] the overlay's history was not run on Windows or a Mac - `overlay.py` (`_wheel`, `_drag_bar`) - Tk reports
   the mouse wheel differently there (`<MouseWheel>` with a delta; the code reads it and the X11 buttons 4 and 5);
   only the X11 form was run, with a simulated mouse. The same holds for the History menu and the question before
@@ -285,7 +286,7 @@ Keeping this file up to date (in the tree: `tree/content/kit/OPEN_BUGS.md`):
 - [2] the ignore files hide `Saved/Crashes` and `Saved/Profiling`, which the texts tell agents to read - generated
   ignore files (bug check of 7.0)
 - [2] the way out when an Antigravity specialist hangs is only in the kit's README, not in the project - generated
-  texts (bug check of 7.0)
+  texts (bug check of 7.0; specialist tool lists updated to active Antigravity names in 10.46)
 - [2] with `UAK_BRIDGE_TOKEN` set, an agent program's own link to the editor does not send the secret - generated
   MCP files - only `uak` commands reach the editor then; the README has the steps for adding the header by hand
   (bug check of 7.0; the missing steps and the doctor's hint are fixed in 7.1)
@@ -306,7 +307,8 @@ Keeping this file up to date (in the tree: `tree/content/kit/OPEN_BUGS.md`):
 - [1] uninstall removes the overlay's history without a word of its own - `cli.py` (uninstall) - it goes with the
   rest of `AgentKit/.local/`; README says to copy `AgentKit/.local/history/` first
 - [1] in agents that report no requests an overlay task is a turn or a session, not a request - `Feed._next_turn`
-  - Cursor, Copilot, Gemini CLI and Antigravity send no line when the human asks
+  - Cursor, Copilot and Gemini CLI send no prompt line when overlay-only prompt hooks are off (Antigravity reports
+  prompts from `lastUserInput` starting in 10.46)
 - [1] a touched-files list drawn far from the skill's template may lose parts in the overlay's list window -
   `overlay.py` (`parse_list_html`, `parse_list_text`) - text outside the template's parts is shown as plain lines,
   and a part with other class names is not recognised

@@ -95,8 +95,8 @@ Mirror the generator's content path. For example, `overrides/instructions/AGENTS
 - Project: `project.name`, `engine.version`, `engine.major`, `engine.minor`.
 - Language and game mode: `lang` (cpp/hybrid/bp), `game.mode`.
 - Networking: `net.topology`, `net.backend`.
-- Lists and settings: `features`, `vcs`, `editor.link`, `autonomy`, `delegation` (flexible/strict), `hooks`, `bridge_activation`, `platforms`.
-- Condition words: `multiplayer`, `singleplayer`, `dedicated`, `cpp`, `blueprints`, `bp_only`, `native_mcp`, `bridge`, `editor_link`, `perforce`, `git`, `plugin_project`, `source_engine`, `installed_engine`, `client_targets`, `ue4`, `ue5`, `delegation_strict`, `hooks`.
+- Lists and settings: `features`, `vcs`, `editor.link`, `autonomy`, `delegation` (flexible/strict), `spawn_agents` (never/ask/always), `hooks`, `bridge_activation`, `platforms`.
+- Condition words: `multiplayer`, `singleplayer`, `dedicated`, `cpp`, `blueprints`, `bp_only`, `native_mcp`, `bridge`, `editor_link`, `perforce`, `git`, `plugin_project`, `source_engine`, `installed_engine`, `client_targets`, `ue4`, `ue5`, `delegation_strict`, `spawn_agents_never`, `spawn_agents_ask`, `spawn_agents_always`, `hooks`.
 - Paths: `paths.project`, `paths.agentkit`, `paths.uak`, `paths.uak_cmd`, `paths.touched` (the hooks' touched-files log).
 - Hooks, per agent: your rules, roles and skills are read by every enabled agent, and only some agents have hooks. `hooks` is true when at least one enabled agent has them. In a sentence about hooks, write `{{ hooks_scope }}` right after the word "hooks": it is empty when every enabled agent has hooks, and " in <the agents' names>" otherwise ("the hooks in Claude Code and Cursor ask first"). `hooks_some` is true in that mixed case; `hooks_hosts` names the agents with hooks, `hooks_none_label` the ones without. Keep such sentences short in a rule's Essentials: they go into the root `AGENTS.md`, which has a size limit.
 - Condition forms: `features:gas`, `engine>=5.4`, `net.backend=eos|steam`, `!multiplayer`.

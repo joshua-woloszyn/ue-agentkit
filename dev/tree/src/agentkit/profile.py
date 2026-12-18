@@ -34,6 +34,16 @@ DELEGATION = OrderedDict([
     ("strict", "Strict - the Director never changes project files; every change goes to a specialist named in "
                "the plan (routing table)"),
 ])
+# 10.46: separate from delegation: controls whether the Director may create or spawn extra (ad-hoc) agents beyond
+# the installed AgentKit specialists (for example adversarial reviewers, research helpers, or custom define_subagent).
+DEFAULT_SPAWN_AGENTS = "ask"
+SPAWN_AGENTS = OrderedDict([
+    ("never", "Not allowed - only the installed AgentKit specialists may run; creating or spawning extra agents is "
+              "blocked"),
+    ("ask", "At user's request - ask you first before creating or spawning extra ad-hoc agents"),
+    ("always", "Always - the Director may create and spawn extra ad-hoc agents freely (all project rules and "
+               "read-only walls still hold)"),
+])
 BRIDGE_ACTIVATION = OrderedDict([
     ("uproject", "Editor-only entry in the .uproject (default; keeps the plugin out of game targets)"),
     ("uplugin", "EnabledByDefault in the plugin's own .uplugin (no .uproject change; the plugin is listed for all "
@@ -150,6 +160,7 @@ def default_answers(det):
         ("platforms", list(det.platforms)),
         ("autonomy", "balanced"),
         ("delegation", DEFAULT_DELEGATION),
+        ("spawn_agents", DEFAULT_SPAWN_AGENTS),
         ("hooks", True),
         ("overlay", True),                  # 6.3: the always-on-top window that shows what the agents are doing
         ("bridge_activation", "uproject"),
@@ -445,6 +456,8 @@ def build_facts(det, answers, agents_meta=None):
     # changes project files; every change goes to a specialist named in the plan)
     facts["delegation"] = answers.get("delegation") if answers.get("delegation") in DELEGATION else \
         DEFAULT_DELEGATION
+    facts["spawn_agents"] = answers.get("spawn_agents") if answers.get("spawn_agents") in SPAWN_AGENTS else \
+        DEFAULT_SPAWN_AGENTS
     # hooks: the user wants tool hooks (agent-safety enforcement, touched-files log) where an enabled agent has them;
     # generate.build narrows this to False when no enabled agent supports hooks
     facts["hooks"] = answers.get("hooks") is not False
@@ -599,6 +612,9 @@ def build_facts(det, answers, agents_meta=None):
     facts["ue5"] = major >= 5 or major == 0     # engine not found and no version named (a source build's GUID): UE5
     facts["autonomy_ask"] = facts["autonomy"] == "ask"
     facts["delegation_strict"] = facts["delegation"] == "strict"
+    facts["spawn_agents_never"] = facts["spawn_agents"] == "never"
+    facts["spawn_agents_ask"] = facts["spawn_agents"] == "ask"
+    facts["spawn_agents_always"] = facts["spawn_agents"] == "always"
     facts["autonomy_autonomous"] = facts["autonomy"] == "autonomous"
     # other Unreal projects below a workspace that is this project's own folder (a plugin at its repository's root, a
     # host project under it): the root AGENTS.md then states whom it is for (see AGENTS.root.md)

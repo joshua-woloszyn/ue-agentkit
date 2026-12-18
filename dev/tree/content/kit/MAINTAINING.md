@@ -939,7 +939,7 @@ questions waiting for the owner, what is not tested, and ideas not done. Replace
 the history.
 
 ## Current state
-- **Work:** finished: 10.45 is released (`UE_AgentKit_v10.45`). The public repository is
+- **Work:** finished: 10.46 is released (`UE_AgentKit_v10.46`). The public repository is
   https://github.com/joshua-woloszyn/ue-agentkit (no dash at the end since 10.4): its `releases/` folder holds the
   published version (`latest.json` says which), its `dev/` folder this tree (`dev/tree/`), the tools and fixtures
   (`dev/tools/`) and the docs, laid out as a work folder. Keep `dev/` in step with every release that is published;
@@ -947,39 +947,37 @@ the history.
   was made anew for 10.4: its history holds no setup file older than 10.3 (they held the owner's PC name) and the
   owner's commits carry the GitHub no-reply address. The tree, the docs and the tests hold made-up names (`devuser`,
   `DevPC`, `Dev_Main`) where the owner's Perforce user, PC name, and workspace name stood.
-- **Version:** 10.45 (after 10.44; the next one is 10.46). Every merge to `main` bumps `+0.01` with two decimal places
-  (`10.41` -> `10.42` -> `10.43` -> `10.44` -> `10.45` -> ... -> `10.49` -> `10.50`; `11.00` -> `11.01`). Larger minor bumps
+- **Version:** 10.46 (after 10.45; the next one is 10.47). Every merge to `main` bumps `+0.01` with two decimal places
+  (`10.41` -> `10.42` -> ... -> `10.46` -> ... -> `10.49` -> `10.50`; `11.00` -> `11.01`). Larger minor bumps
   require `--owner-approved-bump`, and major bumps (`X.00`) are always the owner's decision
   (`BUNDLE_FLAGS=--owner-approved-major`) with no breaking change to project updates. The kit's version is its own
   number, not an engine version: `CHECKED_ENGINE` is still 5.8.
-- **What changed in 10.45:**
-  - Fixed multi-session close/reopen, focus priority, tab reuse, waiting alerts, and Antigravity question detection across `app.py`, `projects.py`, `overlay.py`, and `uak.py`:
-    - Persists per-tab session IDs (`open_tabs`) and `active_tab`, reopens tabs for all live (running + waiting) sessions on startup/manual open, and focuses the actively running session right away.
-    - Prioritizes actively running sessions over waiting-for-input and stopped sessions in `Board._best_feed`, `Board.active_sessions`, and `App._best_tab`; auto-switches finished/idle auto-pinned tabs to new running sessions (even with 1 live session) while preserving separate tabs for 2+ concurrent live sessions and respecting manual pins and a 30s grace window for freshly started sessions.
-    - Multi-tab labels now show short task names (`MyGame · Task`, falling back to `#N` when unnamed), each tab's dot shows strictly its own session's state, duplicate waiting banners/amber borders are suppressed when the waiting session already has its own open tab (and clicking an unshown waiting banner opens/switches to that session's tab), `+` picks unclaimed live/recent sessions, `companion_tabs()` picks the most active tab per project, and standalone overlay menus include the Agent session switcher.
-    - `uak.py` recognizes Antigravity `ask_question` and blocking `notify_user` as `kind="wait"`, passes `call.session` in `app_open` from `session-start`, and scopes `notice_line` dedup per session.
-  - Added regression tests `t_1045_multisession` (`H1045-1..3`) in `dev/tools/test_60.py` and `t_1045_multisession_reopen` (`P1045-1..4`) in `dev/tools/test_90_app.py`.
-  - Earlier maintainer handoff notes (releases 6.1 through 10.3) are archived in `dev/HISTORY.md`; 10.41–10.44 details are in `dev/CHANGELOG.md`.
+- **What changed in 10.46:**
+  - **Actions `"why"` arrows flipped up with hover tooltips (`overlay.py`):** `SAME_WHY = u"\u25b2"` points upward to the top visible row of each shared-why run (top visible row always keeps full words, including when scrolled), and hovering any `▲` row shows its full `"why: ..."` tooltip.
+  - **Full Google Antigravity integration (`adapters.py`, `uak.py`, `doctor.py`, `generate.py`, `state.py`):**
+    - Active tool names in `.agents/agents/uak-*.md` (`read_file`, `write_file`, `edit_file`, `run_command`, `manage_task`; read-only `read_file`, `run_command` + `inheritMcp: false`; `subagent: true`, `mainAgent: false`), while hooks recognize both active and legacy names; added `counts_runs` to `HOOKS_KEYS`.
+    - `conversationId` vs `rootConversationId` attribution + file-locked `AgentKit/.local/subagents.json` (structured `conversationIds`/`conversationId` extraction from `PostToolUse.result` + bounded 128 KB transcript tail fallback), fail-closed strict delegation on Director and unregistered children, specialist run counting, child `SessionStart`/`Stop` and `Stop(fullyIdle=false)` isolation, deduped `lastUserInput` prompt boundaries (no blocking `PreInvocation` hook), `update_steps`/`update_focus`/`search_web`/`read_url_content`/`brain/.../implementation_plan.md` mapping, early Antigravity JSON on `UakError`, and `uak doctor` / setup detection fixes (`~/.gemini/config/{hooks,mcp_config}.json`, non-PATH `agy`, non-git start folder, 20k-token rules warning, all 9 hooked agents in `_doctor_kit`).
+  - **Independent `spawn_agents` option (`profile.py`, `state.py`, `wizard.py`, `cli.py`, `hookrules.py`, `app.py`, `uak.py`, `adapters.py`):**
+    - 3 modes (`never` / `ask` [default] / `always`) separate from `delegation`, wired in CLI `--spawn-agents`, wizard, `project.json`, and `RulesPage` ("Spawning extra agents"); Claude Code gets sync `PreToolUse` group `"Agent|Task|SendMessage"`.
+    - Hardened orchestration & subagent security: `define_subagent(name="uak-*")` always denied, `research` / `define_subagent(enable_write_tools=False)` get full `_decide_readonly` walls (including editor MCP deny), subagents/read-only/Housekeeper cannot spawn/define/kill/schedule/message peers, `subagents.json` is write-denied & guarded in `hooks_stand_on`, `uak now` is display-only, branched/shared/worktree workspaces always ask first, and linked git worktrees remap back to the main repo's rules, seal, `machine.json`, and `.local/`.
+  - **Ephemeral & parallel subagents in overlay & Phone Companion (`overlay.py`, `companion.py`):**
+    - Compact double-ringed ephemeral row directly below Director (above static roles) when ad-hoc subagents or 2+ parallel same-role instances exist; single static specialists stay in their static slot with `Role` in hover tooltip; zero raw UUIDs in `steps`, `files`, `colors`, or `Board.roles`; next-prompt pruning keeps still-running subagents and frozen history; fixed `companion.py` `feed.sid` -> `feed.session` and added `ephemeral: True` team entries.
+  - Updated existing Antigravity/why-arrow tests (`test_60.py`, `test56_local.py`, `test57_handoff.py`) and added `t_1046_antigravity_and_ephemeral` (`H1046-1..5`) in `dev/tools/test_60.py` and `t_1046_spawn_agents_rules_page` (`P1046-1..2`) in `dev/tools/test_90_app.py`.
+  - Earlier maintainer handoff notes (releases 6.1 through 10.3) are archived in `dev/HISTORY.md`; 10.41–10.45 details are in `dev/CHANGELOG.md`.
 - **Fixed:**
-  - [5] Closing and reopening the window dropped pinned sessions and active tab - `app.py`, `projects.py` - persisted `open_tabs` and `active_tab`, reopen live sessions, and focus the actively running session (`P1045-1`, `P1045-2`).
-  - [5] Pinned tab stayed stuck on a stopped session while a newer agent ran - `app.py` (`_reconcile_project_sessions`, `open_tab`) - finished/idle auto-pinned tabs now switch automatically to new running sessions (`P1045-2`, `P1045-4`).
-  - [5] Older waiting/stopped session beat the actively running session - `overlay.py` (`Board._best_feed`, `Board.active_sessions`), `app.py` (`_best_tab`) - running now outranks waiting and stopped (`H1045-1`, `P1045-1`).
-  - [4] Closing tabs blocked running sessions from reopening on Open overlay - `app.py` (`do_open_overlay`, `open_tab`) - manual open clears prior dismissals (`P1045-3`).
-  - [4] Antigravity `ask_question` and blocking `notify_user` not recognized as `wait` - `uak.py` (`describe_call`) - mapped to `kind="wait"` (`H1045-3`).
-  - [4] Session-start auto-open dropped session ID and focused Tab 1 - `uak.py` (`app_open`, `cmd_hook`), `app.py` (`_request`) - forwards `call.session` and opens/focuses that session (`H1045-3`, `P1045-4`).
-  - [4] Clicking `+` (New tab) cloned Tab 1 - `app.py` (`_pick_unclaimed_session`, `open_tab`) - picks unclaimed live/recent session (`P1045-3`).
-  - [3] Running tab turned amber/flashed when another tab already showed a waiting session - `overlay.py` (`others_waiting`, `_release`), `app.py` (`Tab.status`, `Tab.open_sessions`, `Tab.focus_session`) - per-tab dots, suppressed duplicate waiting banner/border, and click-to-switch (`H1045-2`, `P1045-1`, `P1045-3`).
-  - [3] Multi-tab labels lacked task names - `app.py` (`Tab.display_name`, `_statuses`) - shows short task names (`P1045-1`).
-  - [3] Stale saved session pin created a blank tab after log rotation/clear - `overlay.py` (`Board.front`), `app.py` (`_reconcile_project_sessions`) - falls back cleanly (`H1045-1`, `P1045-4`).
-  - [3] Multi-tabs raced on `overlay.show` and history auto-exit - `overlay.py` (`show`, `_feed`), `app.py` (`Tab.focus_best_tab`) - focuses best active tab and scopes history exit to pinned session (`H1045-2`).
-  - [3] Pinning a session from the menu was not saved immediately - `app.py` (`Tab.session_changed`) - persists immediately and tracks manual pin.
-  - [3] Phone companion sent only Tab 1 per project - `app.py` (`companion_tabs`) - picks the most active tab per project (`P1045-1`).
-  - [2] Standalone overlay hid Agent session switcher - `overlay.py` (`_menu`) - exposed in standalone mode too (`H1045-2`).
-  - [2] Delayed permission notice could duplicate `wait` across concurrent sessions - `uak.py` (`notice_line`) - scoped per session (`H1045-3`).
+  - [5] Strict delegation no-op in Antigravity & edits attributed to Director - `uak.py`, `adapters.py`, `state.py` - wired `rootConversationId` vs `conversationId` + file-locked `subagents.json` (`H1046-1`).
+  - [5] Ad-hoc subagents lacked safety walls, `uak-*` impersonation block, nesting/peer block, and tamper-proof state - `uak.py` - enforced all orchestration, read-only, and `subagents.json` protections (`H1046-2`).
+  - [4] Antigravity `.agents/agents/uak-*.md` used retired tool names and lacked `subagent`/`mainAgent` - `adapters.py` - updated to active tools + flags (`G-1`, `F-03`).
+  - [4] Antigravity child `SessionStart`/`Stop` and `fullyIdle=false` clobbered main turn and `handoff.md` - `uak.py` - isolated child lifecycle events (`H1046-4`).
+  - [4] `companion.py` referenced missing `feed.sid` - `companion.py` - fixed to `feed.session` and exposed ephemeral team badges (`H1046-5`).
+  - [4] Antigravity lacked prompt boundaries, `update_steps`/`brain/implementation_plan.md`/`search_web` support, and early JSON on `UakError` - `uak.py` (`H1046-4`).
+  - [3] `uak doctor` and setup detection missed Antigravity `~/.gemini/config` paths, non-PATH `agy`, non-git start folder, 20k-token rules warning, and 9 hooked agents - `uak.py`, `doctor.py`, `generate.py`, `adapters.py`.
+  - [3] Claude Code `Agent|Task|SendMessage` lacked sync `PreToolUse` matcher - `adapters.py` (`H1046-2`).
+  - [2] `_activity_who` stripped `"subagent"` to `""` - `uak.py`.
 - **Open bugs:** kept in their own file, `OPEN_BUGS.md` next to this one (in the tree:
   `tree/content/kit/OPEN_BUGS.md`), as a severity list. A bug that is fixed moves from there to "Fixed" above.
 - **Questions for the owner:** none open (the 6.0 report answers are archived in `dev/HISTORY.md`).
-- **Not tested:** everything under "Known limits": real Windows 10/11 PC (installer, desktop app, frameless main/Plan/File Inspect windows, live mouse drag-and-dock / border resize / Home drag-to-reorder visually on Windows DPI scaling, taskbar preview/button, `PassThrough`, `Get-CimInstance`, `uak.cmd`, PowerShell hooks), real macOS, real Perforce server, real Unreal Editor (4.26–5.9, `AgentKitGraph` C++ compilation, Unreal Assistant panel), and real Antigravity, Codex, Qwen Code, Factory Droid, and Goose sessions (tested with stand-ins and Xvfb on Linux; per-release details in `dev/HISTORY.md`).
+- **Not tested:** everything under "Known limits": real Windows 10/11 PC (installer, desktop app, frameless main/Plan/File Inspect windows, live mouse drag-and-dock / border resize / Home drag-to-reorder visually on Windows DPI scaling, taskbar preview/button, `PassThrough`, `Get-CimInstance`, `uak.cmd`, PowerShell hooks), real macOS, real Perforce server, real Unreal Editor (4.26–5.9, `AgentKitGraph` C++ compilation, Unreal Assistant panel), and real Antigravity, Claude Code, Codex, Qwen Code, Factory Droid, and Goose sessions (tested with stand-ins and Xvfb on Linux; per-release details in `dev/HISTORY.md`).
 - **Ideas not done:** try the tests on a Mac, in WSL and in Git Bash; a check that every Python file in the tree
   compiles on the oldest supported Python (3.8); one shared hook line that both `sh` and cmd.exe can run for
   Antigravity, and one for Gemini CLI that bash and PowerShell can both run (each needs a Windows PC to try);

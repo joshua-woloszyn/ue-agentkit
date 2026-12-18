@@ -159,6 +159,10 @@ BUILTIN = [
                              # the human's request, and a permission question of Claude Code's own
                              {"name": "PreToolUse", "event": "activity", "async": True, "timeout": 10,
                               "needs": "overlay"},
+                             # 10.46: synchronous PreToolUse gate for Agent/Task/SendMessage (spawn_agents &
+                             # isolation: worktree); placed after activity so existing settings upgrade in-place
+                             {"name": "PreToolUse", "event": "pre-tool", "matcher": "Agent|Task|SendMessage",
+                              "timeout": 20},
                              {"name": "UserPromptSubmit", "event": "activity", "async": True, "timeout": 10,
                               "needs": "overlay"},
                              {"name": "PermissionRequest", "event": "activity", "async": True, "timeout": 10,
@@ -414,13 +418,14 @@ BUILTIN = [
         "id": "antigravity", "name": "Google Antigravity (App, IDE, agy)", "tier": "A",
         # read from Google's documentation (antigravity.google/docs) and the agy changelog; not run in a real
         # Antigravity App, IDE or agy
-        "verified_against": "Antigravity docs and agy 1.5.8 changelog (2026-11); not run",
+        "verified_against": "Antigravity docs and App 2.38+ / agy 1.5.22+ (2026-12; not run)",
         # Home folders (antigravity.google/docs/hooks, customization-discovery, getting-started): agy keeps its files
         # in ~/.gemini/antigravity-cli, the App in ~/.gemini/antigravity, the IDE in ~/.gemini/antigravity-ide, all
         # three share ~/.gemini/config, the IDE extensions keep their own agy in ~/.gemini/bin, and the installer
         # puts agy in ~/.local/bin (AppData/Local/agy/bin on Windows), which is often not on PATH.
         "detect": {"commands": ["agy", "antigravity"],
-                   "paths": [".agents/rules", ".agents/mcp_config.json", ".agents/hooks.json", ".agent"],
+                   "paths": [".agents/rules", ".agents/mcp_config.json", ".agents/hooks.json", ".agents/rules.json",
+                             ".agents/agents.json", ".agent"],
                    "home": [".gemini/antigravity-cli", ".gemini/antigravity", ".gemini/antigravity-ide",
                             ".gemini/config", ".gemini/bin/agy.version.json", ".local/bin/agy",
                             "AppData/Local/agy/bin"]},
@@ -431,34 +436,21 @@ BUILTIN = [
         # with frontmatter that has a valid `trigger` (a file without it is dropped silently); `trigger: glob` loads
         # the rule when the agent works on a file that matches `globs`, one quoted string of comma-separated
         # patterns; only the folder's own .md files are read (no subfolders); a file is cut at 24,000 bytes
-        # (doctor.SIZE_LIMITS). Built from that page; not run in a real Antigravity.
+        # (doctor.SIZE_LIMITS).
         "nested_agents_md": False,
         "rules": {"dir": ".agents/rules", "ext": ".md",
                   "fields": {"trigger": "glob", "globs": "{applies_to_spaced}", "description": "{description}"}},
-        # "tools" is an allowlist of built-in tools. What a custom agent WITHOUT it may do is not clear: the
-        # subagents page gives the default as `[]`, build-plugins as "All tools", the guide inside the App as a small
-        # read-only set. With an explicit list the three texts agree (the agent gets exactly these tools), so every
-        # specialist gets one: reading and searching, the three edit tools, the shell, and manage_task (a long
-        # command becomes a background task, which the agent follows with it). Every name is a standard tool name of
-        # antigravity.google/docs/hooks ("Supported tools"); view_file, replace_file_content, grep_search,
-        # run_command and find_by_name are Google's own examples for this field, and the agy changelog (1.2.7) says
-        # find_by_name, grep_search and list_dir stay "available to custom agents that explicitly list them in
-        # `tools`". An unmapped name can hang the subagent (subagents page, known issue): use no name from another
-        # source. Not tried in a real Antigravity; if a specialist hangs there, the fallback is the four names of
-        # the subagents page (view_file, replace_file_content, grep_search, run_command), set with a custom adapter
-        # (AgentKit/custom/adapters/antigravity.json, "extends": "antigravity").
-        # Left out on purpose: invoke_subagent, define_subagent and manage_subagents (no delegation below the
-        # Director; there is no per-agent switch for it, "subagent" only controls whether others may invoke the
-        # agent). MCP tools are not part of "tools": a custom agent gets the workspace's MCP servers unless
-        # "inheritMcp" is false (antigravity.google/docs/build-plugins, whose example has a `tools` list next to
-        # `inheritMcp: true`), so the read-only roles get that line and no editor tools, and their list stays the
-        # two reading tools.
+        # 10.46: active Antigravity tool names (antigravity.google/docs/hooks, subagents): read_file, write_file,
+        # edit_file, run_command, manage_task (retired legacy names view_file/write_to_file/replace_file_content can
+        # hang custom subagents; uak.py hooks still recognize both sets). subagent: true and mainAgent: false keep
+        # specialists out of the primary chat selector. Delegation tools (invoke_subagent, define_subagent,
+        # manage_subagents, schedule) are left out on purpose; hooks also enforce no-delegation and read-only shell
+        # limits on read-only roles (read_file + run_command with inheritMcp: false).
         "agents": {"dir": ".agents/agents", "ext": ".md", "format": "md",
                    "fields": {"name": "uak-{id}", "description": "{description}", "model": "inherit",
-                              "tools": ["view_file", "grep_search", "find_by_name", "list_dir", "write_to_file",
-                                        "replace_file_content", "multi_replace_file_content", "run_command",
-                                        "manage_task"]},
-                   "readonly_fields": {"tools": ["view_file", "grep_search"], "inheritMcp": False},
+                              "subagent": True, "mainAgent": False,
+                              "tools": ["read_file", "write_file", "edit_file", "run_command", "manage_task"]},
+                   "readonly_fields": {"tools": ["read_file", "run_command"], "inheritMcp": False},
                    "readonly_editor": None},
         # printed by setup on every run (so: no word "warning" in it)
         "notes": ["its specialists (.agents/agents, with a `tools` list) and folder rules (.agents/rules) follow "
@@ -471,22 +463,11 @@ BUILTIN = [
         # Hooks (antigravity.google/docs/hooks; the App, the IDE and agy all read <workspace>/.agents/hooks.json).
         # The file maps hook NAMES to their events, so AgentKit's entries sit under one name of their own ("key") and
         # other hooks in the file stay as they are. PreToolUse / PostToolUse take groups {"matcher", "hooks": [..]}
-        # ("" matches every tool: Google's texts name two sets of file tools, and an MCP tool has three possible
-        # names, so `uak hook` sorts the calls out itself); SessionStart and Stop take the handlers directly.
-        # A handler is {"type": "command", "command", "timeout" in SECONDS}. Input: JSON on stdin (toolCall.name,
-        # toolCall.args, conversationId, workspacePaths, cwd); answer: one JSON object on stdout with exit code 0.
-        # There is no SessionEnd, PreCompact or subagent event.
-        # The command runs through `sh -c` on macOS and Linux and through cmd.exe on Windows (agy changelog 1.5.8:
-        # "hook commands are now passed to cmd.exe exactly as written"; before 1.5.8 a Windows command with a double
-        # quote was skipped). No variable names the project folder; the working folder is the folder of hooks.json
-        # by the guide inside the Antigravity App (the public page gives it for plugin hooks only). So the `sh` line
-        # walks up from its working folder to the launcher, and the cmd line ("command_cmd", written where the file
-        # is this computer's own: local files or no version control, on Windows) tries one folder up and the folder
-        # itself, with no double quote unless the path has a space. A shared file keeps the `sh` line: setup and
-        # `uak doctor` say that Antigravity on Windows then has no hooks.
-        # A hook that fails does NOT block there (build-plugins: "failing open"), and project hooks load only in a
-        # trusted folder: no text says these hooks protect unless the session-start line arrived.
+        # ("" matches every tool: both active and legacy file tools, subagents, MCP); SessionStart and Stop take the
+        # handlers directly. Antigravity App 2.38+ / CLI 1.5.22+ send rootConversationId alongside conversationId and
+        # PostToolUse.result, so uak attributes subagent calls and counts specialist runs.
         "hooks": {"path": ".agents/hooks.json", "key": [ANTIGRAVITY_HOOK_NAME], "format": "antigravity",
+                  "attribution": True, "counts_runs": True,
                   "command": "d=\"$PWD\"; while [ ! -f \"$d/{uak}\" ] && [ \"$d\" != \"${{d%/*}}\" ]; "
                              "do d=\"${{d%/*}}\"; done; sh \"$d/{uak}\" hook {event} --agent antigravity",
                   "command_cmd": "if exist ..\\{uak_cmd} (..\\{uak_cmd} hook {event} --agent antigravity) else "
@@ -494,8 +475,7 @@ BUILTIN = [
                   "events": [{"name": "PreToolUse", "event": "pre-tool", "matcher": "", "timeout": 20},
                              {"name": "PostToolUse", "event": "post-tool", "matcher": "", "timeout": 20},
                              {"name": "SessionStart", "event": "session-start", "timeout": 30},
-                             # Stop (end of every turn) only rewrites the handoff note; uak answers {} (only
-                             # "continue" would keep the agent going)
+                             # Stop (end of every turn) rewrites the handoff note and updates overlay idle state; uak answers {}
                              {"name": "Stop", "event": "stop", "timeout": 10}]},
     },
     # ---------------------------------------------------------------- tier B (data-driven, best effort)
@@ -825,8 +805,8 @@ SCHEMA_KEYS = {"id", "name", "tier", "verified_against", "detect", "nested_agent
 # cmd.exe); "inner_quote": the `sh` line is one single-quoted word of an outer shell (Codex starts the user's own
 # shell, which need not be a POSIX one), so a single quote in the launcher's path is closed and reopened
 HOOKS_KEYS = {"path", "key", "format", "command", "command_powershell", "command_exec", "command_local",
-              "command_cmd", "command_windows", "inner_quote", "events", "attribution", "project_copy",
-              "handler_extra", "no_session_line"}
+              "command_cmd", "command_windows", "inner_quote", "events", "attribution", "counts_runs",
+              "project_copy", "handler_extra", "no_session_line"}
 # "claude" is also the file form of Codex (.codex/hooks.json), Qwen Code (.qwen/settings.json) and Factory Droid
 # (.factory/hooks.json): {event: [{"matcher", "hooks": [{"type": "command", "command", "timeout" in seconds}]}]}
 HOOK_FORMATS = ("claude", "cursor", "gemini", "copilot", "antigravity", "goose")

@@ -495,6 +495,43 @@ def hooks_state(project_dir):
             "known": isinstance(doc, dict)}
 
 
+# ---- 10.46: spawning extra (ad-hoc) agents (stored in AgentKit/project.json, separate from delegation) ----------------
+SPAWN_AGENT_MODES = (
+    ("never", "Not allowed",
+     "Only the installed AgentKit specialists may run. Creating or spawning extra ad-hoc agents is blocked."),
+    ("ask", "At user's request",
+     "The hook asks you first before the Director creates or spawns an extra ad-hoc agent (for example an adversarial reviewer)."),
+    ("always", "Always",
+     "The Director may create and spawn extra ad-hoc agents without asking. All project rules and read-only walls still hold."),
+)
+SPAWN_AGENT_VALID = tuple(row[0] for row in SPAWN_AGENT_MODES)
+
+
+def read_spawn_agents(project_dir):
+    """The project's spawn_agents setting ("never", "ask", or "always") from AgentKit/project.json ("ask" when unset)."""
+    doc, _why = _read(os.path.join(project_dir, "AgentKit", "project.json"))
+    answers = doc.get("answers") if isinstance(doc, dict) and isinstance(doc.get("answers"), dict) else {}
+    val = str(answers.get("spawn_agents") or "").strip().lower()
+    return val if val in SPAWN_AGENT_VALID else "ask"
+
+
+def set_spawn_agents(project_dir, mode):
+    """Save the project's spawn_agents setting into AgentKit/project.json (atomic write, Perforce checkout aware)."""
+    mode = str(mode or "").strip().lower()
+    if mode not in SPAWN_AGENT_VALID:
+        raise ValueError("spawn_agents must be one of: %s" % ", ".join(SPAWN_AGENT_VALID))
+    path = os.path.join(project_dir, "AgentKit", "project.json")
+    doc, why = _read(path)
+    if not isinstance(doc, dict):
+        raise OSError("AgentKit/project.json could not be read (%s)" % (why or "missing"))
+    answers = doc.get("answers")
+    if not isinstance(answers, dict):
+        answers = OrderedDict()
+        doc["answers"] = answers
+    answers["spawn_agents"] = mode
+    _write(path, doc, project_dir)
+
+
 # ---- 10.3: the accepted copy of a project's rules, in the app's folder ---------------------------------------------------
 def seal_path(project_dir, home):
     """The accepted copy's file for a project folder (uak.py seal_path works out the same name)."""

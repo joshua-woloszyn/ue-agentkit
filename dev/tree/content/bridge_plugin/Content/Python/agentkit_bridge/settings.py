@@ -4,7 +4,7 @@ import json
 import os
 import socket
 
-BRIDGE_VERSION = "10.45"
+BRIDGE_VERSION = "10.46"
 SERVER_NAME = "agentkit-bridge"
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8123

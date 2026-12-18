@@ -304,7 +304,7 @@ def _save_shared_settings(doc):
         os.replace(tmp, path)
     except (OSError, ValueError, TypeError):
         pass
-SAME_WHY = u"\u25bc"          # 7.7: in place of a why that is the same as the one of the row under it
+SAME_WHY = u"\u25b2"          # 10.46: in place of a why that is the same as the one of the row above it
 YOU = "you"                 # 7.6: who the human's own words are by, as a row of a group that goes on
 WORK_GAP = 3 * 3600.0       # 7.6: words this long after the last news of unfinished work begin a group of their own
 # 7.6: the agents that end their work with a report (the touched-files list). 7.7: every agent with hook lines (the
@@ -377,8 +377,8 @@ HELP = {
     "plan": "The agent's step list for this task: a tick is done, a ring is the step at work. Why: you see how far "
             "along the task is. \"Files planned\" opens the planned report: which files the plan will change, "
             "before anything changes.",
-    "actions": "Every action of this task, newest at the top: who did it, what, and why (\u25bc: the same why as "
-               "the row below). Scroll with the mouse wheel. Why: a full trail of what happened, in plain words.",
+    "actions": "Every action of this task, newest at the top: who did it, what, and why (\u25b2: the same why as "
+               "the row above; hover to read it). Scroll with the mouse wheel. Why: a full trail of what happened, in plain words.",
     "team": "The Director on top and the specialists below. A lit badge is working now; a moving line shows work "
             "handed over. Why: you see who is busy.",
     "files": "The files of this task, by folder: a filled square is a changed file, an outline a file that was only "
@@ -1495,7 +1495,8 @@ def file_tip(path, f):
     its changes."""
     n = int(f.get("edit") or 0)
     how = ("changed %d times" % n if n > 1 else "changed") if n else "read, not changed"
-    return "%s\n%s, last by %s%s" % (path, how, role_label(f.get("who")),
+    who = f.get("label") or role_label(f.get("who"))
+    return "%s\n%s, last by %s%s" % (path, how, who,
                                     "\nClick to see what changed and why." if n else "")
 
 
@@ -1565,7 +1566,8 @@ def change_blocks(recs, steps):
         who = near[0][1] if near else (rec.get("who") or DIRECTOR)
         name = str(rec.get("path") or "").rsplit("/", 1)[-1]
         lines = [ln for ln in rec.get("lines") or [] if isinstance(ln, list) and len(ln) == 4]
-        out.append({"ts": ts, "who": who, "what": near[0][3] if near else "Editing %s" % name,
+        out.append({"ts": ts, "who": who, "label": str(rec.get("label") or ""),
+                    "what": near[0][3] if near else "Editing %s" % name,
                     "why": (near[0][4] if near else "") or "", "lines": lines, "cut": int(rec.get("cut") or 0),
                     "note": str(rec.get("note") or ""),
                     "added": sum(1 for ln in lines if ln[0] == "+"), "removed": sum(1 for ln in lines if ln[0] == "-")})
@@ -2008,16 +2010,20 @@ class Feed(object):
         # (ts, who, kind, what, why), newest last. 7.1: `why` is the why of the status line (`uak now ... --why`)
         # that was current for that agent when the action came ("" when there was none): the tooltip of the row
         self.steps = []
-        self.whys = {}              # 7.1: who (None: a line without a name) -> (ts, why) of its latest status line
-        self.active = {}            # who -> ts of the specialists that are running
-        self.worked = set()         # everyone who did something in this task
-        self.files = {}             # relative path -> {"edit": n, "read": n, "ts": t, "who": who}
+        self.step_keys = []         # 10.46: parallel actor key per step (keeps steps 5-tuple & UUID-free)
+        self.whys = {}              # 7.1: actor key (None: a line without a name) -> (ts, why) of latest status line
+        self.active = {}            # actor key -> ts of the specialists/helpers that are running
+        self.worked = set()         # actor keys that did something in this task
+        self.ephemeral = {}         # 10.46: actor key -> {"who", "label", "started", "stopped"} (capped at 24)
+        self.actor_meta = {}        # 10.46: actor key -> {"who", "label"} for display/color lookup (capped at 64)
+        self.static_note = {}       # 10.46: static uak-* role -> custom Role note for hover tooltip
+        self.files = {}             # relative path -> {"edit": n, "read": n, "ts": t, "who": who, "label": ...}
         self.build = None           # {"ok": bool, "errors": n, "ts": t}
         self.tests = None           # {"passed": n, "failed": n, "ts": t, "names": the tests that failed}
         self.finished = 0.0         # when the last turn ended
         self.last = 0.0
         self.plan = []              # the agent's own step list: [{"id", "text", "status"}], in its order
-        self.now_by = {}            # who -> the latest work line of each specialist that runs right now
+        self.now_by = {}            # actor key -> the latest work line of each specialist/helper running right now
         self.task_started = 0.0     # when the task began (the timer)
         self.list_ts = 0.0          # when an agent sent this task's touched-files list
         self.list_body = None       # (format, body) when the line carries the list itself
@@ -2046,16 +2052,82 @@ class Feed(object):
         self.waiting = None         # 7.91: the question to the human that is open (_keep_waiting)
 
     # what belongs to one task; everything else (the roles, the history) goes on from task to task
-    PER_TASK = ("current", "say", "task", "steps", "worked", "files", "build", "tests", "finished", "last", "plan",
-                "task_started", "list_ts", "list_body", "list_planned", "list_passed", "hint", "session",
-                "own_start", "provisional", "asked")
+    PER_TASK = ("current", "say", "task", "steps", "step_keys", "worked", "ephemeral", "actor_meta", "static_note",
+                "files", "build", "tests", "finished", "last", "plan", "task_started", "list_ts", "list_body",
+                "list_planned", "list_passed", "hint", "session", "own_start", "provisional", "asked")
+
+    def base_role(self, key):
+        """Base role id for an actor key (resolves ephemeral instance IDs to their underlying role, never a UUID)."""
+        if not key:
+            return DIRECTOR
+        meta = self.ephemeral.get(key) or self.actor_meta.get(key)
+        if isinstance(meta, dict) and meta.get("who"):
+            return str(meta["who"])
+        return str(key)
+
+    def actor_label(self, key):
+        """Human-readable display name for an actor key (prefers short custom label, else role_label of base role)."""
+        if not key:
+            return "Director"
+        meta = self.ephemeral.get(key) or self.actor_meta.get(key)
+        if isinstance(meta, dict) and meta.get("label"):
+            return str(meta["label"])
+        return role_label(self.base_role(key))
+
+    def actor_short(self, key):
+        """Compact label for a TEAM badge (1-3 words for ephemeral helpers, role_short for static roles)."""
+        if not key:
+            return "Director"
+        meta = self.ephemeral.get(key) or self.actor_meta.get(key)
+        if isinstance(meta, dict) and meta.get("label"):
+            return str(meta["label"])
+        return role_short(self.base_role(key))
+
+    def _note_actor(self, key, who, label, ephemeral, ts, running=None):
+        """Track actor metadata and upsert ephemeral badge state (bounded to prevent unbounded growth)."""
+        if key != who or label:
+            prev_m = self.actor_meta.get(key) if isinstance(self.actor_meta.get(key), dict) else {}
+            self.actor_meta[key] = {"who": who, "label": label or prev_m.get("label") or ""}
+            if len(self.actor_meta) > 64:
+                drop = next((k for k in self.actor_meta if k not in self.active and k not in self.ephemeral), None)
+                if drop is not None:
+                    self.actor_meta.pop(drop, None)
+        if ephemeral:
+            prev = self.ephemeral.get(key) if isinstance(self.ephemeral.get(key), dict) else None
+            lbl = label or (prev.get("label") if prev else "") or role_label(who)
+            started = prev["started"] if prev else ts
+            stopped = 0.0 if running is True else (ts if running is False else (prev["stopped"] if prev else 0.0))
+            self.ephemeral[key] = {"who": who, "label": lbl, "started": started, "stopped": stopped}
+            while len(self.ephemeral) > 24:
+                stopped_keys = [k for k, v in self.ephemeral.items() if k != key and k not in self.active]
+                victim = min(stopped_keys, key=lambda k: self.ephemeral[k].get("stopped") or self.ephemeral[k].get("started", 0)) \
+                    if stopped_keys else next((k for k in self.ephemeral if k != key), None)
+                if victim is None:
+                    break
+                self.ephemeral.pop(victim, None)
+
+    def _prune_stopped_ephemeral(self):
+        """Drop finished ephemeral helpers at the start of a new user turn while keeping still-running ones."""
+        for k in [k for k in self.ephemeral if k not in self.active]:
+            self.ephemeral.pop(k, None)
+            self.worked.discard(k)
+
+    def step_key_list(self):
+        """Return step_keys aligned to len(self.steps) (defensive against legacy snapshots)."""
+        n = len(self.steps)
+        keys = list(getattr(self, "step_keys", ()))
+        if len(keys) < n:
+            keys.extend(st[1] for st in self.steps[len(keys):])
+        elif len(keys) > n:
+            keys = keys[-n:]
+        return keys
 
     def snapshot(self):
         """This task as it stands, as a Feed of its own that nothing is added to any more."""
         past = Feed(self.roles)
         for key in self.PER_TASK:
             value = getattr(self, key)
-            if key == "files":
+            if key in ("files", "ephemeral", "actor_meta"):
                 value = dict((k, dict(v)) for k, v in value.items())
             elif key == "plan":
                 value = [dict(x) for x in value]
@@ -2095,7 +2167,10 @@ class Feed(object):
         group keeps its request (its name) and its start; the newer plan, report and step list are this one's."""
         prev = self.history.pop()
         rows = [(self.task_started, YOU, "say", self.task, "")] if self.task and self.asked else []
+        prev_keys = prev.step_key_list()
+        cur_keys = self.step_key_list()
         self.steps = (prev.steps + rows + self.steps)[-STEPS_MAX:]
+        self.step_keys = (prev_keys + ([YOU] if rows else []) + cur_keys)[-STEPS_MAX:]
         files = dict((k, dict(v)) for k, v in prev.files.items())
         for path, f in self.files.items():
             g = files.get(path)
@@ -2105,8 +2180,19 @@ class Feed(object):
                 g["edit"], g["read"] = g["edit"] + f["edit"], g["read"] + f["read"]
                 if f["ts"] >= g["ts"]:
                     g["ts"], g["who"] = f["ts"], f["who"]
+                    if f.get("label"):
+                        g["label"] = f["label"]
         self.files = files
         self.worked = set(prev.worked) | self.worked
+        merged_eph = dict((k, dict(v)) for k, v in getattr(prev, "ephemeral", {}).items())
+        merged_eph.update(self.ephemeral)
+        self.ephemeral = merged_eph
+        merged_meta = dict((k, dict(v)) for k, v in getattr(prev, "actor_meta", {}).items())
+        merged_meta.update(self.actor_meta)
+        self.actor_meta = merged_meta
+        merged_notes = dict(getattr(prev, "static_note", {}))
+        merged_notes.update(self.static_note)
+        self.static_note = merged_notes
         self.build, self.tests = self.build or prev.build, self.tests or prev.tests
         self.plan = self.plan or [dict(x) for x in prev.plan]
         if not self.list_ts or self.list_passed:
@@ -2123,6 +2209,8 @@ class Feed(object):
         prev = self._open_before() if self.provisional else None
         if prev is not None and (prev.planning() or prev.own_start) and self.task:
             self.steps.insert(0, (self.task_started, YOU, "say", self.task, ""))
+            self.step_keys = [YOU] + self.step_key_list()[:-1] if len(self.steps) > len(self.step_keys) else \
+                [YOU] + list(self.step_keys)
             self.task = prev.title()
         self.provisional = False
 
@@ -2148,17 +2236,27 @@ class Feed(object):
                 cut = st[0]
             elif st[0] > cut:
                 break
-        moved = [st for st in self.steps if st[0] > cut]
+        pairs = list(zip(self.steps, self.step_key_list()))
+        moved_pairs = [(st, k) for st, k in pairs if st[0] > cut]
+        kept_pairs = [(st, k) for st, k in pairs if st[0] <= cut]
+        moved = [st for st, _k in moved_pairs]
+        moved_keys = [k for _st, k in moved_pairs]
         files = dict((k, dict(v)) for k, v in self.files.items() if v["ts"] > cut)
-        self.steps = [st for st in self.steps if st[0] <= cut]
+        self.steps = [st for st, _k in kept_pairs]
+        self.step_keys = [k for _st, k in kept_pairs]
         self.files = dict((k, v) for k, v in self.files.items() if v["ts"] <= cut)
         if not self.finished:
             self.finished = max([cut] + [st[0] for st in self.steps])
         title, plan, say, whys, current = self.title(), [dict(x) for x in self.plan], self.say, self.whys, self.current
+        eph_keep = dict((k, dict(v)) for k, v in self.ephemeral.items() if k in moved_keys or k in self.active)
+        meta_keep = dict((k, dict(v)) for k, v in self.actor_meta.items() if k in moved_keys or k in self.active)
         self._new_task()                # the plan's group goes to the history; its planned report goes on
         self.task, self.task_started = title, moved[0][0] if moved else ts
-        self.steps, self.files, self.plan, self.say, self.whys = moved, files, plan, say, dict(whys)
-        self.worked = set(st[1] for st in moved if st[1] != YOU)
+        self.steps, self.step_keys, self.files, self.plan, self.say, self.whys = \
+            moved, moved_keys, files, plan, say, dict(whys)
+        self.worked = set(k for st, k in moved_pairs if st[1] != YOU) | set(self.active)
+        self.ephemeral.update(eph_keep)
+        self.actor_meta.update(meta_keep)
         self.current, self.finished = current, 0.0
 
     def _goes_on(self, ts):
@@ -2175,16 +2273,21 @@ class Feed(object):
     def _split_at(self, ts0):
         """7.6: the human's words at ts0 went on with the work, but the agent began a new task with them (`uak
         start`): the group ends before them, and they begin the next group with what came after."""
-        moved = [st for st in self.steps if st[0] >= ts0]
-        words = moved[0][3] if moved and moved[0][1] == YOU else ""
+        pairs = list(zip(self.steps, self.step_key_list()))
+        moved_pairs = [(st, k) for st, k in pairs if st[0] >= ts0]
+        kept_pairs = [(st, k) for st, k in pairs if st[0] < ts0]
+        words = moved_pairs[0][0][3] if moved_pairs and moved_pairs[0][0][1] == YOU else ""
         if words:
-            moved = moved[1:]
+            moved_pairs = moved_pairs[1:]
         files = dict((k, dict(v)) for k, v in self.files.items() if v["ts"] >= ts0)
-        self.steps = [st for st in self.steps if st[0] < ts0]
+        self.steps = [st for st, _k in kept_pairs]
+        self.step_keys = [k for _st, k in kept_pairs]
         current = self.current
         self._new_task()
         self.task, self.task_started, self.asked, self.current = words, ts0, True, current
-        self.steps, self.files = moved, files
+        self.steps = [st for st, _k in moved_pairs]
+        self.step_keys = [k for _st, k in moved_pairs]
+        self.files = files
         self.finished = 0.0
 
     def title(self):
@@ -2232,7 +2335,7 @@ class Feed(object):
 
     def working(self, now):
         """True while the task is being worked on, as far as the window can tell."""
-        return bool(self.task or self.steps or self.current) and not self.finished and not self.quiet(now)
+        return bool(self.task or self.steps or self.current or self.active) and not self.finished and not self.quiet(now)
 
     def elsewhere(self):
         return []                   # one feed is one session (Board has more)
@@ -2248,11 +2351,12 @@ class Feed(object):
     def waiting(self, now=None):
         return []                   # one feed is one session (Board has more)
 
-    def why_for(self, who, ts):
+    def why_for(self, who, ts, key=None):
         """7.1: the why an action of `who` at `ts` belongs to: the why of that agent's own latest status line in
         this task. A line without a name is the Director's, and a specialist's when it came no more than 30
         seconds before the action (the headline reads it the same way, see view). "" when there is none."""
-        own, anon = self.whys.get(who), self.whys.get(None)
+        own = (self.whys.get(key) if key else None) or self.whys.get(who)
+        anon = self.whys.get(None)
         if anon and (who == DIRECTOR or ts - anon[0] <= 30) and (not own or anon[0] >= own[0]):
             own = anon
         return own[1] if own else ""
@@ -2268,9 +2372,18 @@ class Feed(object):
         who = str(e.get("who") or DIRECTOR)
         if who in ("main", "unknown", ""):
             who = DIRECTOR
+        aid = str(e.get("id") or "").strip()[:64]
+        label = str(e.get("label") or "").strip()[:40]
+        explicit_eph = bool(e.get("ephemeral"))
+        is_static = who != DIRECTOR and (who in self.roles or who.lower().startswith("uak-"))
+        ephemeral = bool(who != DIRECTOR and (explicit_eph or (aid and aid in self.ephemeral) or not is_static))
+        actor_key = (aid or who) if ephemeral else who
         self.last = max(self.last, ts)
         if e.get("agent") in REPORTING_AGENTS:
             self.reports_seen = True        # 7.6: its work ends with a report, also before the first one is seen
+        if kind == "session":
+            self._prune_stopped_ephemeral()
+            return
         if kind in ("prompt", "start"):
             text = str(e.get("what") or "").strip()
             self.prompts_seen = self.prompts_seen or kind == "prompt"
@@ -2300,11 +2413,14 @@ class Feed(object):
                         self._join_back()   # the request before was a word on the plan, or on the task before it
                 if self.reports_seen and self.has_work() and not self.reported() and \
                         ts - max(self.news(), self.finished) < WORK_GAP:
+                    self._prune_stopped_ephemeral()
                     self.steps.append((ts, YOU, "say", text, ""))
+                    self.step_keys.append(YOU)
                     del self.steps[:-STEPS_MAX]
+                    del self.step_keys[:-STEPS_MAX]
                     self.cont, self.finished = ts, 0.0
-                    self.current = {"ts": ts, "who": DIRECTOR, "kind": "think", "what": "Reading your request",
-                                    "detail": "", "first": True}
+                    self.current = {"ts": ts, "who": DIRECTOR, "key": DIRECTOR, "kind": "think",
+                                    "what": "Reading your request", "detail": "", "first": True}
                     return
             leaving_open = bool(self.task or self.steps) and not self.has_work() and not self.reported()
             self._new_task()
@@ -2312,38 +2428,73 @@ class Feed(object):
             self.own_start = kind == "start"
             self.task, self.task_started, self.asked = text, ts, kind == "prompt"
             self.finished = 0.0
-            self.current = {"ts": ts, "who": DIRECTOR, "kind": "think", "what": "Reading your request", "detail": "",
-                            "first": True}
+            self.current = {"ts": ts, "who": DIRECTOR, "key": DIRECTOR, "kind": "think",
+                            "what": "Reading your request", "detail": "", "first": True}
             return
         if kind == "say":
             self._next_turn(ts)
-            self.say = {"ts": ts, "who": who if e.get("who") else None, "what": str(e.get("what") or ""),
-                        "why": str(e.get("why") or "")}
+            if ephemeral:
+                self._note_actor(actor_key, who, label, True, ts, running=True)
+                self.active[actor_key] = ts
+            elif is_static and label:
+                self.static_note[who] = label
+            self.say = {"ts": ts, "who": who if e.get("who") else None,
+                        "key": actor_key if (e.get("who") or aid) else None,
+                        "what": str(e.get("what") or ""), "why": str(e.get("why") or "")}
             self.hint = self.hint or self.say["what"]
             self.finished = 0.0
             self.task_started = self.task_started or ts
-            self.worked.add(who)
-            if who != DIRECTOR and who not in self.roles:
+            self.worked.add(actor_key)
+            if is_static and not ephemeral and who not in self.roles:
                 self.roles.append(who)
             # 7.1: every action of this agent from here to its next status line belongs to this line's why
-            self.whys[who if e.get("who") else None] = (ts, self.say["why"])
+            self.whys[actor_key if (e.get("who") or aid) else None] = (ts, self.say["why"])
             # the agent's own words are a row of the task's history too (6.8): in an agent without hook lines they
             # are all there is
-            if self.say["what"] and (not self.steps or self.steps[-1][1:4] != (who, "say", self.say["what"])):
+            last_k = self.step_keys[-1] if self.step_keys else (self.steps[-1][1] if self.steps else "")
+            if self.say["what"] and (not self.steps or self.steps[-1][1:4] != (who, "say", self.say["what"]) or
+                                     last_k != actor_key):
                 self.steps.append((ts, who, "say", self.say["what"], self.say["why"]))
+                self.step_keys.append(actor_key)
                 del self.steps[:-STEPS_MAX]
+                del self.step_keys[:-STEPS_MAX]
             elif self.say["what"] and self.say["why"]:
                 self.steps[-1] = self.steps[-1][:4] + (self.say["why"],)       # the same words again, with a why
             return
         if kind == "sub-start":
-            self.active[who] = ts
-            self.worked.add(who)
-            if who not in self.roles and who != DIRECTOR:
-                self.roles.append(who)
+            self.finished = 0.0
+            # Parallel same-role promotion: move single-instance static slot into per-instance ephemeral entry
+            if ephemeral and aid and who in self.active and who != actor_key:
+                prev_ts = self.active.pop(who)
+                prev_now = self.now_by.pop(who, None)
+                if prev_now is not None:
+                    self.now_by[actor_key] = prev_now
+                self._note_actor(actor_key, who, label, True, prev_ts, running=True)
+            else:
+                self._note_actor(actor_key, who, label, ephemeral, ts, running=True)
+            self.active[actor_key] = ts
+            self.worked.add(actor_key)
+            if is_static and not ephemeral:
+                if who not in self.roles:
+                    self.roles.append(who)
+                if label:
+                    self.static_note[who] = label
             return
         if kind == "sub-stop":
-            self.active.pop(who, None)
-            self.now_by.pop(who, None)
+            stop_key = aid if (aid and (aid in self.ephemeral or aid in self.active)) else actor_key
+            self.active.pop(stop_key, None)
+            self.now_by.pop(stop_key, None)
+            if stop_key in self.ephemeral:
+                self.ephemeral[stop_key]["stopped"] = ts
+            elif ephemeral and stop_key != DIRECTOR:
+                self._note_actor(stop_key, who, label, True, ts, running=False)
+            return
+        if kind == "sub-stop-all":
+            for k in list(self.active):
+                if k in self.ephemeral:
+                    self.ephemeral[k]["stopped"] = ts
+            self.active.clear()
+            self.now_by.clear()
             return
         if kind in ("list", "report"):  # the report of this task (7.5: or the planned report). 7.8: "report",
             # attached with `uak report`; "list" until 7.7, copied from the chat
@@ -2394,6 +2545,10 @@ class Feed(object):
                               "names": [str(n) for n in names if isinstance(n, str) and n.strip()][:6]}
             return
         if kind == "after":         # the call that was asked about has run: the question is answered
+            w = getattr(self, "waiting", None)
+            if w and (aid or e.get("who")):
+                if (w.get("key") or w.get("who")) != actor_key:
+                    return          # another subagent finished a tool; keep this wait open
             self.waiting = None
             if self.current and self.current["kind"] == "wait":
                 self.current = dict(self.current, kind="think", what="Carrying on", detail="", ts=ts)
@@ -2402,6 +2557,9 @@ class Feed(object):
             self.waiting = None
             self.finished = ts
             self.pending = None
+            for k in list(self.ephemeral):
+                if not self.ephemeral[k].get("stopped"):
+                    self.ephemeral[k]["stopped"] = ts
             self.active.clear()
             self.now_by.clear()
             return
@@ -2417,25 +2575,34 @@ class Feed(object):
             self._work_starts(ts)       # 7.7: before the row: the plan's group may end here
         self.finished = 0.0
         self.task_started = self.task_started or ts     # 6.9: a task no line announced began with its first action
+        if ephemeral:
+            # Also re-activates a previously stopped subagent if woken directly by the user
+            self._note_actor(actor_key, who, label, True, ts, running=True)
+            self.active[actor_key] = ts
+        elif is_static and label:
+            self.static_note[who] = label
         what = str(e.get("what") or KIND_WORDS.get(kind, kind))
-        self.current = {"ts": ts, "who": who, "kind": kind, "what": what, "detail": str(e.get("detail") or ""),
-                        "target": str(e.get("target") or "")}
-        self._keep_waiting(e, kind, who, ts)
-        self.worked.add(who)
-        why = self.why_for(who, ts)
-        if who != DIRECTOR:
-            self.now_by[who] = {"ts": ts, "kind": kind, "what": what, "why": why}
+        self.current = {"ts": ts, "who": who, "key": actor_key, "kind": kind, "what": what,
+                        "detail": str(e.get("detail") or ""), "target": str(e.get("target") or "")}
+        self._keep_waiting(e, kind, who, ts, actor_key)
+        self.worked.add(actor_key)
+        why = self.why_for(who, ts, key=actor_key)
+        if actor_key != DIRECTOR:
+            self.now_by[actor_key] = {"ts": ts, "who": who, "kind": kind, "what": what, "why": why}
         if isinstance(e.get("todos"), list):        # the whole list at once (TodoWrite)
             self._todos(e, who)
-        if who != DIRECTOR and who not in self.roles:
+        if is_static and not ephemeral and who not in self.roles:
             self.roles.append(who)
         if kind == "delegate" and e.get("target"):
             target = str(e["target"])
-            if target not in self.roles and target != DIRECTOR:
+            if target not in self.roles and target != DIRECTOR and target.lower().startswith("uak-"):
                 self.roles.append(target)
-        if not self.steps or self.steps[-1][1:4] != (who, kind, what):
+        last_k = self.step_keys[-1] if self.step_keys else (self.steps[-1][1] if self.steps else "")
+        if not self.steps or self.steps[-1][1:4] != (who, kind, what) or last_k != actor_key:
             self.steps.append((ts, who, kind, what, why))
+            self.step_keys.append(actor_key)
             del self.steps[:-STEPS_MAX]
+            del self.step_keys[:-STEPS_MAX]
         files = e.get("files")
         for item in files if isinstance(files, (list, tuple)) else []:
             if isinstance(item, str):
@@ -2449,24 +2616,31 @@ class Feed(object):
             f = self.files.setdefault(path, {"edit": 0, "read": 0, "ts": ts, "who": who})
             f[mode] += 1
             f["ts"], f["who"] = ts, who
+            if label:
+                f["label"] = label
+            elif ephemeral:
+                f["label"] = self.actor_label(actor_key)
+            else:
+                f.pop("label", None)
 
-    def _keep_waiting(self, e, kind, who, ts):
+    def _keep_waiting(self, e, kind, who, ts, actor_key=None):
         """7.91: a question to the human stays the headline until it is over: the agent that asked does something
         else (another tool, or the same one later than WAIT_GRACE), the call it asked about has run ("after"), the
         turn ends or a new request comes. The work of other agents meanwhile goes into the actions, not over it."""
+        key = actor_key or who
         tool = str(e.get("tool") or "")
         if kind == "wait":
-            self.waiting = {"ts": ts, "who": who, "tool": tool, "what": self.current["what"],
+            self.waiting = {"ts": ts, "who": who, "key": key, "tool": tool, "what": self.current["what"],
                             "detail": self.current["detail"]}
             return
         w = getattr(self, "waiting", None)
         if not w:
             return
-        if who == w["who"] and ((tool and w["tool"] and tool != w["tool"]) or ts - w["ts"] > WAIT_GRACE):
+        if key == (w.get("key") or w["who"]) and ((tool and w["tool"] and tool != w["tool"]) or ts - w["ts"] > WAIT_GRACE):
             self.waiting = None
             return
-        self.current = {"ts": w["ts"], "who": w["who"], "kind": "wait", "what": w["what"], "detail": w["detail"],
-                        "target": ""}
+        self.current = {"ts": w["ts"], "who": w["who"], "key": w.get("key") or w["who"], "kind": "wait",
+                        "what": w["what"], "detail": w["detail"], "target": ""}
 
     def _next_turn(self, ts):
         """Work after a turn has ended. An agent that tells the window about each request (Claude Code) starts its
@@ -2491,11 +2665,17 @@ class Feed(object):
         # request of its own, and the work it starts is what the preview is about. Its own list replaces it. 7.6:
         # not from a group that did the work already: the plan was that group's
         keep = self.list_planned and self.list_ts and not self.list_passed and not self.has_work()
-        if self.steps or self.task:         # the task that ends here goes to the history, whole
+        if self.steps or self.task:         # the task that ends here goes to the history, whole (with its ephemeral team)
             self.history.append(self.snapshot())
             del self.history[:-HISTORY_MAX]
-        self.steps, self.files, self.worked, self.build, self.tests, self.say = [], {}, set(), None, None, None
-        self.now_by, self.whys = {}, {}     # 7.1: a status line's why counts for its own task only
+        self.steps, self.step_keys, self.files, self.build, self.tests, self.say = [], [], {}, None, None, None
+        # 10.46: keep only still-running background subagents across the new prompt boundary
+        self.ephemeral = dict((k, dict(v)) for k, v in self.ephemeral.items() if k in self.active)
+        self.actor_meta = dict((k, dict(v)) for k, v in self.actor_meta.items() if k in self.active)
+        self.static_note = dict((k, v) for k, v in self.static_note.items() if k in self.active)
+        self.worked = set(self.active)
+        self.now_by = dict((k, v) for k, v in self.now_by.items() if k in self.active)
+        self.whys = {}                      # 7.1: a status line's why counts for its own task only
         if keep:
             self.list_passed = True
         else:
@@ -2642,45 +2822,55 @@ class Feed(object):
         return sum(1 for p in self.plan if p["status"] == "completed")
 
     def others_at_work(self, headline_who):
-        """The specialists that run now beside the one in the headline: [(who, its latest line)], oldest first."""
+        """The specialists/helpers that run now beside the one in the headline: [(actor_key, its latest line)], oldest first."""
         return sorted(((w, line) for w, line in self.now_by.items() if w in self.active and w != headline_who),
                       key=lambda item: self.active.get(item[0], 0))
 
     # -- what to show ---------------------------------------------------------------------------------------------
     def view(self, now=None):
-        """The headline block: {"kind", "who", "what", "sub", "why"} for this moment."""
+        """The headline block: {"kind", "who", "key", "what", "sub", "why"} for this moment."""
         now = now or time.time()
         cur = self.current
         if self.frozen:             # a task of the history: how it ended
             took = max(0, self.finished - self.task_started)
-            return {"kind": "done", "who": DIRECTOR, "what": self.title() or "A task without a name",
+            return {"kind": "done", "who": DIRECTOR, "key": DIRECTOR, "what": self.title() or "A task without a name",
                     "sub": "%s %s, after %s" % ("Finished" if self.closed else "Ended", stamp(self.finished, now),
                                                 clock(took)),
                     "why": "", "since": self.finished}
         if self.finished and (not cur or self.finished >= cur["ts"]):
-            return {"kind": "done" if now - self.finished < 30 else "idle", "who": DIRECTOR,
+            return {"kind": "done" if now - self.finished < 30 else "idle", "who": DIRECTOR, "key": DIRECTOR,
                     "what": "Finished" if now - self.finished < 30 else "Waiting for your next request",
                     "sub": short(self.task, 90) if self.task else "", "why": "", "since": self.finished}
         say = self.say
         if self.quiet(now):
             # silence for longer than the work explains: say so, and say what the last sign of life was
             last = cur["what"] if (cur and (not say or cur["ts"] >= say["ts"])) else (say["what"] if say else "")
-            return {"kind": "quiet", "who": cur["who"] if cur else DIRECTOR,
+            cwho = cur["who"] if cur else DIRECTOR
+            ckey = (cur.get("key") or cwho) if cur else DIRECTOR
+            return {"kind": "quiet", "who": cwho, "key": ckey,
                     "what": "No news since %s" % stamp(self.news(), now), "sub": ("Last: " + last) if last else "",
                     "why": ("for: " + self.task) if self.task else "", "since": self.news()}
         if not cur:
             if say and say["what"]:
                 # only the agent's own words so far (an agent without hook lines, or the very start of a task)
-                return {"kind": "think", "who": say["who"] or DIRECTOR, "what": say["what"], "sub": "",
+                swho = say["who"] or DIRECTOR
+                skey = say.get("key") or swho
+                return {"kind": "think", "who": swho, "key": skey, "what": say["what"], "sub": "",
                         "why": say["why"] or (("for: " + self.task) if self.task else ""), "since": say["ts"]}
-            return {"kind": "idle", "who": DIRECTOR, "what": "No agent is working", "sub": "", "why": "", "since": now}
+            return {"kind": "idle", "who": DIRECTOR, "key": DIRECTOR, "what": "No agent is working", "sub": "",
+                    "why": "", "since": now}
         kind = cur["kind"]
         if now - self.news() > IDLE_AFTER and kind != "wait":
             kind = "think"
         what, sub, why = cur["what"], cur["detail"], ""
+        cur_key = cur.get("key") or cur["who"]
+        say_key = say.get("key") if say else None
         # an agent's own line counts for its own work only, and never hides a question, a stop or a hand-off
-        mine = bool(say) and say["who"] in (None, cur["who"]) and (say["who"] is not None or cur["who"] == DIRECTOR
-                                                                   or say["ts"] >= cur["ts"] - 30)
+        if say and say_key and cur_key and say_key != cur_key and say["who"] is not None:
+            mine = False
+        else:
+            mine = bool(say) and (say["who"] in (None, cur["who"]) or (say_key and say_key == cur_key)) and \
+                (say["who"] is not None or cur["who"] == DIRECTOR or say["ts"] >= cur["ts"] - 30)
         if mine and say["what"] and now - say["ts"] < SAY_FRESH and kind not in ("wait", "blocked", "delegate"):
             sub = cur["what"] if cur["what"] != say["what"] else cur["detail"]
             if cur.get("first"):
@@ -2690,7 +2880,8 @@ class Feed(object):
             why = say["why"]
         elif self.task:
             why = "for: " + self.task
-        return {"kind": kind, "who": cur["who"], "what": what, "sub": sub, "why": why, "since": cur["ts"]}
+        return {"kind": kind, "who": cur["who"], "key": cur_key, "what": what, "sub": sub, "why": why,
+                "since": cur["ts"]}
 
 
 class Board(object):
@@ -2767,7 +2958,8 @@ class Board(object):
         sid = e.get("session")
         sid = str(sid).strip() if isinstance(sid, (str, int)) and not isinstance(sid, bool) else ""
         who = str(e.get("who") or "")
-        helper = who not in ("", DIRECTOR, "main", "unknown")
+        aid = str(e.get("id") or "").strip()[:64]
+        helper = who not in ("", DIRECTOR, "main", "unknown") or bool(aid)
         if sid in self.feeds and sid:
             return self.feeds[sid]
         if sid and not helper:
@@ -2783,7 +2975,8 @@ class Board(object):
             return feed
         if helper:
             for feed in self.feeds.values():
-                if who in feed.active:
+                if (aid and aid in feed.active) or (who and who in feed.active) or \
+                        (who and any(feed.base_role(k) == who for k in feed.active)):
                     return feed
         return self._front or (self.feeds[""] if "" in self.feeds else self._new(""))
 
@@ -8051,7 +8244,7 @@ class Overlay(object):
             text.insert("end", "%d change%s in this task: %d line%s added, %d removed. Oldest first.\n" % (
                 len(blocks), "" if len(blocks) == 1 else "s", added, "" if added == 1 else "s", removed), ("sum",))
         for b in blocks:
-            text.insert("end", role_label(b["who"]), ("who",))
+            text.insert("end", b.get("label") or role_label(b["who"]), ("who",))
             text.insert("end", "   " + time.strftime("%H:%M:%S", time.localtime(b["ts"])) + "\n", ("when",))
             text.insert("end", "What: %s\n" % b["what"], ("what",))
             why = " ".join(str(b["why"]).split())
@@ -8319,13 +8512,15 @@ class Overlay(object):
 
     # -- drawing ----------------------------------------------------------------------------------------------------
     def role_color(self, who):
-        if who in (DIRECTOR, YOU):          # 7.6: the human's own words in a group that goes on
+        df = getattr(self, "df", None)
+        base = df.base_role(who) if (df is not None and hasattr(df, "base_role")) else (who or DIRECTOR)
+        if base in (DIRECTOR, YOU):         # 7.6: the human's own words in a group that goes on
             return TEXT
-        if who not in self.colors:
+        if base not in self.colors:
             order = self.feed.roles
-            i = order.index(who) if who in order else len(self.colors)
-            self.colors[who] = ROLE_COLORS[i % len(ROLE_COLORS)]
-        return self.colors[who]
+            i = order.index(base) if base in order else len(self.colors)
+            self.colors[base] = ROLE_COLORS[i % len(ROLE_COLORS)]
+        return self.colors[base]
 
     def fit(self, text, font, width):
         text = " ".join(str(text or "").split())
@@ -8864,12 +9059,13 @@ class Overlay(object):
             timer = clock(df.until(now) - df.task_started)
         end = self._top_buttons(W, s)[0][1] - 4 * s - ((f_small.measure(timer) + 18 * s) if timer else 0)
         who = v["who"] if busy or kind == "wait" else ""
+        wkey = (v.get("key") or who) if who else ""
+        wname = df.actor_label(wkey) if wkey else ""
         what = " ".join(str(v["what"] or KIND_WORDS.get(kind, kind)).split())
         why = " ".join(str(v.get("why") or "").split())
         if who:
-            name = role_label(who)
-            c.create_text(x, hh / 2, anchor="w", text=name, fill=self.role_color(who), font=f_name)
-            x += f_name.measure(name) + 6 * s
+            c.create_text(x, hh / 2, anchor="w", text=wname, fill=self.role_color(wkey), font=f_name)
+            x += f_name.measure(wname) + 6 * s
         room = max(0, end - x)
         why_text = (why if why.startswith("for: ") else "why: " + why) if why else ""
         # 7.9: "Fit the text": what and why smaller, the same size, until all of both fit
@@ -8888,7 +9084,7 @@ class Overlay(object):
         self._help(0, 0, 24 * s, hh, "dot")
         self._help(24 * s, 0, end, hh, "bar")
         self.tips.append((24 * s, 0, end, hh, "barline", "\n".join(
-            x for x in ((role_label(who) + ": " if who else "") + what, why_text) if x)))
+            x for x in ((wname + ": " if wname else "") + what, why_text) if x)))
         if timer:
             tx0 = end + 6 * s
             pill(c, tx0, hh / 2 - 7.5 * s, tx0 + f_small.measure(timer) + 12 * s, hh / 2 + 7.5 * s, fill=CARD)
@@ -9129,9 +9325,11 @@ class Overlay(object):
         self._help(tx, top, W - 12 * s, top + 14 * s, "role")
         self._help(W - 64 * s, top, W - 8 * s, top + 14 * s, "since")
         who = v["who"]
-        wcol = self.role_color(who)
-        role_text = ("EARLIER TASK" if df.frozen else "ANOTHER SESSION: " + role_label(who).upper()) \
-            if past else role_label(who).upper()
+        wkey = v.get("key") or who
+        wcol = self.role_color(wkey)
+        wname = df.actor_label(wkey)
+        role_text = ("EARLIER TASK" if df.frozen else "ANOTHER SESSION: " + wname.upper()) \
+            if past else wname.upper()
         self._chip(c, tx, top + 7 * s, role_text, HIST_COLOR if past else wcol, self.font(9 * s, True), s)
         since = ago(now - v["since"]) if v.get("since") else ""
         if since and kind not in ("idle",) and self.shown("timers"):
@@ -9271,19 +9469,21 @@ class Overlay(object):
         self._card(c, x0, y0, x1, y1, 8 * s)
         self._section(x0 + 8 * s, y0 + 5 * s, "ACTIONS", s, col if not past else HIST_COLOR, key="steps",
                       drag_end=x1 - 8 * s)
-        others = df.others_at_work(v["who"]) if kind != "quiet" else []
+        head_key = v.get("key") or v["who"]
+        others = df.others_at_work(head_key) if kind != "quiet" else []
         yy = y0 + 23 * s
         n = int(max(0, (y1 - yy - 4 * s) // row_h))
         f_name, f_row, f_why, f_time = self.font(10 * s, True), self.font(10 * s), self.ifont(10 * s), self.font(9 * s)
         pad_r = 14 * s
 
-        def row(ry, rwho, rkind, rwhat, rwhy, when, key, pulse=False, same_why=False):
+        def row(ry, rwho, rkind, rwhat, rwhy, when, key, pulse=False, same_why=False, rkey=None):
             """One row: the kind's sign, who, what, and the why right after it."""
             if self.lit(key):
                 rrect(c, x0 + 3 * s, ry + 1, x1 - 10 * s, ry + row_h - 1, 5 * s, fill=CARD_HI, outline="")
             self.hover_rects.append((x0 + 2 * s, ry, x1 - 12 * s, ry + row_h, key))
             scol = KIND_COLORS.get(rkind, DIM)
-            rcol = self.role_color(rwho)
+            disp_key = rkey or rwho
+            rcol = self.role_color(disp_key)
             ix = x0 + 6 * s
             if pulse:
                 def beat(cc, tt, ry=ry, rcol=rcol, cx=ix + 7 * s):
@@ -9296,13 +9496,14 @@ class Overlay(object):
                 self.moving(c, beat)
             elif not self._small_sign(c, rkind, ix, ry + 1 * s, row_h - 2 * s):
                 mini_icon(c, rkind, ix, ry + 1 * s, row_h - 2 * s, scol)
-            name = role_label(rwho)
+            name = df.actor_label(disp_key)
             nx = ix + 20 * s
             c.create_text(nx, ry + row_h / 2, anchor="w", text=name, fill=rcol, font=f_name)
             x = nx + 6 * s + f_name.measure(name)
             keep = max(36 * s, f_time.measure(when) + 18 * s) if when else 14 * s
             room_w = max(12 * s, x1 - pad_r - keep - x)
-            why = (SAME_WHY if same_why else "why: " + " ".join(str(rwhy).split())) if rwhy else ""
+            full_why = " ".join(str(rwhy).split()) if rwhy else ""
+            why = (SAME_WHY if same_why else "why: " + full_why) if full_why else ""
             rf, wf = f_row, f_why
             k, fits = self._fit_k(room_w, [(rwhat or "", 10 * s, False), (why, 10 * s, True)], 9 * s)
             if k < 1.0:
@@ -9318,19 +9519,27 @@ class Overlay(object):
             else:
                 c.create_text(x, ry + row_h / 2, anchor="w", text=self.fit(rwhat, rf, room_w), fill=TEXT,
                               font=rf)
+            if same_why and full_why:
+                # 10.46: hovering a ▲ row shows the full shared reason without scrolling back up
+                self.tips.append((x0 + 2 * s, ry, x1 - 12 * s, ry + row_h, key, "why: " + full_why))
             if when and x1 - x0 > 120 * s:
                 c.create_text(x1 - pad_r, ry + row_h / 2, anchor="e", fill=FAINT, font=f_time, text=when)
 
         rem = n
-        for owho, line in others[:max(0, rem - 1) if rem > 1 else rem]:
+        for okey, line in others[:max(0, rem - 1) if rem > 1 else rem]:
+            owho = line.get("who") or df.base_role(okey)
             row(yy, owho, line.get("kind", "think"), line["what"], line.get("why"),
-                ago(now - line["ts"]) if self.shown("timers") else "", ("at work", owho, line["what"]), pulse=True)
+                ago(now - line["ts"]) if self.shown("timers") else "", ("at work", okey, line["what"]),
+                pulse=True, rkey=okey)
             yy += row_h
             rem -= 1
-        above = set((w, line["what"]) for w, line in others)
+        above = set((k, line["what"]) for k, line in others)
         in_headline = bool(df.current and df.steps and not past and kind not in ("done", "idle", "quiet") and
                            df.steps[-1][3] in (v["what"], v["sub"]))
-        acts = [st for st in (df.steps[:-1] if in_headline else df.steps) if (st[1], st[3]) not in above]
+        pairs = list(zip(df.steps, df.step_key_list()))
+        if in_headline:
+            pairs = pairs[:-1]
+        acts = [(st, sk) for st, sk in pairs if (sk, st[3]) not in above and (st[1], st[3]) not in above]
         off = self.scrolled("steps", (df.task_started, past), len(acts), rem) if rem else 0
         steps = acts[max(0, len(acts) - rem - off):len(acts) - off] if rem else []
         if n:
@@ -9345,11 +9554,12 @@ class Overlay(object):
         box_top = yy
         self._help(x0, y0, x1, y1, "actions")
         shown_rows = list(reversed(steps))
-        for i, (ts, swho, skind, swhat, swhy) in enumerate(shown_rows):
+        for i, ((ts, swho, skind, swhat, swhy), skey) in enumerate(shown_rows):
             when = (stamp(ts, now) if past else ago(now - ts)) if self.shown("timers") else ""
-            below = shown_rows[i + 1][4] if i + 1 < len(shown_rows) else ""
-            row(yy, swho, skind, swhat, swhy, when, ("step", ts, swho, swhat),
-                same_why=bool(swhy) and " ".join(str(swhy).split()) == " ".join(str(below or "").split()))
+            above_why = shown_rows[i - 1][0][4] if i > 0 else ""
+            row(yy, swho, skind, swhat, swhy, when, ("step", ts, skey, swhat),
+                same_why=bool(swhy) and i > 0 and " ".join(str(swhy).split()) == " ".join(str(above_why or "").split()),
+                rkey=skey)
             yy += row_h
         if rem:
             self._bar("steps", x1 - 5 * s, box_top, box_top + rem * row_h, len(acts), rem, off, s)
@@ -9436,9 +9646,10 @@ class Overlay(object):
                 label = "TEAM"
                 self._section(hx, hy, label, s, KIND_COLORS["delegate"], key="team")
                 active = set() if v["kind"] in ("quiet", "idle", "done") else set(self.df.active)
+                wkey = v.get("key") or v["who"]
                 if v["who"] != DIRECTOR and v["kind"] not in ("idle", "done", "quiet"):
-                    active.add(v["who"])
-                words = ", ".join(role_label(n) for n in sorted(active)) + " at work" if active else ""
+                    active.add(wkey)
+                words = ", ".join(self.df.actor_label(n) for n in sorted(active, key=lambda k: self.df.actor_label(k).lower())) + " at work" if active else ""
             else:
                 label = "FILES"
                 self._section(hx, hy, label, s, KIND_COLORS["edit"], key="files")
@@ -9607,32 +9818,75 @@ class Overlay(object):
                 _oval(canvas or self.bc, px - q, py - q, px + q, py + q, fill=DIM if lit else FAINT, outline="")
 
     def _team(self, x, y, w, h, s, t, v):
-        """The Director on top, the specialists below as round badges (7.5: without initials, the owner's wish; the
-        names stand under them); whoever works glows, with work travelling along its line."""
+        """The Director on top, optional ephemeral/parallel helpers right below, and the static specialists below as
+        round badges (7.5: without initials, the owner's wish; the names stand under them); whoever works glows,
+        with work travelling along its line."""
         c = self.bc
+        df = self.df
         f = self.font(9 * s)
         self._help(x - 8 * s, y - 5 * s, x + w + 12 * s, y + h + 9 * s, "team")
         self._section(x, y, "TEAM", s, KIND_COLORS["delegate"], key="team", drag_end=x + w)
         # nobody is lit while the window has no news (6.8): whoever ran when the agent was interrupted stopped too
         resting = v["kind"] in ("idle", "done", "quiet")
-        active = set() if v["kind"] == "quiet" else set(self.df.active)
+        active = set() if v["kind"] == "quiet" else set(df.active)
+        wkey = v.get("key") or v["who"]
         if v["who"] != DIRECTOR and not resting:
-            active.add(v["who"])
+            active.add(wkey)
         if active:
+            names = [df.actor_label(n) for n in sorted(active, key=lambda k: df.actor_label(k).lower())]
             c.create_text(x + w, y + 7 * s, anchor="e", fill=DIM, font=f,
-                          text=self.fit(", ".join(role_label(n) for n in sorted(active)) + " at work", f, w - 50 * s))
+                          text=self.fit(", ".join(names) + " at work", f, w - 50 * s))
         director_on = not active and not resting
         dx, dy = x + w / 2, y + 26 * s
         r = 8 * s
-        # every specialist gets a badge, however many there are (custom roles and helpers the hooks saw included):
-        # rows with names while they fit, then smaller dots without names; what still does not fit is counted
-        # the team is the project's, also for a task of the history (its file knows only who worked on it)
+        ephemeral = dict(getattr(df, "ephemeral", {}) or {})
+        eph_keys = sorted(ephemeral.keys(), key=lambda k: (
+            0 if k in active else 1,
+            ephemeral[k].get("started", 0.0) if k in active else -(ephemeral[k].get("stopped") or ephemeral[k].get("started", 0.0)),
+            k))
+        # Static roster: project's configured specialists (never ephemeral instance keys)
         roles = list(self.feed.roles)
-        for who in sorted(self.df.worked):
-            if who != DIRECTOR and who not in roles:
+        for who in sorted(df.worked):
+            if who != DIRECTOR and who not in roles and who not in ephemeral:
                 roles.append(who)
         n = len(roles)
         top = y + 44 * s
+
+        # 10.46: when ad-hoc or parallel ephemeral helpers exist, place them in a compact row directly below Director
+        # (above the static specialists) so comets travel straight from Director without crossing static nodes.
+        eph_spots, eph_hidden, eph_more_at, eph_er, eph_fs = {}, [], None, 6.0 * s, 8 * s
+        eph_cell_w = w
+        if eph_keys:
+            eph_top = y + 39 * s
+            avail_all = max(16 * s, y + h - eph_top)
+            tight = bool(n) and avail_all < 56 * s
+            eph_er = (4.5 if tight else 5.8) * s
+            eph_fs = (7.5 if tight else 8.0) * s
+            eph_need = (2 * eph_er + (12 if tight else 14) * s)
+            eph_need = min(eph_need, avail_all - (18 * s if n and avail_all > 34 * s else 0))
+            min_cw = (40 if len(eph_keys) <= 4 else 32) * s
+            eph_fit = max(1, int(w // min_cw))
+            if len(eph_keys) > eph_fit:
+                keep_e = max(1, eph_fit - 1)
+                eph_shown, eph_hidden = eph_keys[:keep_e], eph_keys[keep_e:]
+                eph_slots = eph_shown + [None]
+            else:
+                eph_slots = list(eph_keys)
+            eph_cell_w = w / float(max(1, len(eph_slots)))
+            epy = eph_top + eph_er + 2 * s
+            for i, ek in enumerate(eph_slots):
+                epx = x + w * (i + 0.5) / float(len(eph_slots))
+                if ek is None:
+                    eph_more_at = (epx, epy)
+                else:
+                    eph_spots[ek] = (epx, epy)
+            if n and eph_top + eph_need + 4 * s < y + h - 8 * s:
+                div_y = eph_top + eph_need + 1 * s
+                _line(c, x + 6 * s, div_y, x + w - 6 * s, div_y, fill=mix(LINE, CARD, 0.35), width=max(1, 0.8 * s))
+                top = div_y + 3 * s
+            else:
+                top = min(y + h, eph_top + eph_need + 2 * s)
+
         room = max(12 * s, y + h - top)
         # 7.95, the owner: "some of these sub-agents sometimes lose their labels". Rows with names were laid out
         # 26 pixels apart (at 100 percent), while a badge and the name under it need about 30: from a third row on
@@ -9644,7 +9898,7 @@ class Overlay(object):
         named, hidden, fs, more = False, [], 9 * s, None
         layouts = [(r * 0.95, 9 * s, 40 * s, 2 * r * 0.95 + 14 * s), (6 * s, 8 * s, 34 * s, 24 * s)]
         for rr, fs, cell_w, need in layouts:
-            per_row = max(1, min(n, max(3, int(w // cell_w)))) if n else 1
+            per_row = max(1, min(n, max(1, int(w // cell_w)))) if n else 1
             rows_n = -(-n // per_row) if n else 0
             if not rows_n or rows_n * need <= room + 0.5 * s:
                 named = True
@@ -9653,7 +9907,7 @@ class Overlay(object):
             # the smaller size, as many rows as fit; the last place counts the rest
             fit_rows = int((room + 0.5 * s) // need)
             keep = max(1, per_row * fit_rows - 1)
-            roles.sort(key=lambda who: (who not in active, who not in self.df.worked))   # stable: else the team's order
+            roles.sort(key=lambda who: (who not in active, who not in df.worked))   # stable: else the team's order
             roles, hidden = roles[:keep], roles[keep:]
             more = "+%d more" % len(hidden)
             rows_n, named = fit_rows, True
@@ -9667,7 +9921,7 @@ class Overlay(object):
             if rows_n > fit_rows:
                 keep = max(1, per_row * fit_rows - 2)
                 # whoever works or worked stays in the picture
-                roles.sort(key=lambda who: (who not in active, who not in self.df.worked))
+                roles.sort(key=lambda who: (who not in active, who not in df.worked))
                 roles, hidden = roles[:keep], roles[keep:]
                 rows_n = fit_rows
             rr = max(2.5 * s, min(r * 0.62, row_h * 0.3))
@@ -9677,7 +9931,10 @@ class Overlay(object):
         spots, more_at = {}, None
         for ri, row in enumerate(rows):
             for i, who in enumerate(row):
-                py = (y + h * 0.72 - 8 * s) if (named and rows_n == 1) else (top + row_h * ri + rr + 2 * s)
+                if named and rows_n == 1 and not eph_keys:
+                    py = y + h * 0.72 - 8 * s
+                else:
+                    py = top + row_h * ri + rr + 2 * s
                 if who is None:
                     more_at = (x + w * (i + 0.5) / len(row), py)
                 else:
@@ -9695,11 +9952,21 @@ class Overlay(object):
             else:
                 c.create_text(x + w, y + h - 4 * s, anchor="e", text="+%d more" % len(hidden), fill=FAINT, font=f)
                 self.tips.append((x + w - 60 * s, y + h - 12 * s, x + w, y + h + 4 * s, ("team", "more"), tip))
+        if eph_hidden and eph_more_at:
+            enames = [df.actor_label(k) for k in eph_hidden]
+            etip = "More helpers: " + ", ".join(enames[:20]) + (" and %d more" % (len(enames) - 20)
+                                                                if len(enames) > 20 else "")
+            fm = self.font(eph_fs)
+            em_txt = "+%d more" % len(eph_hidden)
+            c.create_text(eph_more_at[0], eph_more_at[1], anchor="center", text=em_txt, fill=DIM, font=fm)
+            half = fm.measure(em_txt) / 2.0 + 2 * s
+            self.tips.append((eph_more_at[0] - half, eph_more_at[1] - 7 * s, eph_more_at[0] + half,
+                              eph_more_at[1] + 7 * s, ("team", "eph_more"), etip))
 
-        def curve(px, py):
+        def curve(px, py, rad):
             """The line from the Director down to a badge: one soft S (a cubic curve, drawn as a polyline)."""
-            my = (dy + r + py - rr) / 2.0
-            return [(dx, dy + r), (dx, my), (px, my), (px, py - rr)]
+            my = (dy + r + py - rad) / 2.0
+            return [(dx, dy + r), (dx, my), (px, my), (px, py - rad)]
 
         def samples(pts, n=14):
             return [along(pts, i / float(n)) for i in range(n + 1)]
@@ -9710,23 +9977,27 @@ class Overlay(object):
             q = 1 - u
             return (q ** 3 * p0[0] + 3 * q * q * u * p1[0] + 3 * q * u * u * p2[0] + u ** 3 * p3[0],
                     q ** 3 * p0[1] + 3 * q * q * u * p1[1] + 3 * q * u * u * p2[1] + u ** 3 * p3[1])
-        for who, (px, py) in spots.items():
-            on = who in active
-            pts = curve(px, py)
-            col = self.role_color(who)
+
+        def draw_link(px, py, rad, col, on):
+            pts = curve(px, py, rad)
             _line(c, *_flat(samples(pts)), fill=mix(col, CARD, 0.25) if on else LINE,
-                          width=max(1, (1.8 if on else 1) * s), capstyle="round", joinstyle="round")
+                  width=max(1, (1.8 if on else 1) * s), capstyle="round", joinstyle="round")
             if on:
                 def comet(cc, tt, pts=pts, col=col):
                     u = (tt * 0.75) % 1.0
-                    for k, (back, rad, mixk) in enumerate(((0.08, 2.6, 0.55), (0.04, 2.2, 0.3), (0.0, 2.0, 0.0))):
+                    for k, (back, rad_c, mixk) in enumerate(((0.08, 2.6, 0.55), (0.04, 2.2, 0.3), (0.0, 2.0, 0.0))):
                         uu = max(0.0, u - back)
                         fade = math.sin(math.pi * uu)
                         qx, qy = along(pts, uu)
-                        g = rad * s * (0.6 + 0.4 * fade)
+                        g = rad_c * s * (0.6 + 0.4 * fade)
                         _oval(cc, qx - g, qy - g, qx + g, qy + g, outline="",
-                                       fill=mix(mix(col, CARD, mixk), CARD, 1 - fade))
+                              fill=mix(mix(col, CARD, mixk), CARD, 1 - fade))
                 self.moving(c, comet)
+
+        for who, (px, py) in spots.items():
+            draw_link(px, py, rr, self.role_color(who), who in active)
+        for ek, (epx, epy) in eph_spots.items():
+            draw_link(epx, epy, eph_er, self.role_color(ek), ek in active)
         # the Director
         if director_on:
             self.moving(c, lambda cc, tt: _oval(cc,
@@ -9736,9 +10007,41 @@ class Overlay(object):
         _oval(c, dx - r, dy - r, dx + r, dy + r, fill=TEXT if director_on else mix(TEXT, CARD, 0.82),
                       outline=TEXT, width=max(1, 1.4 * s))
         c.create_text(dx + r + 5 * s, dy, anchor="w", text="Director", fill=TEXT if director_on else DIM, font=f)
+        # Ephemeral helper badges (double-ringed to distinguish ad-hoc/parallel helpers from static roles)
+        fn_e = self.font(eph_fs)
+        for ek, (epx, epy) in eph_spots.items():
+            col = self.role_color(ek)
+            on = ek in active
+            if on:
+                self.moving(c, lambda cc, tt, px=epx, py=epy, col=col, er=eph_er: _oval(cc,
+                    px - er - (2.4 + 2.2 * wave(tt, 4)) * s, py - er - (2.4 + 2.2 * wave(tt, 4)) * s,
+                    px + er + (2.4 + 2.2 * wave(tt, 4)) * s, py + er + (2.4 + 2.2 * wave(tt, 4)) * s,
+                    outline=mix(col, CARD, 0.25 + 0.65 * wave(tt, 4)), width=max(1, 1.1 * s)))
+            # Subtle outer halo ring marks an ephemeral/ad-hoc badge
+            _oval(c, epx - eph_er - 1.8 * s, epy - eph_er - 1.8 * s,
+                  epx + eph_er + 1.8 * s, epy + eph_er + 1.8 * s,
+                  fill="", outline=mix(col, CARD, 0.45 if on else 0.72), width=max(1, 0.9 * s))
+            _oval(c, epx - eph_er, epy - eph_er, epx + eph_er, epy + eph_er,
+                  fill=col if on else mix(col, CARD, 0.78),
+                  outline=col if on else mix(col, LINE, 0.4), width=max(1, 1.2 * s))
+            lbl_y = epy + eph_er + 6.5 * s
+            bottom = epy + eph_er + 2 * s
+            if lbl_y + 4 * s <= y + h:
+                c.create_text(epx, lbl_y, anchor="center",
+                              text=self.fit(df.actor_short(ek), fn_e, max(16 * s, eph_cell_w - 3 * s)),
+                              fill=col if on else DIM, font=fn_e)
+                bottom = lbl_y + 5 * s
+            lbl = df.actor_label(ek)
+            base_lbl = role_label(df.base_role(ek))
+            head = ("%s (%s)" % (lbl, base_lbl)) if base_lbl and base_lbl.lower() != lbl.lower() else lbl
+            self.tips.append((epx - max(eph_er, 10 * s), epy - eph_er - 2 * s,
+                              epx + max(eph_er, 10 * s), bottom, ("team", "eph", ek),
+                              "%s: %s" % (head, "working now" if on else "finished this turn")))
+        # Static specialist badges
+        static_notes = getattr(df, "static_note", {}) or {}
         for who, (px, py) in spots.items():
             col = self.role_color(who)
-            on, did = who in active, who in self.df.worked
+            on, did = who in active, who in df.worked
             if on:
                 self.moving(c, lambda cc, tt, px=px, py=py, col=col: _oval(cc,
                     px - rr - (2 + 2.5 * wave(tt, 4)) * s, py - rr - (2 + 2.5 * wave(tt, 4)) * s,
@@ -9755,9 +10058,12 @@ class Overlay(object):
                               text=self.fit(role_short(who), fn, cell - 2 * s), fill=col if on else (DIM if did else FAINT),
                               font=fn)
                 bottom = py + rr + 13 * s
-            # 7.95: under the pointer, who it is and what it did in this task
+            # 7.95: under the pointer, who it is and what it did in this task (plus custom Role note if given)
+            note = static_notes.get(who)
+            base_name = role_label(who)
+            head = ("%s (%s)" % (base_name, note)) if (note and note.lower() != base_name.lower()) else base_name
             self.tips.append((px - max(rr, 10 * s), py - rr - 2 * s, px + max(rr, 10 * s), bottom, ("team", who),
-                              "%s: %s" % (role_label(who), "working now" if on else
+                              "%s: %s" % (head, "working now" if on else
                                           "worked on this task" if did else "not in this task yet")))
 
     def _files(self, x, y, w, h, s, t, now):

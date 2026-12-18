@@ -2449,10 +2449,110 @@ def t_1045_multisession_reopen():
         xproc.kill()
 
 
+PROBE_1046 = r'''
+import json, os, sys, time
+src, apphome, docs = sys.argv[1:4]
+sys.path.insert(0, os.path.join(src, "src"))
+os.environ["UAK_APP_HOME"] = apphome
+from agentkit import app as appmod, hookrules, projects
+import tkinter as tk, tkinter.font as tkfont
+
+def pump(root, secs=0.5):
+    end = time.time() + secs
+    while time.time() < end:
+        try:
+            root.update()
+        except tk.TclError:
+            break
+        time.sleep(0.02)
+
+root = tk.Tk()
+root.geometry("920x640+40+40")
+ovmod = appmod.load_overlay(apphome)
+A = appmod.App(root, tk, tkfont, ovmod, apphome, projects.load_settings(apphome), ["x"], None)
+pump(root, 1.0)
+p = next(x for x in A.projects if x.name == "Alpha")
+A.selected = p
+A.do_rules()
+pump(root, 0.6)
+rp = A.rules_page
+before = rp.spawn_agents
+btns = sorted(rp.spawn_buttons.keys())
+rp.set_spawn_agents("never")
+pump(root, 0.6)
+after_never = (rp.spawn_agents, hookrules.read_spawn_agents(p.dir))
+rp.set_spawn_agents("always")
+pump(root, 0.6)
+after_always = (rp.spawn_agents, hookrules.read_spawn_agents(p.dir))
+rp.set_spawn_agents("ask")
+pump(root, 0.6)
+after_ask = (rp.spawn_agents, hookrules.read_spawn_agents(p.dir))
+A.quit()
+print(json.dumps({"before": before, "btns": btns, "never": list(after_never),
+                  "always": list(after_always), "ask": list(after_ask)}))
+'''
+
+
+def t_1046_spawn_agents_rules_page():
+    """10.46: spawn_agents setting on RulesPage (Not allowed / At user's request / Always) reads and writes
+    AgentKit/project.json cleanly and rejects invalid modes."""
+    print("\n== 10.46: Spawning extra agents option on Project rules page")
+    sys.path.insert(0, os.path.join(SRC, "src"))
+    from agentkit import hookrules as hr
+    setup = bundle()
+    home = os.path.join(WORK, "home1046")
+    docs = os.path.join(home, "Documents", "Unreal Projects")
+    engine = os.path.join(testpaths.FIXTURES, "UE_5.7")
+    proj = os.path.join(docs, "Alpha")
+    testpaths.copy_fixture(os.path.join(testpaths.FIXTURES, "proj_template"), proj)
+    for f in os.listdir(proj):
+        if f.endswith(".uproject"):
+            os.rename(os.path.join(proj, f), os.path.join(proj, "Alpha.uproject"))
+    subprocess.run([sys.executable, "-I", "-X", "utf8", setup, "--project", os.path.join(proj, "Alpha.uproject"),
+                    "--engine", engine, "--yes", "--agents", "antigravity"], cwd=proj, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=300, env=dict(os.environ, UAK_NO_APP="1"))
+    bad_refused = False
+    try:
+        hr.set_spawn_agents(proj, "invalid")
+    except ValueError:
+        bad_refused = True
+    check("P1046-1 hookrules.read_spawn_agents defaults to 'ask' and set_spawn_agents refuses invalid values",
+          hr.read_spawn_agents(proj) == "ask" and bad_refused, (hr.read_spawn_agents(proj), bad_refused))
+    tkpy = tk_python()
+    xvfb = shutil.which("Xvfb")
+    if os.name == "nt" or not tkpy or not xvfb:
+        testpaths.skip("test_90 P1046-2: needs a Python with tkinter and Xvfb")
+        return
+    apphome = os.path.join(WORK, "apphome1046")
+    display = ":%d" % (78 + os.getpid() % 14)
+    xproc = subprocess.Popen([xvfb, display, "-screen", "0", "1400x900x24"], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(1.0)
+        probe = os.path.join(WORK, "probe_1046.py")
+        write(probe, PROBE_1046)
+        env = dict(os.environ, DISPLAY=display, HOME=home, XDG_CONFIG_HOME=os.path.join(home, ".config"),
+                   UAK_NO_UPDATE_CHECK="1", XDG_DATA_HOME=os.path.join(home, ".local", "share"), UAK_NO_APP="1")
+        p = subprocess.run([tkpy, "-I", probe, SRC, apphome, docs], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           env=env, timeout=180)
+        try:
+            r = json.loads(p.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            r = {}
+        err = p.stderr.decode("utf-8", "replace")[-1500:]
+        check("P1046-2 RulesPage shows the 3-mode Spawning extra agents selector and saves never/always/ask to "
+              "AgentKit/project.json",
+              r.get("before") == "ask" and r.get("btns") == ["always", "ask", "never"] and
+              r.get("never") == ["never", "never"] and r.get("always") == ["always", "always"] and
+              r.get("ask") == ["ask", "ask"], (r, err))
+    finally:
+        xproc.kill()
+
+
 def main():
     print("tree under test: %s" % SRC)
     for fn in (t_detect, t_files, t_uak_route, t_pipe, t_window, t_replace_retry, t_updates, t_companion,
-               t_installer, t_1043_multitab_home_layout, t_1045_multisession_reopen):
+               t_installer, t_1043_multitab_home_layout, t_1045_multisession_reopen, t_1046_spawn_agents_rules_page):
         try:
             fn()
         except Exception as e:  # noqa: BLE001

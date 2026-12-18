@@ -253,29 +253,40 @@ def feed_doc(ovmod, feed, now):
     plan's steps, the latest actions, the team, the files and the last build and test."""
     v = feed.view(now)
     label = getattr(ovmod, "role_label", lambda w: str(w or "Director"))
+    actor_label = getattr(feed, "actor_label", label)
     colors = getattr(ovmod, "KIND_COLORS", {})
-    doc = {"id": _text(getattr(feed, "sid", "") or "", 80),
+    head_key = v.get("key") or v.get("who")
+    doc = {"id": _text(getattr(feed, "session", "") or getattr(feed, "sid", "") or "", 80),
            "title": _text(feed.title() if hasattr(feed, "title") else "", 160), "task": _text(feed.task, 400),
            "started": _num(feed.task_started),
-           "head": {"kind": str(v.get("kind") or ""), "who": label(v.get("who")), "what": _text(v.get("what"), 300),
+           "head": {"kind": str(v.get("kind") or ""), "who": actor_label(head_key), "what": _text(v.get("what"), 300),
                     "sub": _text(v.get("sub"), 300), "why": _text(v.get("why"), 400), "since": _num(v.get("since")),
                     "color": colors.get(v.get("kind")) or "#c6cad3"}}
     doc["plan"] = [{"text": _text(p.get("text"), 200), "status": str(p.get("status") or "pending"),
                     "by": label(p.get("by")) if p.get("by") else ""}
                    for p in list(feed.plan)[:60] if isinstance(p, dict)]
     steps = []
-    for step in list(feed.steps)[-40:]:
+    raw_steps = list(feed.steps)
+    raw_keys = feed._step_key_list() if hasattr(feed, "_step_key_list") else [st[1] for st in raw_steps]
+    for step, skey in list(zip(raw_steps, raw_keys))[-40:]:
         ts, who, kind, what = step[0], step[1], step[2], step[3]
-        steps.append({"ts": _num(ts), "who": label(who), "kind": str(kind or ""), "what": _text(what, 200),
-                      "why": _text(step[4] if len(step) > 4 else "", 300), "color": colors.get(kind) or "#c6cad3"})
+        steps.append({"ts": _num(ts), "who": actor_label(skey or who), "kind": str(kind or ""),
+                      "what": _text(what, 200), "why": _text(step[4] if len(step) > 4 else "", 300),
+                      "color": colors.get(kind) or "#c6cad3"})
     doc["steps"] = steps
     active, worked = getattr(feed, "active", {}) or {}, getattr(feed, "worked", set()) or set()
-    doc["team"] = [{"name": label(r), "active": r in active, "worked": r in worked}
-                   for r in list(getattr(feed, "roles", []) or [])[:40]]
+    ephemeral = getattr(feed, "ephemeral", {}) or {}
+    team = [{"name": _text(actor_label(k), 40), "active": k in active, "worked": True, "ephemeral": True}
+            for k in sorted(ephemeral, key=lambda ek: (0 if ek in active else 1,
+                                                       ephemeral[ek].get("started", 0.0)))[:24]]
+    team.extend({"name": label(r), "active": r in active, "worked": r in worked}
+                for r in list(getattr(feed, "roles", []) or [])[:40])
+    doc["team"] = team
     files = sorted(((p, f) for p, f in dict(feed.files).items() if isinstance(f, dict)),
                    key=lambda x: -_num(x[1].get("ts")))[:80]
     doc["files"] = [{"path": _text(p, 200), "edit": int(_num(f.get("edit"))), "read": int(_num(f.get("read"))),
-                     "who": label(f.get("who")) if f.get("who") else ""} for p, f in files]
+                     "who": _text(f.get("label") or (label(f.get("who")) if f.get("who") else ""), 40)}
+                    for p, f in files]
     build, tests = feed.build, feed.tests
     if isinstance(build, dict):
         doc["build"] = {"ok": bool(build.get("ok")), "errors": int(_num(build.get("errors"))),

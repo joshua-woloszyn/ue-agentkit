@@ -3960,6 +3960,29 @@ class RulesPage(object):
             b = app.make_button(line, "Accept them", self.accept)
             b.configure(padx=int(12 * k), pady=int(3 * k))
             b.pack(side="left", padx=(int(8 * k), 0))
+        # 10.46: separate from delegation: spawning extra (ad-hoc) agents (never / ask / always)
+        self.spawn_agents = hookrules.read_spawn_agents(self.project.dir)
+        card = tk.Frame(body, bg=PANEL, highlightthickness=1, highlightbackground=LINE, highlightcolor=LINE)
+        card.pack(fill="x", pady=(0, int(12 * k)))
+        pad = tk.Frame(card, bg=PANEL)
+        pad.pack(fill="x", padx=int(12 * k), pady=int(10 * k))
+        self.words(pad, "Spawning extra agents", TEXT, app.f_bold)
+        self.words(pad, "Controls whether the Director may create or spawn extra ad-hoc agents beyond the installed "
+                        "AgentKit specialists (separate from strict/flexible delegation).", DIM, pady=(0, int(6 * k)))
+        btn_row = tk.Frame(pad, bg=PANEL)
+        btn_row.pack(fill="x", pady=(0, int(4 * k)))
+        self.spawn_buttons = {}
+        cur_desc = ""
+        for idx, (mode, label, desc) in enumerate(hookrules.SPAWN_AGENT_MODES):
+            active = (self.spawn_agents == mode)
+            if active:
+                cur_desc = desc
+            b = app.make_button(btn_row, label, lambda m=mode: self.set_spawn_agents(m), primary=active)
+            b.configure(padx=int(10 * k), pady=int(3 * k))
+            b.pack(side="left", padx=(0 if idx == 0 else int(8 * k), 0))
+            self.spawn_buttons[mode] = b
+        if cur_desc:
+            self.words(pad, cur_desc, DIM, app.f_small, pady=(int(2 * k), 0))
         self.words(body, "Your own rules", TEXT, app.f_big, pady=(0, int(2 * k)))
         if self.lists_problem:
             self.words(body, "! " + self.lists_problem, AMBER, pady=(0, int(6 * k)))
@@ -4129,6 +4152,13 @@ class RulesPage(object):
                 hookrules.seal_switch(d, home, r["id"], on)
         self._write("every check is %s" % ("on" if on else "off"),
                     lambda: hookrules.set_switches(d, dict((r["id"], on) for r in rows)), seal)
+
+    def set_spawn_agents(self, mode):
+        if mode == getattr(self, "spawn_agents", None):
+            return
+        label = next((row[1] for row in hookrules.SPAWN_AGENT_MODES if row[0] == mode), mode)
+        d = self.project.dir
+        self._write("spawning extra agents: %s" % label, lambda: hookrules.set_spawn_agents(d, mode))
 
     def accept(self):
         """The changes made outside the page become the owner's own."""

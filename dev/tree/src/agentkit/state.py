@@ -102,7 +102,7 @@ ANSWER_TYPES = OrderedDict([
     ("roles_disable", "strings"), ("agent_scope", "object"), ("game_mode", "string"), ("net_topology", "string"),
     ("net_backend", "string"), ("lang", "string"), ("autonomy", "string"), ("editor_link", "string"),
     ("workspace", "string"), ("editor_port", "port"), ("editor_consent", "bool"),
-    ("exclude_platform_folders", "bool"), ("delegation", "string"), ("hooks", "bool"),
+    ("exclude_platform_folders", "bool"), ("delegation", "string"), ("spawn_agents", "string"), ("hooks", "bool"),
     ("bridge_activation", "string"), ("graph_plugin", "bool"), ("vcs_files", "string"), ("readonly_mcp", "strings"),
     ("overlay", "bool"),
 ])
@@ -111,6 +111,7 @@ _TYPE_TEXT = {"strings": "a list of strings", "object": "an object", "string": "
 # answers that must be one of a fixed set (a misspelling would silently fall back to the default otherwise)
 ANSWER_CHOICES = OrderedDict([
     ("delegation", ("flexible", "strict")),
+    ("spawn_agents", ("never", "ask", "always")),
     ("bridge_activation", ("uproject", "uplugin")),
     ("autonomy", ("ask", "balanced", "autonomous")),
     ("vcs_files", ("local", "shared")),
@@ -368,12 +369,13 @@ class State(object):
         return dict((str(k), v) for k, v in found.items() if isinstance(v, str))
 
     def save_answers(self, answers, project_name, detected=None, link=None, vcs_kind=None, vcs_files=None,
-                     readonly_roles=None, accepted=None):
+                     readonly_roles=None, specialist_roles=None, accepted=None):
         """link: the editor link agents get (profile.live_link), for uak; answers["editor_link"] when None.
         vcs_kind: the version control detected (perforce, git, plastic, none), kept for offline re-runs.
         vcs_files: where AgentKit's files live (profile.vcs_files: local, shared or none), for uak.
         readonly_roles: the ids of the roles this run made read-only (built-in and custom), for `uak hook`: the
-        hook must know them from a file agents cannot edit, not only from the agent files."""
+        hook must know them from a file agents cannot edit, not only from the agent files.
+        specialist_roles: the ids of every installed specialist role (tier != director), for strict delegation."""
         data = OrderedDict([
             ("schema_version", SCHEMA_VERSION),
             ("generator_version", VERSION),
@@ -391,8 +393,13 @@ class State(object):
                                       ("port", answers.get("editor_port"))])
         data["game"] = OrderedDict([("mode", answers.get("game_mode"))])
         data["net"] = OrderedDict([("topology", answers.get("net_topology") or "")])
-        if readonly_roles is not None:
-            data["roles"] = OrderedDict([("readonly", sorted(str(r) for r in readonly_roles))])
+        if readonly_roles is not None or specialist_roles is not None:
+            roles_doc = OrderedDict()
+            if readonly_roles is not None:
+                roles_doc["readonly"] = sorted(str(r) for r in readonly_roles)
+            if specialist_roles is not None:
+                roles_doc["specialists"] = sorted(str(r) for r in specialist_roles)
+            data["roles"] = roles_doc
         if accepted:
             # 7.1: only when there is something (a project without such files gets the project.json of 7.0)
             data["accepted_overrides"] = OrderedDict(sorted(accepted.items()))

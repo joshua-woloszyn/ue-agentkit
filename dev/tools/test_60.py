@@ -552,8 +552,10 @@ def t_agent_file_edits():
     proj, _env = project("native_strict")
     reviewer = os.path.join(proj, ".claude", "agents", "uak-code-reviewer.md")
     listed = json.loads(read(os.path.join(proj, "AgentKit", "project.json"))).get("roles")
-    check("F-21 setup records the read-only roles in AgentKit/project.json (a file agents cannot edit)",
-          listed == {"readonly": ["code-reviewer", "kit-doctor"]}, listed)
+    check("F-21 setup records the read-only roles (and 10.46 specialists list) in AgentKit/project.json (a file "
+          "agents cannot edit)",
+          isinstance(listed, dict) and listed.get("readonly") == ["code-reviewer", "kit-doctor"] and
+          "gameplay-engineer" in (listed.get("specialists") or []), listed)
     before = read(reviewer)
     lines = [l for l in before.splitlines() if not l.startswith("tools:")]
     changed = "\n".join(l.replace("Write, Edit, NotebookEdit, ", "") if l.startswith("disallowedTools:") else l
@@ -2281,9 +2283,10 @@ def t_antigravity_hooks():
                                               for n, lv, t, h in rows), rows)
     # the agent files and the label
     fm = frontmatter(os.path.join(proj, ".agents", "agents", "uak-code-reviewer.md"))
-    check("G-1 Antigravity's read-only roles: `tools` holds only view_file and grep_search, and inheritMcp is false, so "
-          "the workspace's MCP servers do not reach them (5.8: the editor's MCP tools were inherited)",
-          items(fm.get("tools")) == ["view_file", "grep_search"] and fm.get("inheritMcp") == "false", fm)
+    check("G-1 Antigravity's read-only roles: `tools` holds only read_file and run_command, inheritMcp is false, and "
+          "subagent/mainAgent keep them out of the primary chat selector",
+          items(fm.get("tools")) == ["read_file", "run_command"] and fm.get("inheritMcp") == "false" and
+          fm.get("subagent") == "true" and fm.get("mainAgent") == "false", fm)
     adapters, generate = tree_modules()
     spec = [x for x in adapters.BUILTIN if x["id"] == "antigravity"][0]
     check("G-1 the adapter's label no longer claims a check that missed the hooks, and says it was not run",
@@ -3179,9 +3182,11 @@ def t_reviewer_change_set():
     for rel in (".gemini/agents/uak-code-reviewer.md", ".agents/agents/uak-code-reviewer.md"):
         text = read(os.path.join(gproj, *rel.split("/")))
         fm = frontmatter(os.path.join(gproj, *rel.split("/")))
-        check("G-6 git, %s (a reviewer without a shell): the git commands are only for tools that allow commands, and "
-              "without a shell the brief or the Director gives the list (5.8: \"or list it yourself\")" % rel,
-              rc == 0 and "run_shell_command" not in fm.get("tools", "") and "run_command" not in fm.get("tools", "")
+        no_shell_ok = ("run_shell_command" not in fm.get("tools", "") and "run_command" not in fm.get("tools", "")) \
+            if rel.startswith(".gemini/") else (items(fm.get("tools")) == ["read_file", "run_command"])
+        check("G-6 git, %s: the git commands are only for tools that allow commands, and without a shell the brief "
+              "or the Director gives the list (5.8: \"or list it yourself\")" % rel,
+              rc == 0 and no_shell_ok
               and "1. Get the change set from the brief. If your tools allow commands, you may also list it "
                   "yourself:" in text and "`git status`, `git diff` and `git diff --staged`." in text and
               "Without a shell, the brief is your only source: if it does not name every changed file, ask the "
@@ -4358,11 +4363,11 @@ def t_hooks_really_installed():
 
 
 # ------------------------------------------------------------------------------------------- second build: Antigravity
-# the standard tool names of Google's hooks page (antigravity.google/docs/hooks, "Supported tools", read 2026-11-15)
-AGY_STANDARD_TOOLS = ("view_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "list_dir",
-                      "find_by_name", "grep_search", "search_web", "read_url_content", "run_command", "manage_task",
-                      "schedule", "list_permissions", "ask_permission", "invoke_subagent", "define_subagent",
-                      "send_message", "manage_subagents")
+# standard tool names of Google's hooks/subagents docs (active names since 10.46 plus legacy aliases)
+AGY_STANDARD_TOOLS = ("read_file", "write_file", "edit_file", "view_file", "write_to_file", "replace_file_content",
+                      "multi_replace_file_content", "list_dir", "find_by_name", "grep_search", "search_web",
+                      "read_url_content", "run_command", "manage_task", "schedule", "list_permissions",
+                      "ask_permission", "invoke_subagent", "define_subagent", "send_message", "manage_subagents")
 AGY_NEVER = ("invoke_subagent", "define_subagent", "manage_subagents", "call_mcp_tool", "schedule")
 AGY_READONLY_ROLES = ("uak-code-reviewer.md", "uak-kit-doctor.md")
 
@@ -4370,8 +4375,9 @@ AGY_READONLY_ROLES = ("uak-code-reviewer.md", "uak-kit-doctor.md")
 def t_antigravity_tools_and_rules():
     """F-03 [known open, was 4]: Google's three texts disagree on what a custom agent WITHOUT a `tools` line may do
     (every tool, none, a small read-only set). With an explicit list all three agree: the agent gets exactly the
-    listed tools. So every writing specialist gets a `tools` line of documented names (reading, editing, the shell;
-    nothing that starts another agent), and the read-only roles keep their short list.
+    listed tools. So every writing specialist gets a `tools` line of active documented names (read_file, write_file,
+    edit_file, run_command, manage_task; nothing that starts another agent), and the read-only roles keep their short
+    list (read_file, run_command + inheritMcp: false).
     F-17 [known open, 3]: Antigravity loads no rule file below the folder it is started in. The folder rules go to
     .agents/rules/ with `trigger: glob`, as Google's rules page defines them, and the agent list no longer promises
     nested AGENTS.md for it."""
@@ -4382,11 +4388,13 @@ def t_antigravity_tools_and_rules():
     files = sorted(n for n in os.listdir(folder) if n.endswith(".md")) if os.path.isdir(folder) else []
     writers = [n for n in files if n not in AGY_READONLY_ROLES]
     tools = dict((n, items(frontmatter(os.path.join(folder, n)).get("tools"))) for n in files)
-    want = ["view_file", "grep_search", "find_by_name", "list_dir", "write_to_file", "replace_file_content",
-            "multi_replace_file_content", "run_command", "manage_task"]
-    check("F-03 every writing specialist of Antigravity (%d files) has a `tools` line: reading, searching, the three "
-          "edit tools, run_command and manage_task" % len(writers),
-          rc == 0 and len(writers) >= 6 and all(tools[n] == want for n in writers),
+    want = ["read_file", "write_file", "edit_file", "run_command", "manage_task"]
+    check("F-03 every writing specialist of Antigravity (%d files) has a `tools` line of active names: read_file, "
+          "write_file, edit_file, run_command and manage_task, with subagent: true and mainAgent: false" % len(writers),
+          rc == 0 and len(writers) >= 6 and all(tools[n] == want and
+                                                frontmatter(os.path.join(folder, n)).get("subagent") == "true" and
+                                                frontmatter(os.path.join(folder, n)).get("mainAgent") == "false"
+                                                for n in writers),
           dict((n, tools[n]) for n in writers[:2]))
     check("F-03 every name in a `tools` line is a standard tool name of Google's hooks page (a wrong name can hang "
           "the agent), and none of them starts or steers another agent or calls an MCP tool by itself",
@@ -4395,8 +4403,8 @@ def t_antigravity_tools_and_rules():
     check("F-03 a writing specialist keeps the workspace's MCP servers (no `inheritMcp: false`): the editor link is "
           "not part of the `tools` list", all("inheritMcp" not in frontmatter(os.path.join(folder, n))
                                                 for n in writers), writers[:1])
-    check("F-03 the read-only roles keep their short list (view_file, grep_search) and `inheritMcp: false`",
-          all(tools.get(n) == ["view_file", "grep_search"] and
+    check("F-03 the read-only roles keep their short list (read_file, run_command) and `inheritMcp: false`",
+          all(tools.get(n) == ["read_file", "run_command"] and
               str(frontmatter(os.path.join(folder, n)).get("inheritMcp")).lower() == "false"
               for n in AGY_READONLY_ROLES), dict((n, tools.get(n)) for n in AGY_READONLY_ROLES))
     # ---- F-17: the folder rules as .agents/rules files with a glob trigger
@@ -4465,11 +4473,11 @@ def t_antigravity_tools_and_rules():
           len(note) == 1 and "not tried in a real Antigravity" in note[0] and "ask a specialist" in note[0] and
           "README.md" in note[0] and "warning" not in note[0].lower(), note or notes_of(out)[:3])
     fallback = {"id": "antigravity", "extends": "antigravity",
-                "agents": {"fields": {"tools": ["view_file", "replace_file_content", "grep_search", "run_command"]}}}
+                "agents": {"fields": {"tools": ["read_file", "edit_file", "write_file", "run_command"]}}}
     readme = read(os.path.join(testpaths.DOCS, "README.md"))
     block = re.search(r"If an Antigravity specialist hangs.*?```json\n(.*?)```", readme, re.S)
     if block:
-        check("F-03 the README's fallback lines are the four tool names of Google's subagents page",
+        check("F-03 the README's fallback lines are the four active core tool names",
               json.loads(block.group(1)) == fallback, block.group(1))
     write(os.path.join(proj, "AgentKit", "custom", "adapters", "antigravity.json"), json.dumps(fallback))
     # 7.1: an adapter for a built-in agent needs a person's yes before setup uses it (--accept-overrides), and the
@@ -4482,10 +4490,10 @@ def t_antigravity_tools_and_rules():
           (stopped[0], stopped[1][-400:]))
     rcf, outf = setup(proj, env, ["--yes", "--accept-overrides"])
     tools = dict((n, items(frontmatter(os.path.join(folder, n)).get("tools"))) for n in files)
-    check("F-03 the fallback (AgentKit/custom/adapters/antigravity.json with the four names of Google's subagents "
-          "page) gives every writing specialist exactly those four; the read-only roles keep their two",
+    check("F-03 the fallback (AgentKit/custom/adapters/antigravity.json with the four core tool names) "
+          "gives every writing specialist exactly those four; the read-only roles keep their two",
           rcf == 0 and all(tools[n] == fallback["agents"]["fields"]["tools"] for n in writers) and
-          all(tools[n] == ["view_file", "grep_search"] for n in AGY_READONLY_ROLES) and
+          all(tools[n] == ["read_file", "run_command"] for n in AGY_READONLY_ROLES) and
           os.path.isfile(os.path.join(rules, "uak-ue-cpp.md")), (rcf, dict((n, tools[n]) for n in files[:3])))
     os.remove(os.path.join(proj, "AgentKit", "custom", "adapters", "antigravity.json"))
     # removing Antigravity takes the files away again
@@ -4785,15 +4793,15 @@ def t_texts_hooks_three_cases():
     # ---- F-45: who counts specialist runs
     adapters, generate = tree_modules()
     counting = sorted(a["id"] for a in adapters.BUILTIN if a.get("hooks") and generate.counts_runs(a))
-    check("F-45 the agents whose hooks have an event for a specialist's start: Claude Code, Copilot and Cursor (9.9: "
-          "and Codex and Qwen Code), not Gemini CLI, Antigravity, Factory Droid or Goose",
-          counting == ["claude", "codex", "copilot", "cursor", "qwen"], counting)
-    anti, env = new_project("tx_agy")
-    rc, out = setup(anti, env, ["--yes", "--agents", "antigravity"])
-    rule = read(os.path.join(anti, "AgentKit", "rules", "reporting.md"))
-    skill = read(os.path.join(anti, ".agents", "skills", "report", "SKILL.md"))
-    _rc, summary, _e = uak_run(anti, ["touched", "--summary"])
-    check("F-45 Antigravity alone: the report header takes the time and nothing else (its hooks have no event for a "
+    check("F-45 the agents whose hooks count specialist starts: Antigravity (10.46), Claude Code, Copilot, Cursor, "
+          "Codex and Qwen Code, not Gemini CLI, Factory Droid or Goose",
+          counting == ["antigravity", "claude", "codex", "copilot", "cursor", "qwen"], counting)
+    gem_only, env = new_project("tx_gem_runs")
+    rc, out = setup(gem_only, env, ["--yes", "--agents", "gemini"])
+    rule = read(os.path.join(gem_only, "AgentKit", "rules", "reporting.md"))
+    skill = read(os.path.join(gem_only, ".agents", "skills", "report", "SKILL.md"))
+    _rc, summary, _e = uak_run(gem_only, ["touched", "--summary"])
+    check("F-45 Gemini CLI alone: the report header takes the time and nothing else (its hooks have no event for a "
           "specialist's start), the skill's header has no RUNS, and `uak touched --summary` agrees",
           rc == 0 and "how many times each specialist ran" not in rule and
           "nothing else (the hooks have no event for a specialist's start, so no runs are recorded)" in rule and
@@ -4801,15 +4809,21 @@ def t_texts_hooks_three_cases():
           "No runs are recorded here" in skill and "runs: none recorded" in summary,
           ([l for l in rule.splitlines() if "task took" in l], summary))
     mix, env = new_project("tx_runs_mix")
-    rc, out = setup(mix, env, ["--yes", "--agents", "claude,antigravity,opencode"])
+    rc, out = setup(mix, env, ["--yes", "--agents", "claude,gemini,opencode"])
     texts = kit_text(mix)
     rule = texts.get("AgentKit/rules/reporting.md", "")
-    check("F-45 Claude Code, Antigravity and OpenCode: only the hooks in Claude Code count the runs; no text says "
-          "Antigravity's do", rc == 0 and "(only the hooks in Claude Code count the runs)" in rule and
-          not any("Antigravity count the runs" in t or "Antigravity see a specialist start" in t
+    check("F-45 Claude Code, Gemini CLI and OpenCode: only the hooks in Claude Code count the runs; no text says "
+          "Gemini CLI's do", rc == 0 and "(only the hooks in Claude Code count the runs)" in rule and
+          not any("Gemini CLI count the runs" in t or "Gemini CLI see a specialist start" in t
                   for t in texts.values()) and
           "only the hooks in Claude Code see a specialist start" in
           texts.get(".claude/skills/report/SKILL.md", ""),
+          [l for l in rule.splitlines() if "task took" in l])
+    anti, env = new_project("tx_agy_runs")
+    rc, out = setup(anti, env, ["--yes", "--agents", "antigravity"])
+    rule = read(os.path.join(anti, "AgentKit", "rules", "reporting.md"))
+    check("F-45 Antigravity alone (10.46): counts specialist runs via subagent attribution",
+          rc == 0 and "how many times each specialist ran, from `AgentKit/tools/uak report --facts`" in rule,
           [l for l in rule.splitlines() if "task took" in l])
     proj, _env = project("native")
     rule = read(os.path.join(proj, "AgentKit", "rules", "reporting.md"))
@@ -5015,7 +5029,7 @@ def t_texts_readonly_live_editor():
                   "that `call_tool` runs the writing tools too", "- Live editor: you change nothing through it." in
                   codex and "`call_tool` runs every tool of a toolset, the writing ones too" in codex and
                   "used through its toolsets" not in codex, [l for l in codex.splitlines() if "Live editor" in l])
-            check("F-19 Antigravity's code reviewer (tools: view_file, grep_search; inheritMcp: false): \"Live "
+            check("F-19 Antigravity's code reviewer (tools: read_file, run_command; inheritMcp: false): \"Live "
                   "editor: none for you\"", "- Live editor: none for you: your tool list names no tool of the "
                   "editor's MCP server" in anti, [l for l in anti.splitlines() if "Live editor" in l])
             junie = read(os.path.join(proj, ".junie", "agents", "uak-code-reviewer.md"))
@@ -5912,21 +5926,23 @@ def t_ship_texts():
     # R-23: who the hook log names
     strict = ["--yes", "--delegation", "strict", "--vcs", "none", "--editor-link", "none"]
     texts = {}
-    for agents in ("cursor,copilot,gemini", "claude,antigravity", "claude,codex", "claude"):
+    for agents in ("cursor,copilot,gemini", "claude,gemini", "claude,antigravity", "claude,codex", "claude"):
         proj, env = new_project("tx_who_" + agents.replace(",", "_"))
         rc, out = setup(proj, env, strict + ["--agents", agents])
         texts[agents] = (rc, [l for l in read(os.path.join(proj, "AgentKit", "roles", "director.md")).splitlines()
                               if "log every edit" in l],
                          read(os.path.join(proj, "AgentKit", "roles", "kit-doctor.md")), proj)
-    mixed = [texts[a] for a in ("cursor,copilot,gemini", "claude,antigravity")]
+    mixed = [texts[a] for a in ("cursor,copilot,gemini", "claude,gemini")]
     check("R-23 strict, every agent has hooks but not every one tells them who made a call (Cursor + Copilot + "
-          "Gemini CLI; Claude Code + Antigravity): the Director is not told that the log names who made every "
+          "Gemini CLI; Claude Code + Gemini CLI): the Director is not told that the log names who made every "
           "edit; it is told to name the specialist itself for the other agents, and the Kit Doctor is told for "
-          "which agents the log says who",
+          "which agents the log says who (10.46: Claude Code + Antigravity both attribute edits)",
           all(rc == 0 and len(d) == 1 and "log every edit with who made it" not in d[0] and
               "with who made it where the host tells them" in d[0] and
               "for the other agents the log says what changed, not who" in d[0] and
-              "it says who only for edits made in" in k for rc, d, k, _p in mixed), [m[1] for m in mixed])
+              "it says who only for edits made in" in k for rc, d, k, _p in mixed) and
+          "log every edit with who made it" in texts["claude,antigravity"][1][0],
+          ([m[1] for m in mixed], texts["claude,antigravity"][1]))
     check("R-23 Claude Code alone keeps 'with who made it'; Claude Code + Codex keeps its sentence without the new "
           "part (Codex has no hooks at all)",
           "log every edit with who made it" in texts["claude"][1][0] and
@@ -7457,8 +7473,9 @@ def t_63_overlay():
               "Codex" in n for n in notes_of(out)), (sorted(hooks_doc), notes_of(out)[-4:]))
     blocking = [h for item in hooks_doc.get("PreToolUse") or [] for h in item.get("hooks") or []
                 if "pre-tool" in h.get("command", "") + " ".join(h.get("args") or [])]
-    check("V-1b the blocking hook lines are as before: none of them is a background line",
-          len(blocking) == 2 and not any(h.get("async") for h in blocking), blocking)
+    check("V-1b the blocking hook lines are as before (plus 10.46 Agent|Task|SendMessage): none of them is a "
+          "background line",
+          len(blocking) == 3 and not any(h.get("async") for h in blocking), blocking)
     guide = read(os.path.join(proj, "AGENTS.md"))
     spec = read(os.path.join(proj, ".claude", "agents", "uak-gameplay-engineer.md"))
     director = read(os.path.join(proj, ".claude", "agents", "uak-director.md")) if \
@@ -7498,7 +7515,11 @@ def t_63_overlay():
            tool("TaskCreate", subject="Find the door code", activeForm="Finding the door code"),
            tool("Grep", pattern="Door", path="Source"),
            tool("Read", file_path=os.path.join(proj, "Source", "MyGame", "Public", "MyCharacter.h")),
+           # 10.46: Agent is now gated synchronously by pre-tool (so background activity skips it, no duplicate)
            tool("Agent", subagent_type=g, description="Add a key check to the door", prompt="..."),
+           hook(proj, {"session_id": "s63", "cwd": proj, "hook_event_name": "PreToolUse", "tool_name": "Agent",
+                       "tool_input": {"subagent_type": g, "description": "Add a key check to the door",
+                                      "prompt": "..."}}, env=henv),
            tool("ToolSearch", query="x"),
            tool("Bash", command="git status"),                 # the blocking hook's call: no line from this one
            tool("mcp__unreal-mcp__call_tool", toolset_name="x")]
@@ -7507,8 +7528,8 @@ def t_63_overlay():
     upto = len(activity_lines(proj))
     kinds = [(e.get("kind"), e.get("what")) for e in lines]
     check("V-2a the background hook answers nothing and writes one plain line per piece of news: the request (its "
-          "first line), the plan, a search, a read with its file, a hand-off with the role; nothing for a notice of "
-          "the program, ToolSearch, or a call the blocking hook sees itself",
+          "first line), the plan, a search, a read with its file, a hand-off with the role (via sync pre-tool since "
+          "10.46); nothing for a notice of the program, ToolSearch, or a call the blocking hook sees itself",
           all(d is None for d, _w in got) and kinds == [
               ("prompt", "Make the vault door open only with the red key"), ("plan", "Planning the steps"),
               ("search", "Searching for “Door”"), ("read", "Reading MyCharacter.h"),
@@ -10416,7 +10437,7 @@ def t_71_overlay_hover():
                 out[text] = nxt if nxt.startswith("why: ") or nxt == getattr(ov, "SAME_WHY", None) else ""
         return out
 
-    # 7.7: a why that is the same as the one of the row under it (the action before) is a down arrow
+    # 10.46: a why that is the same as the one of the row above it is an upward arrow ▲ with a hover tooltip
     same_why = getattr(ov, "SAME_WHY", None) or "why: the door must stay shut"
 
     def tip_texts(win, kind):
@@ -10478,16 +10499,20 @@ def t_71_overlay_hover():
     win.geo[2], win.geo[3] = 900, 1440                  # 7.2: and wide (twice the size), so no words are cut
     win.draw()
     rows_past, tips_past = row_whys(win), tip_texts(win, "step")
-    # 7.2 (the owner: "when hovering over the agents actions remove the pop up and just list the why right after
-    # the action"): A71-3 checks the row itself now
-    check("A71-3 each row of the Actions box says its why right after the action (7.2: written in the row; the "
-          "tooltip of 7.1 is gone); a row whose action has no why shows the action alone; an earlier task on view "
-          "shows its own",
-          rows_now.get("Reading CellDoor.h") == "" and rows_past.get("Editing File00.cpp") == same_why and
-          rows_past.get("Adding the key check") == "why: the door must stay shut" and
+    # 10.46: top row of each shared-why run shows the full why; rows below show ▲ with a hover tooltip
+    check("A71-3 each row of the Actions box says its why right after the action; shared-why rows below the top of a "
+          "run show ▲ and carry a hover tooltip with the full why; rows without a why show the action alone",
+          same_why == u"\u25b2" and rows_now.get("Reading CellDoor.h") == "" and
+          rows_past.get("Editing File00.cpp again") == "why: the door must stay shut" and
+          rows_past.get("Editing File00.cpp") == same_why and
+          rows_past.get("Adding the key check") == same_why and
           rows_past.get("Reading the log") == "why: so the change fits the code" and
           rows_past.get("Reading DoorActor.h") == "" and rows_past.get("Looking at what changed") == "" and
-          len(rows_past) == 10 and not tips_now and not tips_past, (rows_now, rows_past, tips_now, tips_past))
+          len(rows_past) == 10 and not tips_now and
+          tips_past.get("Editing File00.cpp") == "why: the door must stay shut" and
+          tips_past.get("Adding the key check") == "why: the door must stay shut" and
+          "Editing File00.cpp again" not in tips_past,
+          (rows_now, rows_past, tips_now, tips_past))
 
     # a line without a name: the Director's, and a specialist's only when it came just before its action
     anon = ov.Feed([])
@@ -10539,8 +10564,9 @@ def t_71_overlay_hover():
           opened is not None and whys(opened) == want_first and opened_later is not None and
           whys(opened_later) == want_first and os.path.isfile(os.path.join(hist, "index.json.gz")) and
           whys(again.front()) == want_now and
-          rows_file.get("Editing File00.cpp") == same_why and      # 7.2: in the row (7.7: a down arrow)
-          rows_file.get("Adding the key check") == "why: the door must stay shut" and
+          rows_file.get("Editing File00.cpp again") == "why: the door must stay shut" and
+          rows_file.get("Editing File00.cpp") == same_why and      # 10.46: upward arrow ▲
+          rows_file.get("Adding the key check") == same_why and
           rows_file.get("Reading DoorActor.h") == "",
           (opened and whys(opened), whys(again.front()), rows_file))
 
@@ -11073,7 +11099,7 @@ def t_71_setup_hard_link_and_hooks():
     check("B71-3 an AgentKit hook entry the owner edited (a timeout, a matcher) is kept and gets no second copy, in "
           "Claude Code's, Cursor's, Gemini CLI's and Antigravity's file, run after run; setup says that it kept it "
           "and still counts the hooks as installed",
-          rc1 == 0 and rc2 == 0 and counts() == (2, 1, 1, 1) and
+          rc1 == 0 and rc2 == 0 and counts() == (3, 1, 1, 1) and
           claude["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] == 60 and
           claude["hooks"]["PreToolUse"][1]["matcher"] == "mcp__unreal.*" and
           out2.count("kept your edited AgentKit hook entry") >= 5 and "Tool hooks installed for Claude Code" in out2
@@ -11081,7 +11107,7 @@ def t_71_setup_hard_link_and_hooks():
     rc, out = setup(proj, env, ["--yes", "--overwrite"])
     claude = json_file(files["claude"])
     check("B71-4 --overwrite puts AgentKit's own entry in the place of the edited one (no second copy either)",
-          rc == 0 and counts() == (2, 1, 1, 1) and claude["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] == 20 and
+          rc == 0 and counts() == (3, 1, 1, 1) and claude["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] == 20 and
           claude["hooks"]["PreToolUse"][1]["matcher"] == "mcp__.*" and
           json_file(files["cursor"])["hooks"]["preToolUse"][0]["timeout"] == 20, (rc, counts(), out[-800:]))
 
@@ -12919,7 +12945,7 @@ def t_77_more_agents():
           groups(f) == [("A", "work")] and [st[3] for st in f.steps if st[1] == ov.YOU] == ["Yes, build it"],
           (groups(f), ov.REPORTING_AGENTS))
 
-    # the same why as a ▼
+    # the same why as an upward ▲ (10.46: flipped to point up to the top visible row of each run + hover tooltip)
     b = ov.Board([g])
     rows = [{"kind": "prompt", "what": "Make the door need a key", "ts": t0},
             {"kind": "say", "who": g, "what": "Adding the key check", "why": "the door must stay shut", "ts": t0 + 2},
@@ -12940,14 +12966,21 @@ def t_77_more_agents():
                 if n == "create_text" and (str(k.get("text")).startswith("why:") or k.get("text") == ov.SAME_WHY)]
 
     whys = drawn_whys()
-    check("C77-7 in the box of actions a why that is the same as the one of the row under it (the action before) is "
-          "a ▼; the earliest row of a why keeps its words, and another why stands in words",
-          whys == [ov.SAME_WHY, "why: to prove it", ov.SAME_WHY, ov.SAME_WHY, "why: the door must stay shut"], whys)
-    win.scroll = {"steps": {"off": 2, "of": (win.feed.task_started, False), "total": 5, "rows": 3}}
+    step_tips = dict((t[4][-1], t[5]) for t in win.tips if isinstance(t[4], tuple) and t[4][0] == "step")
+    check("C77-7 in the box of actions a why that is the same as the one of the row above it is a ▲ pointing up "
+          "(10.46); the top row of each run keeps its words, and hovering a ▲ row shows its full why",
+          ov.SAME_WHY == u"\u25b2" and
+          whys == ["why: to prove it", ov.SAME_WHY, "why: the door must stay shut", ov.SAME_WHY, ov.SAME_WHY] and
+          step_tips.get("Testing") == "why: to prove it" and
+          step_tips.get("Editing DoorActor.cpp") == "why: the door must stay shut" and
+          step_tips.get("Adding the key check") == "why: the door must stay shut" and
+          "Running the door test" not in step_tips and "Editing DoorActor.h" not in step_tips,
+          (ov.SAME_WHY, whys, step_tips))
+    win.scroll = {"steps": {"off": 1, "of": (win.feed.task_started, False), "total": 5, "rows": 3}}
     win.h_rows = None
     scrolled = drawn_whys()
-    check("C77-8 a row whose row under it is out of view (the box turned) shows its why in words: a ▼ always points "
-          "at a row on the screen", scrolled[-1:] and scrolled[-1].startswith("why:"), scrolled)
+    check("C77-8 a row whose row above it is scrolled out of view shows its why in words: a ▲ always points at a "
+          "visible row on the screen", scrolled[:1] == ["why: to prove it"], scrolled)
 
     # the kit
     uak77 = load("uak_77", os.path.join(SRC, "content", "runtime", "uak.py"))
@@ -19410,6 +19443,325 @@ def t_1045_multisession():
           (d_ask, d_nb, d_nnb, sa_waits, reqs_with, reqs_without))
 
 
+def t_1046_antigravity_and_ephemeral():
+    """10.46: Antigravity strict delegation & subagent attribution (rootConversationId + subagents.json),
+    independent spawn_agents modes (never/ask/always), define_subagent/read-only/tamper security walls,
+    git worktree remapping back to main repo rules/seal, parallel Subagents[] protocol & child lifecycle isolation,
+    overlay ephemeral team row & parallel same-role promotion, and companion snapshot."""
+    print("\n== 10.46: Antigravity full audit, spawn_agents, worktree remap, and ephemeral subagents")
+    uak = load("uak_1046", os.path.join(SRC, "content", "runtime", "uak.py"))
+    ov = load("ov_1046", os.path.join(SRC, "content", "runtime", "overlay.py"))
+    sys.path.insert(0, os.path.join(SRC, "src"))
+    from agentkit import companion as co
+
+    proj, env = new_project("p1046", vcs="git")
+    rc, out = setup(proj, env, ["--yes", "--agents", "antigravity,claude", "--delegation", "strict",
+                                "--spawn-agents", "ask", "--editor-link", "native", "--allow-editor-config"])
+    p_json = json.loads(read(os.path.join(proj, "AgentKit", "project.json")))
+    pre = agy_line(proj, "PreToolUse")
+    post = agy_line(proj, "PostToolUse")
+    sstart = agy_line(proj, "SessionStart")
+    sstop = agy_line(proj, "Stop")
+    A = os.path.join(proj, ".agents")
+    root_id = "root-1046-aaaa-bbbb-cccc"
+    spec_id = "child-1046-gameplay-0001"
+    unk_id = "child-1046-unknown-9999"
+
+    def agy_v2(tool, cid=root_id, rid=root_id, extra=None, **args):
+        d = {"conversationId": cid, "rootConversationId": rid, "cwd": proj, "workspacePaths": [proj],
+             "toolCall": {"name": tool, "args": args}}
+        if extra:
+            d.update(extra)
+        return d
+
+    # ---- H1046-1: Antigravity strict delegation & installed specialist attribution
+    c_dir_edit = run_line(pre, A, agy_v2("edit_file", Path=os.path.join(proj, "Source", "MyGame", "Hero.cpp")))[1]
+    c_dir_leg = run_line(pre, A, agy_v2("replace_file_content",
+                                        TargetFile=os.path.join(proj, "Source", "MyGame", "Hero.cpp")))[1]
+    # Spawning an installed specialist is allowed even when spawn_agents == "ask"
+    inv_spec = agy_v2("invoke_subagent", Subagents=[{
+        "TypeName": "uak-gameplay-engineer", "Role": "Jump Fix", "Prompt": "Fix jump"}])
+    c_inv_pre = run_line(pre, A, inv_spec)[1]
+    c_inv_post = run_line(post, A, dict(inv_spec, error="", hookEventName="PostToolUse",
+                                        result={"conversationIds": [spec_id]}))[1]
+    # Registered specialist edit is allowed and attributed to uak-gameplay-engineer
+    spec_edit = agy_v2("edit_file", cid=spec_id, rid=root_id,
+                       Path=os.path.join(proj, "Source", "MyGame", "Hero.cpp"))
+    c_spec_pre = run_line(pre, A, spec_edit)[1]
+    c_spec_post = run_line(post, A, dict(spec_edit, error="", hookEventName="PostToolUse"))[1]
+    # Unregistered child under strict delegation is denied
+    c_unk_pre = run_line(pre, A, agy_v2("edit_file", cid=unk_id, rid=root_id,
+                                        Path=os.path.join(proj, "Source", "MyGame", "Hero.cpp")))[1]
+    touched_1 = touched(proj)
+    act_1 = [json.loads(ln) for ln in read(os.path.join(proj, "AgentKit", ".local", "activity.jsonl")).splitlines()
+             if ln.strip()]
+    spec_touched = [e for e in touched_1 if e.get("event") == "post-tool" and e.get("kind") == "edit"]
+    spec_runs = [e for e in touched_1 if e.get("event") == "subagent-start"]
+    spec_act = [e for e in act_1 if e.get("kind") == "edit"]
+    check("H1046-1 Antigravity strict delegation via rootConversationId: Director edits denied, installed specialist "
+          "spawn allowed under spawn_agents=ask, specialist edit allowed and attributed to uak-gameplay-engineer "
+          "(not director/unknown), specialist run recorded, and unregistered child denied",
+          rc == 0 and p_json.get("answers", {}).get("spawn_agents") == "ask" and
+          "gameplay-engineer" in (p_json.get("roles", {}).get("specialists") or []) and
+          (c_dir_edit or {}).get("decision") == "deny" and (c_dir_leg or {}).get("decision") == "deny" and
+          (c_inv_pre or {}).get("decision") == "allow" and c_inv_post == {} and
+          (c_spec_pre or {}).get("decision") == "allow" and c_spec_post == {} and
+          (c_unk_pre or {}).get("decision") == "deny" and
+          len(spec_touched) == 1 and spec_touched[0].get("who") == "uak-gameplay-engineer" and
+          len(spec_runs) >= 1 and spec_runs[0].get("who") == "uak-gameplay-engineer" and
+          len(spec_act) >= 1 and spec_act[-1].get("who") == "uak-gameplay-engineer",
+          (c_dir_edit, c_inv_pre, c_spec_pre, c_unk_pre, spec_touched, spec_runs, spec_act[-2:]))
+
+    # ---- H1046-2: spawn_agents 3 modes (never/ask/always), define_subagent(uak-*), read-only & tamper walls
+    def set_spawn(mode):
+        doc = json.loads(read(os.path.join(proj, "AgentKit", "project.json")))
+        doc.setdefault("answers", {})["spawn_agents"] = mode
+        write(os.path.join(proj, "AgentKit", "project.json"), json.dumps(doc, indent=2) + "\n")
+
+    # Under ask: define_subagent, non-roster research, swarm(add), schedule, create_trigger all ask
+    c_ask_def = run_line(pre, A, agy_v2("define_subagent", name="sec-auditor", enable_write_tools=False))[1]
+    c_ask_res = run_line(pre, A, agy_v2("invoke_subagent", Subagents=[{
+        "TypeName": "research", "Role": "Security Audit", "Prompt": "Audit"}]))[1]
+    c_ask_swm = run_line(pre, A, agy_v2("swarm", action="add", name="helper", brief="Check"))[1]
+    c_ask_trg = run_line(pre, A, agy_v2("create_trigger", prompt="Check", schedule_type="one_off"))[1]
+    # Under never: all denied
+    set_spawn("never")
+    c_nev_def = run_line(pre, A, agy_v2("define_subagent", name="sec-auditor", enable_write_tools=False))[1]
+    c_nev_res = run_line(pre, A, agy_v2("invoke_subagent", Subagents=[{
+        "TypeName": "research", "Role": "Security Audit", "Prompt": "Audit"}]))[1]
+    c_nev_swm = run_line(pre, A, agy_v2("swarm", action="add", name="helper", brief="Check"))[1]
+    # Claude Agent tool obeys spawn_agents=never too (for non-roster general-purpose)
+    p_obj = uak.Project(proj)
+    pol_never = uak.HookPolicy(p_obj)
+    cl_never = pol_never.decide(uak.HookCall("claude", "pre-tool", {
+        "session_id": "cl-1", "cwd": proj, "tool_name": "Agent",
+        "tool_input": {"subagent_type": "general-purpose", "description": "Explore"}}))
+    # Under always: allowed, EXCEPT define_subagent(uak-*) is ALWAYS denied, and Workspace=branch ALWAYS asks
+    set_spawn("always")
+    c_alw_def = run_line(pre, A, agy_v2("define_subagent", name="sec-auditor", enable_write_tools=False))[1]
+    c_alw_uak = run_line(pre, A, agy_v2("define_subagent", name="uak-fake-role", enable_write_tools=True))[1]
+    c_alw_br = run_line(pre, A, agy_v2("invoke_subagent", Subagents=[{
+        "TypeName": "research", "Role": "Branch Check", "Workspace": "branch", "Prompt": "Check"}]))[1]
+    pol_always = uak.HookPolicy(uak.Project(proj))
+    cl_wt = pol_always.decide(uak.HookCall("claude", "pre-tool", {
+        "session_id": "cl-1", "cwd": proj, "tool_name": "Agent",
+        "tool_input": {"subagent_type": "uak-gameplay-engineer", "isolation": "worktree"}}))
+    # Register defined read-only auditor + invoke it, then test read-only walls + no-nesting + tamper walls
+    run_line(post, A, dict(agy_v2("define_subagent", name="sec-auditor", enable_write_tools=False),
+                           error="", hookEventName="PostToolUse"))
+    aud_id = "child-1046-auditor-0002"
+    inv_aud = agy_v2("invoke_subagent", Subagents=[{
+        "TypeName": "sec-auditor", "Role": "Security Audit", "Prompt": "Audit"}])
+    run_line(post, A, dict(inv_aud, error="", hookEventName="PostToolUse",
+                           result={"conversationIds": [aud_id]}))
+    c_aud_edit = run_line(pre, A, agy_v2("edit_file", cid=aud_id, rid=root_id,
+                                         Path=os.path.join(proj, "Source", "MyGame", "Hero.cpp")))[1]
+    c_aud_shw = run_line(pre, A, agy_v2("run_command", cid=aud_id, rid=root_id,
+                                        CommandLine="echo x > Source/MyGame/Hero.cpp", Cwd=proj))[1]
+    c_aud_shr = run_line(pre, A, agy_v2("run_command", cid=aud_id, rid=root_id,
+                                        CommandLine="git status", Cwd=proj))[1]
+    c_aud_mcp = run_line(pre, A, agy_v2("call_mcp_tool", cid=aud_id, rid=root_id,
+                                        ServerName="unreal-mcp", ToolName="ue_status", Arguments={}))[1]
+    # Subagent trying to spawn or message peers is denied
+    c_sub_inv = run_line(pre, A, agy_v2("invoke_subagent", cid=spec_id, rid=root_id, Subagents=[{
+        "TypeName": "research", "Role": "Nested", "Prompt": "x"}]))[1]
+    c_sub_msg = run_line(pre, A, agy_v2("send_message", cid=spec_id, rid=root_id,
+                                        Recipient=aud_id, Message="hi"))[1]
+    # Tamper-proofing subagents.json + uak now cannot escalate privilege
+    c_tmp_wr = run_line(pre, A, agy_v2("write_file", cid=spec_id, rid=root_id,
+                                       Path=os.path.join(proj, "AgentKit", ".local", "subagents.json")))[1]
+    c_tmp_py = run_line(pre, A, agy_v2("run_command", cid=spec_id, rid=root_id,
+                                       CommandLine="python3 -c \"open('AgentKit/.local/subagents.json','w').write('{}')\"",
+                                       Cwd=proj))[1]
+    c_tmp_wc = run_line(pre, A, agy_v2("run_command", cid=spec_id, rid=root_id,
+                                       CommandLine="rm AgentKit/.local/*.json", Cwd=proj))[1]
+    sub_before = read(os.path.join(proj, "AgentKit", ".local", "subagents.json"))
+    rc_now, _o_now, _e_now = uak_run(proj, ["now", "Spoofing", "--who", "uak-gameplay-engineer",
+                                            "--label", "Fake", "--id", unk_id, "--ephemeral"])
+    sub_after = read(os.path.join(proj, "AgentKit", ".local", "subagents.json"))
+    c_unk_still = run_line(pre, A, agy_v2("edit_file", cid=unk_id, rid=root_id,
+                                          Path=os.path.join(proj, "Source", "MyGame", "Hero.cpp")))[1]
+    check("H1046-2 spawn_agents (never/ask/always), define_subagent(uak-*) always denied, worktree/branch always asks, "
+          "read-only ad-hoc subagent walls, no subagent nesting/peer-messaging, and tamper-proof subagents.json",
+          (c_ask_def or {}).get("decision") == "force_ask" and (c_ask_res or {}).get("decision") == "force_ask" and
+          (c_ask_swm or {}).get("decision") == "force_ask" and (c_ask_trg or {}).get("decision") == "force_ask" and
+          (c_nev_def or {}).get("decision") == "deny" and (c_nev_res or {}).get("decision") == "deny" and
+          (c_nev_swm or {}).get("decision") == "deny" and cl_never[0] == "deny" and
+          (c_alw_def or {}).get("decision") == "allow" and (c_alw_uak or {}).get("decision") == "deny" and
+          (c_alw_br or {}).get("decision") == "force_ask" and cl_wt[0] == "ask" and
+          (c_aud_edit or {}).get("decision") == "deny" and (c_aud_shw or {}).get("decision") == "deny" and
+          (c_aud_shr or {}).get("decision") == "allow" and (c_aud_mcp or {}).get("decision") == "deny" and
+          (c_sub_inv or {}).get("decision") == "deny" and (c_sub_msg or {}).get("decision") == "deny" and
+          (c_tmp_wr or {}).get("decision") == "deny" and (c_tmp_py or {}).get("decision") in ("deny", "force_ask") and
+          (c_tmp_wc or {}).get("decision") == "deny" and rc_now == 0 and sub_before == sub_after and
+          (c_unk_still or {}).get("decision") == "deny",
+          (c_ask_def, c_nev_def, cl_never, c_alw_def, c_alw_uak, c_alw_br, cl_wt, c_aud_edit, c_aud_shw,
+           c_aud_shr, c_aud_mcp, c_sub_inv, c_sub_msg, c_tmp_wr, c_tmp_py, c_tmp_wc, rc_now, c_unk_still))
+
+    # ---- H1046-3: Git worktree path remapping back to main repo's rules & seal
+    wt_dir = os.path.join(WORK, "p1046_wt")
+    git_env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    subprocess.run(["git", "add", "MyGame.uproject"], cwd=proj, env=git_env, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=proj, env=git_env, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL)
+    wt_rc = subprocess.run(["git", "worktree", "add", wt_dir, "-b", "wt-test"], cwd=proj, env=git_env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    # Add a custom deny rule in main repo (and write seal) and verify hook running in wt_dir enforces it
+    from agentkit import hookrules as hr
+    wt_apphome = os.path.join(WORK, "wt_apphome")
+    os.makedirs(wt_apphome, exist_ok=True)
+    hr.add_custom(proj, "never_touch", "Source/Secret/*")
+    hr.seal_entry(proj, wt_apphome, "never_touch", "Source/Secret/*", True)
+    old_ah = os.environ.get("UAK_APP_HOME")
+    os.environ["UAK_APP_HOME"] = wt_apphome
+    try:
+        wt_proj = uak.Project(wt_dir)
+        wt_pol = uak.HookPolicy(wt_proj)
+        wt_secret = wt_pol.decide(uak.HookCall("antigravity", "pre-tool", {
+            "conversationId": spec_id, "rootConversationId": root_id, "cwd": wt_dir,
+            "workspacePaths": [wt_dir],
+            "toolCall": {"name": "edit_file", "args": {"Path": os.path.join(wt_dir, "Source", "Secret", "Key.h")}}}))
+        wt_dir_strict = wt_pol.decide(uak.HookCall("antigravity", "pre-tool", {
+            "conversationId": root_id, "rootConversationId": root_id, "cwd": wt_dir,
+            "workspacePaths": [wt_dir],
+            "toolCall": {"name": "edit_file", "args": {"Path": os.path.join(wt_dir, "Source", "MyGame", "Hero.cpp")}}}))
+    finally:
+        if old_ah is None:
+            os.environ.pop("UAK_APP_HOME", None)
+        else:
+            os.environ["UAK_APP_HOME"] = old_ah
+    check("H1046-3 linked git worktree remaps back to main repo's project.json, custom rules, and seal",
+          wt_rc == 0 and os.path.realpath(wt_proj.main_dir) == os.path.realpath(proj) and
+          wt_secret[0] == "deny" and wt_dir_strict[0] == "deny",
+          (wt_rc, wt_proj.main_dir, proj, wt_secret, wt_dir_strict))
+
+    # ---- H1046-4: 5-parallel Subagents[], child lifecycle isolation, fullyIdle=False, lastUserInput, update_steps,
+    #               brain/implementation_plan.md, search_web, send_message wake, manage_subagents(kill_all)
+    act_path = os.path.join(proj, "AgentKit", ".local", "activity.jsonl")
+    write(act_path, "")
+    handoff_path = os.path.join(proj, "AgentKit", ".local", "handoff.md")
+    write(handoff_path, "DIRECTOR HANDOFF SENTINEL\n")
+    # Zero-lag prompt from lastUserInput (deduped on repeated calls, new prompt on changed text)
+    run_line(pre, A, agy_v2("search_web", extra={"lastUserInput": "Audit the combat system"}, query="ue5 combat"))
+    run_line(pre, A, agy_v2("read_url_content", extra={"lastUserInput": "Audit the combat system"},
+                            Url="https://example.com"))
+    # 5 parallel subagents in one invoke_subagent call (3 research + 2 uak-gameplay-engineer)
+    cids5 = ["c-rev-1", "c-rev-2", "c-rev-3", "c-gp-1", "c-gp-2"]
+    inv5 = agy_v2("invoke_subagent", Subagents=[
+        {"TypeName": "research", "Role": "Security Reviewer", "Prompt": "p1"},
+        {"TypeName": "research", "Role": "Perf Reviewer", "Prompt": "p2"},
+        {"TypeName": "research", "Role": "Protocol Reviewer", "Prompt": "p3"},
+        {"TypeName": "uak-gameplay-engineer", "Role": "Jump Fix", "Prompt": "p4"},
+        {"TypeName": "uak-gameplay-engineer", "Role": "Dash Fix", "Prompt": "p5"},
+    ])
+    run_line(post, A, dict(inv5, error="", hookEventName="PostToolUse", result={"conversationIds": cids5}))
+    # Child SessionStart & child Stop must NOT clobber handoff.md or emit main stop
+    run_line(sstart, A, {"conversationId": "c-rev-1", "rootConversationId": root_id, "workspacePaths": [proj]})
+    run_line(sstop, A, {"conversationId": "c-rev-1", "rootConversationId": root_id, "workspacePaths": [proj],
+                        "fullyIdle": True})
+    # Director Stop with fullyIdle=False must NOT emit main stop
+    run_line(sstop, A, {"conversationId": root_id, "rootConversationId": root_id, "workspacePaths": [proj],
+                        "fullyIdle": False})
+    handoff_after_child = read(handoff_path)
+    # update_steps (including skipped), brain implementation_plan.md, send_message wake, kill_all
+    run_line(pre, A, agy_v2("update_steps", steps=[
+        {"title": "Audit hooks", "status": "done"},
+        {"title": "Check overlay", "status": "in_progress"},
+        {"title": "Skip old step", "status": "skipped"},
+    ]))
+    plan_file = os.path.join(WORK, ".gemini", "antigravity", "brain", root_id, "implementation_plan.md")
+    plan_ok = uak.is_agent_plan_file(plan_file)
+    run_line(pre, A, agy_v2("send_message", Recipient="c-rev-1", Message="Check one more thing"))
+    run_line(post, A, dict(agy_v2("send_message", Recipient="c-rev-1", Message="Check one more thing"),
+                           error="", hookEventName="PostToolUse"))
+    run_line(post, A, dict(agy_v2("manage_subagents", Action="kill_all"), error="", hookEventName="PostToolUse"))
+    ev4 = [json.loads(ln) for ln in read(act_path).splitlines() if ln.strip()]
+    prompts4 = [e for e in ev4 if e.get("kind") == "prompt"]
+    sub_starts4 = [e for e in ev4 if e.get("kind") == "sub-start"]
+    sub_stops4 = [e for e in ev4 if e.get("kind") == "sub-stop"]
+    main_stops4 = [e for e in ev4 if e.get("kind") == "stop"]
+    plans4 = [e for e in ev4 if e.get("kind") == "plan" and e.get("todos")]
+    sub_doc = json.loads(read(os.path.join(proj, "AgentKit", ".local", "subagents.json")))
+    sub_entries = sub_doc.get("children") or {}
+    all_stopped = all(sub_entries.get(cid, {}).get("active") is False for cid in cids5)
+    check("H1046-4 5-parallel Subagents[] registered & parallel same-role promoted, child SessionStart/Stop isolated "
+          "(handoff untouched, no main stop), fullyIdle=False ignored, lastUserInput emits deduped prompt, "
+          "update_steps/brain plan/send_message wake/kill_all logged cleanly",
+          len(prompts4) == 1 and prompts4[0].get("what") == "Audit the combat system" and
+          len(sub_starts4) >= 6 and all(cid in sub_entries for cid in cids5) and
+          sub_entries["c-gp-1"].get("ephemeral") is True and sub_entries["c-gp-2"].get("ephemeral") is True and
+          any(e.get("id") == "c-rev-1" for e in sub_stops4) and len(sub_stops4) >= 5 and all_stopped and
+          not main_stops4 and handoff_after_child == "DIRECTOR HANDOFF SENTINEL\n" and
+          len(plans4) == 1 and len(plans4[0].get("todos", [])) == 3 and
+          plans4[0]["todos"][2].get("status") == "completed" and plan_ok,
+          (len(prompts4), len(sub_starts4), len(sub_stops4), all_stopped, main_stops4, plans4, plan_ok,
+           {k: (sub_entries.get(k, {}).get("ephemeral"), sub_entries.get(k, {}).get("active")) for k in cids5}))
+
+    # ---- H1046-5: Overlay ephemeral team row, parallel promotion, pruning, frozen history, and companion snapshot
+    t0 = time.time() - 500
+    g = "uak-gameplay-engineer"
+    b = ov.Board([g, "uak-code-reviewer"])
+    # Task 1: single static specialist with custom Role stays in static slot (no ephemeral badge);
+    # then 5 parallel ephemeral subagents (3 research + 2 parallel gameplay) appear in TEAM without UUID leaks
+    b.add({"kind": "prompt", "what": "Review and patch movement", "session": "s-1046", "ts": t0})
+    b.add({"kind": "sub-start", "who": g, "id": "single-gp", "label": "Single Move",
+           "ephemeral": False, "session": "s-1046", "ts": t0 + 1})
+    f1 = b.front()
+    single_no_eph = (len(f1.ephemeral) == 0 and f1.static_note.get(g) == "Single Move")
+    b.add({"kind": "sub-stop", "who": g, "id": "single-gp", "session": "s-1046", "ts": t0 + 2})
+    # Now spawn 5 parallel ephemeral subagents (including 2 parallel uak-gameplay-engineer instances!)
+    for idx, (aid, who, lbl) in enumerate([
+        ("uuid-rev-0001", "research", "Security Reviewer"),
+        ("uuid-rev-0002", "research", "Perf Reviewer"),
+        ("uuid-rev-0003", "research", "Protocol Reviewer"),
+        ("uuid-gp-0004", g, "Jump Fix"),
+        ("uuid-gp-0005", g, "Dash Fix"),
+    ]):
+        b.add({"kind": "sub-start", "who": who, "id": aid, "label": lbl, "ephemeral": True,
+               "session": "s-1046", "ts": t0 + 5 + idx})
+        b.add({"kind": "read" if who == "research" else "edit", "who": who, "id": aid, "label": lbl,
+               "ephemeral": True, "what": "Work by %s" % lbl,
+               "files": [{"path": "Source/MyGame/F%d.cpp" % idx, "mode": "read" if who == "research" else "edit"}],
+               "session": "s-1046", "ts": t0 + 12 + idx})
+    # Stop 4 of them, keep uuid-rev-0003 still running across next prompt
+    for aid in ("uuid-rev-0001", "uuid-rev-0002", "uuid-gp-0004", "uuid-gp-0005"):
+        b.add({"kind": "sub-stop", "who": "research", "id": aid, "session": "s-1046", "ts": t0 + 30})
+    win = overlay_window_71(ov, b, w=660, h=690)
+    win.clock, win.t0 = t0 + 35, t0
+    win.draw()
+    team_tips = dict((t[4][2], t[5]) for t in win.tips if isinstance(t[4], tuple) and len(t[4]) == 3 and
+                     t[4][:2] == ("team", "eph") and str(t[4][2]).startswith("uuid-"))
+    no_uuid_steps = all("uuid-" not in str(st[1]) for st in f1.steps)
+    no_uuid_files = all("uuid-" not in str(info.get("who", "")) for info in f1.files.values())
+    no_uuid_colors = all("uuid-" not in str(k) for k in win.colors)
+    roles_clean = ("research" not in b.roles and not any("uuid-" in r for r in b.roles))
+    # Companion tab_doc uses feed.session (no feed.sid crash) and includes ephemeral team entries
+    snap_tab = co.tab_doc(ov, "MyGame", b, t0 + 35)
+    snap_s = snap_tab["sessions"][0]
+    snap_eph = [t for t in snap_s.get("team", []) if t.get("ephemeral")]
+    # Next prompt while uuid-rev-0003 is still running (no main stop): prunes stopped 4, preserves active uuid-rev-0003
+    b.add({"kind": "prompt", "what": "Check another detail", "session": "s-1046", "ts": t0 + 40})
+    f2 = b.front()
+    kept_active = sorted(f2.ephemeral.keys())
+    # Now main stop (fullyIdle=True) + fresh task prompt: prunes all stopped ephemeral badges while keeping history intact
+    b.add({"kind": "stop", "session": "s-1046", "ts": t0 + 45})
+    b.add({"kind": "prompt", "what": "Brand new task", "session": "s-1046", "ts": t0 + 55})
+    b.add({"kind": "start", "what": "Brand new task", "session": "s-1046", "ts": t0 + 56})
+    f3 = b.front()
+    hist0 = f3.history[0] if f3.history else None
+    check("H1046-5 overlay single static slot + 5 parallel ephemeral badges with no UUID leaks in steps/files/colors, "
+          "Board.roles clean, prompt prunes stopped while keeping active, main stop clears on next task while frozen "
+          "history keeps Task 1 ephemeral team, and companion tab_doc works with feed.session",
+          single_no_eph and len(team_tips) == 5 and no_uuid_steps and no_uuid_files and no_uuid_colors and
+          roles_clean and snap_s.get("id") == "s-1046" and len(snap_eph) == 5 and
+          kept_active == ["uuid-rev-0003"] and not f3.ephemeral and
+          hist0 is not None and len(hist0.ephemeral) == 5,
+          (single_no_eph, len(team_tips), no_uuid_steps, no_uuid_files, no_uuid_colors, roles_clean,
+           snap_s.get("id"), len(snap_eph), kept_active, list(f3.ephemeral.keys()), hist0 and len(hist0.ephemeral)))
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -19449,7 +19801,8 @@ def main():
                t_83_snap_flush, t_92_taskbar_preview, t_94_crash_fixes, t_98_file_changes,
                t_99_more_hooks, t_99_hook_review, t_99_test_file, t_99_checks, t_991_revised_plan,
                t_101_patch_audit, t_102_project_rules, t_103_review_fixes, t_104_audit_fixes,
-               t_1043_overlay_and_antigravity, t_1044_sweep_bar, t_1045_multisession):
+               t_1043_overlay_and_antigravity, t_1044_sweep_bar, t_1045_multisession,
+               t_1046_antigravity_and_ephemeral):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

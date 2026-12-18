@@ -93,7 +93,7 @@ except ImportError:  # pragma: no cover
     def _html_unescape(s):
         return s
 
-UAK_VERSION = "10.45"
+UAK_VERSION = "10.46"
 # The newest Unreal Engine this kit was checked against (the same value as CHECKED_ENGINE in setup's
 # agentkit/__init__.py). On a newer engine everything still runs, but what the kit says about the editor link (how its
 # MCP server starts, tool names, Python) describes this version: `uak doctor` and setup say so.
@@ -923,12 +923,78 @@ def locate_project_dir():
         cur = parent
 
 
+def _git_worktree_main(path):
+    """10.46: if `path` sits inside a linked git worktree (a `.git` file pointing into `<main>/.git/worktrees/<name>`),
+    return `(worktree_root, main_repo_root)` as real paths; else `(None, None)`. Pure file read, no subprocess."""
+    try:
+        cur = os.path.realpath(os.path.abspath(path))
+    except OSError:
+        return None, None
+    if not os.path.isdir(cur):
+        cur = os.path.dirname(cur)
+    for _ in range(40):
+        dotgit = os.path.join(cur, ".git")
+        if os.path.isdir(dotgit):
+            return None, None           # already in the main repo
+        if os.path.isfile(dotgit):
+            try:
+                line = read_text(dotgit).splitlines()[0].strip()
+            except (OSError, IOError, IndexError):
+                return None, None
+            if not line.lower().startswith("gitdir:"):
+                return None, None
+            gd = line.split(":", 1)[1].strip()
+            if not os.path.isabs(gd):
+                gd = os.path.join(cur, gd)
+            gd = os.path.realpath(os.path.normpath(gd))
+            common = os.path.join(gd, "commondir")
+            main_git = ""
+            if os.path.isfile(common):
+                try:
+                    c = read_text(common).strip()
+                    main_git = os.path.realpath(os.path.normpath(c if os.path.isabs(c) else os.path.join(gd, c)))
+                except (OSError, IOError):
+                    main_git = ""
+            if not main_git and os.path.basename(os.path.dirname(gd)).lower() == "worktrees":
+                main_git = os.path.dirname(os.path.dirname(gd))
+            if main_git and os.path.isdir(main_git):
+                main_root = os.path.dirname(main_git)
+                if os.path.isdir(main_root) and os.path.normcase(main_root) != os.path.normcase(cur):
+                    return cur, main_root
+            return None, None
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None, None
+        cur = parent
+    return None, None
+
+
 class Project(object):
     def __init__(self, project_dir):
         self.dir = os.path.abspath(project_dir)
         self.agentkit_dir = os.path.join(self.dir, "AgentKit")
-        self.local_dir = os.path.join(self.agentkit_dir, ".local")
+        # 10.46: when invoked inside a linked git worktree (e.g. Antigravity Workspace: "branch"/"share"), resolve back
+        # to the main repo's project folder so the accepted rules seal, machine.json (engine root), and .local state stay shared
+        self.worktree_root, self.main_repo_root = _git_worktree_main(self.dir)
+        self.main_dir = self.dir
+        if self.worktree_root and self.main_repo_root:
+            try:
+                rel_wt = os.path.relpath(os.path.realpath(self.dir), self.worktree_root)
+                cand = os.path.normpath(os.path.join(self.main_repo_root, rel_wt))
+                if os.path.isdir(cand):
+                    self.main_dir = os.path.abspath(cand)
+            except ValueError:
+                pass
+        main_local = os.path.join(self.main_dir, "AgentKit", ".local")
+        if self.main_dir != self.dir and os.path.isdir(os.path.join(self.main_dir, "AgentKit")):
+            self.local_dir = main_local
+        else:
+            self.local_dir = os.path.join(self.agentkit_dir, ".local")
         self.config_path = os.path.join(self.agentkit_dir, "project.json")
+        if not os.path.isfile(self.config_path) and self.main_dir != self.dir:
+            alt_cfg = os.path.join(self.main_dir, "AgentKit", "project.json")
+            if os.path.isfile(alt_cfg):
+                self.config_path = alt_cfg
         self.machine_path = os.path.join(self.local_dir, "machine.json")
         self.config = {}
         self.config_error = None
@@ -5926,9 +5992,12 @@ def _doctor_agents(checks, p):
 
 
 def _doctor_kit(checks, p):
-    """The kit's own state: delegation, hooks, touched log, offline setups, conflicts, version control login."""
+    """The kit's own state: delegation, spawn_agents, hooks, touched log, offline setups, conflicts, version control login."""
     delegation = str(cfg_get(p.config, "delegation") or "flexible")
     _check(checks, "delegation", "info", "%s (change it: re-run AgentKit setup, Customize more)" % delegation)
+    spawn_agents = str(cfg_get(p.config, "spawn_agents") or "ask")
+    _check(checks, "spawn agents", "info",
+           "%s (change it: --spawn-agents never|ask|always or Project rules in the app)" % spawn_agents)
     _doctor_overlay(checks, p)
     _doctor_rules(checks, p)
     _doctor_agents(checks, p)
@@ -5937,8 +6006,9 @@ def _doctor_kit(checks, p):
     found = installed_hook_hosts(p)
     if not want_hooks and not any(a in set(x for x, _path, _k in _hook_settings_files(p)) for a in agents):
         _check(checks, "hooks", "info", "off in project.json; turning them on would change nothing here: this kit "
-                                        "has hooks only for Claude Code, Cursor, GitHub Copilot, Gemini CLI and "
-                                        "Antigravity, and none of them is in this project's agent list (%s)"
+                                        "has hooks only for Claude Code, Codex, Cursor, GitHub Copilot, Gemini CLI, "
+                                        "Antigravity, Qwen Code, Factory Droid and Goose, and none of them is in this "
+                                        "project's agent list (%s)"
                % (", ".join(agents) or "none"))
     elif not want_hooks:
         _check(checks, "hooks", "info", "off in project.json (edits to binary assets and build products are not "
@@ -6139,7 +6209,7 @@ START_FOLDER_HOSTS = (("claude", (".claude/settings.json", ".claude/settings.loc
                       ("factory", (".factory/hooks.json",)),
                       ("goose", (".agents/plugins/ue-agentkit/hooks/hooks.json",)))
 START_FOLDER_NAMES = {"claude": "Claude Code", "gemini": "Gemini CLI", "qwen": "Qwen Code",
-                      "factory": "Factory Droid", "goose": "Goose"}
+                      "factory": "Factory Droid", "goose": "Goose", "antigravity": "Antigravity"}
 HOOKS_ACTIVE_LINE = "UE AgentKit %s hooks are active" % UAK_VERSION
 
 
@@ -6311,10 +6381,14 @@ def _doctor_hook_folders(checks, p, found):
     """Where the hooks load: Claude Code and Gemini CLI read their settings only from the folder they are started in.
     Names that folder (and the project folder's own copy when the .uproject is in a subfolder of it), warns when that
     copy is missing, and says when the hooks last announced a session start."""
-    hosts = [(a, files) for a, files in START_FOLDER_HOSTS if any(f.startswith(a + " ") for f in found)]
+    entries = list(START_FOLDER_HOSTS)
+    ws = os.path.normpath(os.path.join(p.dir, str(cfg_get(p.config, "workspace") or ".")))
+    if project_vcs_kind(p) != "git" and not os.path.exists(os.path.join(ws, ".git")) and \
+            not os.path.exists(os.path.join(ws, ".jj")):
+        entries.append(("antigravity", (".agents/hooks.json",)))
+    hosts = [(a, files) for a, files in entries if any(f.startswith(a + " ") for f in found)]
     if not hosts:
         return
-    ws = os.path.normpath(os.path.join(p.dir, str(cfg_get(p.config, "workspace") or ".")))
     pdir = os.path.normpath(p.dir)
     names = " and ".join(START_FOLDER_NAMES[a] for a, _f in hosts)
     below = os.path.normcase(ws) != os.path.normcase(pdir)
@@ -7152,6 +7226,14 @@ def _doctor_mcp_clients(checks, p):
                        "%s in the project folder also has %s: an agent started there gets it besides the entry in "
                        "the folder agents are opened in (%s)"
                        % (rel, ", ".join("`%s`" % e["name"] for e in extra), ws))
+    if "antigravity" in agents:
+        gpath = os.path.join(os.path.expanduser("~"), ".gemini", "config", "mcp_config.json")
+        gservers = mcp_file_servers(gpath, "json", ("mcpServers",)) if os.path.isfile(gpath) else None
+        gentries = editor_mcp_entries(gservers, port if link != "none" else None) if gservers else []
+        if gentries:
+            _check(checks, "MCP config", "info",
+                   "~/.gemini/config/mcp_config.json also has %s for the editor: Antigravity loads global MCP servers "
+                   "in every project" % ", ".join("`%s`" % e["name"] for e in gentries))
 
 
 # ---------------------------------------------------------------------------
@@ -9618,14 +9700,16 @@ HOOK_AGENTS = {
     # other exit code makes Antigravity ignore the hook and run the tool (it fails open).
     "antigravity": {
         "tools": {"write_to_file": "edit", "replace_file_content": "edit", "multi_replace_file_content": "edit",
-                  "edit_file": "edit", "write_file": "edit", "run_command": "shell", "view_file": "read",
+                  "edit_file": "edit", "write_file": "edit", "create_file": "edit", "delete_file": "edit",
+                  "move_file": "edit", "run_command": "shell", "send_command_input": "shell", "view_file": "read",
                   "read_file": "read", "list_dir": "read", "find_by_name": "read", "grep_search": "read",
                   "search_web": "read", "read_url_content": "read"},
         "call_key": "toolCall", "tool_key": "name", "input_key": "args", "response_key": None,
-        "path_keys": ("TargetFile", "Path", "AbsolutePath", "FilePath", "path", "file_path"),
+        "path_keys": ("TargetFile", "Path", "AbsolutePath", "FilePath", "path", "file_path", "Destination", "Source"),
         "command_key": "CommandLine", "command_cwd_key": "Cwd",
         "subagent_keys": (), "who_keys": (), "session_key": "conversationId", "cwd_key": "cwd",
         "cwd_list_key": "workspacePaths", "format": "antigravity", "native_ask": True,
+        "prompt_key": "lastUserInput", "attribution": True,
     },
     # 9.9, the owner chose "Safety hooks for more agents": four hosts whose hooks hand over Claude Code's payload
     # (tool_name, tool_input on stdin). "answer" is the shape of the answer where it is not the host's own format.
@@ -9761,10 +9845,18 @@ def mcp_tool_parts(agent, tool, payload, tool_input=None):
         return named or rest, ""
     if agent in ("gemini", "antigravity") and tool.startswith("mcp_") and tool not in ANTIGRAVITY_MCP_TOOLS:
         rest = tool[len("mcp_"):]
-        candidates = ([named] if named else []) + [EDITOR_PROXY_SERVER, EDITOR_SERVER]
+        candidates = ([named] if named else []) + [EDITOR_PROXY_SERVER, EDITOR_SERVER,
+                                                   EDITOR_PROXY_SERVER.replace("-", "_"),
+                                                   EDITOR_SERVER.replace("-", "_")]
         for spelled in candidates:
             if rest.lower().startswith(spelled.lower() + "_"):
                 return spelled, rest[len(spelled) + 1:]
+        m_ed = re.match(r"^([A-Za-z0-9_.-]*unreal[_-]mcp(?:[_-][A-Za-z0-9.-]+)*?)_(ue_[A-Za-z0-9_]+|call_tool|describe_toolsets?|list_toolsets|.+)$", rest, re.I)
+        if m_ed:
+            return named or m_ed.group(1), m_ed.group(2)
+        m_ue = re.match(r"^([A-Za-z0-9_.-]+)_(ue_[A-Za-z0-9_]+|call_tool|describe_toolsets?|list_toolsets)$", rest, re.I)
+        if m_ue:
+            return named or m_ue.group(1), m_ue.group(2)
         server, sep, name = rest.partition("_")
         if sep and server and name:
             return named or server, name
@@ -9920,13 +10012,14 @@ class HookCall(object):
             for edit in self.input["edits"]:
                 if isinstance(edit, dict) and isinstance(edit.get("file_path"), str):
                     self.paths.append(edit["file_path"])
-        # one of the host's own file tools whose file comes under a name this table does not hold (Google documents
-        # no argument names for Antigravity's edit_file and write_file): every text argument whose name holds "file"
-        # or "path"; path_unknown says that none was found
+        # one of the host's own file tools whose file comes under a name this table does not hold (or an unlisted
+        # Antigravity file/move/delete tool): every text argument whose name holds "file", "path", "dest", "target",
+        # or "source"; path_unknown says that none was found
         self.path_unknown = False
-        if self.kind == "edit" and not self.paths and self.tool in spec["tools"]:
+        if self.kind == "edit" and not self.paths and (self.tool in spec["tools"] or agent == "antigravity"):
             for key, value in sorted(self.input.items()):
-                if isinstance(value, str) and value.strip() and re.search(r"file|path", str(key), re.I) and \
+                if isinstance(value, str) and value.strip() and \
+                        re.search(r"file|path|dest|target|source", str(key), re.I) and \
                         "\n" not in value and len(value) < 1024:
                     self.paths.append(value.strip())
             self.path_unknown = not self.paths
@@ -9945,6 +10038,22 @@ class HookCall(object):
             else ""
         self.subagent = any(self.payload.get(k) for k in spec["subagent_keys"])
         self.knows_subagent = bool(spec["subagent_keys"])
+        self.conversation_id = str(self.payload.get("conversationId") or "").strip()
+        self.root_conversation_id = str(self.payload.get("rootConversationId") or "").strip()
+        self.agent_id = str(self.payload.get("agent_id") or "").strip()
+        self.child_id = ""
+        if agent == "antigravity" and self.root_conversation_id:
+            # 10.46: Antigravity App 2.38+ / CLI 1.5.22+ send both conversationId and rootConversationId on every
+            # hook call (equal in the Director, distinct in every subagent).
+            self.knows_subagent = True
+            if self.conversation_id and self.conversation_id != self.root_conversation_id:
+                self.subagent = True
+                self.child_id = self.conversation_id
+        self.actor_id = self.child_id or self.agent_id
+        self.actor_label = ""
+        self.actor_ephemeral = False
+        self.subagent_readonly = False
+        self.subagent_defined_write = False
         self.who = ""
         for key in spec["who_keys"]:
             if isinstance(self.payload.get(key), str) and self.payload[key]:
@@ -9958,9 +10067,12 @@ class HookCall(object):
                     break
         self.native_ask = bool(spec.get("native_ask"))
         self.answer = spec.get("answer") or spec["format"]      # 9.9: the shape of the answer (Claude's, Goose's ...)
-        raw_session = (self.payload.get("rootConversationId") if agent == "antigravity" else None) or \
+        raw_session = (self.root_conversation_id if agent == "antigravity" else None) or \
             self.payload.get(spec["session_key"])
-        self.session = str(raw_session or "")[:16]
+        raw_s = str(raw_session or "").strip()
+        if "/" in raw_s:
+            raw_s = raw_s.rsplit("/", 1)[-1] or raw_s
+        self.session = raw_s[:16]
         cwd = self.payload.get(spec["cwd_key"])
         if not cwd and spec.get("cwd_list_key"):        # Antigravity before agy 1.5.4: only workspacePaths
             cwd = self.payload.get(spec["cwd_list_key"])
@@ -10161,8 +10273,18 @@ def shell_patch_targets(command, cwd=None):
     return out
 
 
+_ORCHESTRATION_TOOLS = frozenset((
+    "define_subagent", "invoke_subagent", "start_subagent", "send_message", "manage_subagents",
+    "swarm", "schedule", "run_workflow", "create_trigger", "update_trigger", "delete_trigger",
+    "agent", "task", "sendmessage", "generate_image", "manage_task", "update_steps", "update_focus",
+    "ask_question", "notify_user",
+))
+
+
 def _guess_tool_kind(tool, tool_input, spec):
     name = (tool or "").lower()
+    if name in _ORCHESTRATION_TOOLS:
+        return "other"
     if any(k in tool_input for k in (spec["command_key"],)) and re.search(r"shell|bash|command|exec|terminal", name):
         return "shell"
     if re.search(r"edit|write|create|patch|replace|notebook", name):
@@ -10415,9 +10537,10 @@ _LOOPBACK_PORT_RX = _rx(r"(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost|\[::1\]|0\
 MCP_PROXY_INSTALL = "Epic's MCP proxy install or uninstall (it rewrites the agent's MCP config)"
 MCP_SERVERS_CHANGE = "a change to the agent's MCP servers"
 _AGENT_CLIS = frozenset(("claude", "claude-code", "codex", "gemini", "gemini-cli", "cursor-agent", "copilot",
-                         "opencode", "amp", "agy", "droid", "kiro-cli", "kiro", "auggie", "goose", "cline", "qwen"))
+                         "opencode", "amp", "agy", "antigravity", "droid", "kiro-cli", "kiro", "auggie", "goose",
+                         "cline", "qwen"))
 _PACKAGE_RUNNERS = frozenset(("npx", "bunx", "pnpx", "pnpm", "yarn", "npm", "bun", "uvx", "pipx"))
-_MCP_CHANGE_RX = _rx(r"^(?:add\S*|remove|rm|import\S*)$", re.I)
+_MCP_CHANGE_RX = _rx(r"^(?:add\S*|remove|rm|import\S*|enable|disable)$", re.I)
 # commands whose words are text, a search pattern or a message, never a program to run
 _TEXT_COMMANDS = frozenset(("git", "p4", "cm", "man", "help", "get-help", "type", "write-error", "write-warning",
                             "write-verbose", "set-content", "add-content", "out-file", "tee", "tee-object"))
@@ -12001,10 +12124,10 @@ KIT_LOCAL_FILES = ("touched.jsonl", "hooks.log", "hooks.log.1", "machine.json", 
                    # 7.8: the last report and planned report (`uak report`), for the overlay; until 7.7 the
                    # touched-list.json and planned-list.json `uak hook` copied from the chat
                    "report.json", "planned-report.json", "touched-list.json", "planned-list.json",
-                   # 9.9-10.43: Qwen subagent role attribution, unreadable-patch bounce counter, rules-diff marker,
-                   # last-test pass record (`uak test --last`), and shell-to-session attribution map
-                   "subagent-names.jsonl", "patch-bounces.json", "rules-diff.json", "last-test.json",
-                   "shell-sessions.json")
+                    # 9.9-10.46: subagent role attribution & state, unreadable-patch bounce counter, rules-diff marker,
+                    # last-test pass record (`uak test --last`), and shell-to-session attribution map
+                    "subagent-names.jsonl", "subagents.json", "subagents.lock", "patch-bounces.json",
+                    "rules-diff.json", "last-test.json", "shell-sessions.json")
 # 6.8: the program's compiled form, kept by AgentKit/tools/uak.py (uak_start.py) as uak-code-<python>.bin: whoever
 # writes it decides what every hook does, like python.txt
 KIT_CODE_PREFIX = "uak-code-"
@@ -12058,7 +12181,13 @@ def hook_rule_name(rule_id):
 
 
 def hook_rules_dir(project):
-    return os.path.join(project.agentkit_dir, "custom", HOOK_RULES_DIR)
+    p = os.path.join(project.agentkit_dir, "custom", HOOK_RULES_DIR)
+    main_dir = getattr(project, "main_dir", project.dir)
+    if not os.path.isdir(p) and main_dir != project.dir:
+        alt = os.path.join(main_dir, "AgentKit", "custom", HOOK_RULES_DIR)
+        if os.path.isdir(alt):
+            return alt
+    return p
 
 
 def _rule_json(path):
@@ -12106,7 +12235,13 @@ def hook_rule_states(project):
 
 
 def custom_rules_path(project):
-    return os.path.join(project.agentkit_dir, "custom", CUSTOM_RULES_FILE)
+    p = os.path.join(project.agentkit_dir, "custom", CUSTOM_RULES_FILE)
+    main_dir = getattr(project, "main_dir", project.dir)
+    if not os.path.isfile(p) and main_dir != project.dir:
+        alt = os.path.join(main_dir, "AgentKit", "custom", CUSTOM_RULES_FILE)
+        if os.path.isfile(alt):
+            return alt
+    return p
 
 
 def _custom_lists(doc, where, problems):
@@ -12183,7 +12318,10 @@ def seal_path(project_dir):
 def read_seal(project):
     """(the accepted copy {"off": set of rule ids, "lists": {...}} or None when there is none, problem). A copy that
     is there and cannot be read counts as "everything on, no list of its own" and is named as a problem."""
-    full = seal_path(project.dir)
+    base = getattr(project, "main_dir", project.dir)
+    full = seal_path(base)
+    if not os.path.isfile(full) and base != project.dir:
+        full = seal_path(project.dir)
     if not os.path.isfile(full):
         return None, ""
     try:
@@ -12202,9 +12340,10 @@ def read_seal(project):
 def write_seal(project, states, lists):
     """Keep `states` ({rule: on}) and `lists` as the accepted copy (`uak rules --accept`; the app writes the same
     file through hookrules.py)."""
-    full = seal_path(project.dir)
+    base = getattr(project, "main_dir", project.dir)
+    full = seal_path(base)
     ensure_dir(os.path.dirname(full))
-    write_json_atomic(full, {"v": SEAL_VERSION, "project": project.dir, "t": iso_now(),
+    write_json_atomic(full, {"v": SEAL_VERSION, "project": base, "t": iso_now(),
                              "off": sorted(r for r in HOOK_RULE_IDS if not states.get(r, True)),
                              "lists": dict((k, list(lists.get(k) or [])) for k in CUSTOM_RULE_LISTS)})
     return full
@@ -12486,9 +12625,14 @@ class HookPolicy(object):
         self.engine_root = os.path.normcase(os.path.realpath(root)) if root else ""
         self.autonomy = str(cfg_get(project.config, "autonomy") or "balanced").lower()
         self.delegation = str(cfg_get(project.config, "delegation") or "flexible").lower()
+        sa = str(cfg_get(project.config, "spawn_agents") or "ask").strip().lower()
+        self.spawn_agents = sa if sa in ("never", "ask", "always") else "ask"
+        self.specialist_roles = self._load_specialist_roles(project)
         ws = cfg_get(project.config, "workspace") or "."
         self.workspace = os.path.normcase(os.path.realpath(os.path.join(project.dir, str(ws))))
         self.vcs_kind = project_vcs_kind(project)
+        self._wt_cache = {}
+        self.main_repo_root = self._find_git_root(getattr(project, "main_dir", project.dir))
         self._editor_servers = None
         self._editor_ports = set()
         self._user_servers = None
@@ -12513,6 +12657,57 @@ class HookPolicy(object):
         if not self.on("strict-delegation"):
             self.delegation = "flexible"
 
+    @staticmethod
+    def _load_specialist_roles(project):
+        """Installed uak-<id> specialist names (lowercase) from project.json roles.specialists, falling back to
+        AgentKit/roles/*.md (excluding director). Empty set when neither exists (old/minimal test fixtures)."""
+        listed = cfg_get(project.config, "roles.specialists")
+        if isinstance(listed, list) and listed:
+            out = set()
+            for r in listed:
+                s = str(r or "").strip().lower()
+                if s and s != "director":
+                    out.add(s if s.startswith(SPECIALIST_PREFIX) else SPECIALIST_PREFIX + s)
+            if out:
+                return frozenset(out)
+        rdir = os.path.join(project.agentkit_dir, "roles")
+        if not os.path.isdir(rdir) and getattr(project, "main_dir", project.dir) != project.dir:
+            rdir = os.path.join(project.main_dir, "AgentKit", "roles")
+        out = set()
+        try:
+            for name in os.listdir(rdir):
+                if name.lower().endswith(".md"):
+                    rid = name[:-3].strip().lower()
+                    if rid and rid != "director":
+                        out.add(rid if rid.startswith(SPECIALIST_PREFIX) else SPECIALIST_PREFIX + rid)
+        except (OSError, IOError):
+            pass
+        return frozenset(out)
+
+    @staticmethod
+    def _find_git_root(folder):
+        try:
+            cur = os.path.realpath(os.path.abspath(folder))
+        except OSError:
+            return ""
+        for _ in range(40):
+            if os.path.isdir(os.path.join(cur, ".git")):
+                return os.path.normcase(cur)
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                return ""
+            cur = parent
+        return ""
+
+    def is_installed_specialist(self, name):
+        """True when `name` is an installed AgentKit specialist (`uak-*` in roles.specialists / AgentKit/roles/)."""
+        low = str(name or "").strip().lower()
+        if not low or not low.startswith(SPECIALIST_PREFIX):
+            return False
+        if self.specialist_roles:
+            return low in self.specialist_roles
+        return True
+
     def on(self, rule):
         """True unless the owner switched this stock rule off (AgentKit/custom/hooks/<rule>.json, and accepted)."""
         return self.switches.get(rule, True)
@@ -12527,21 +12722,27 @@ class HookPolicy(object):
 
     def hooks_stand_on(self, full):
         """"" or what `full` is, for the files the hooks themselves stand on: AgentKit's own program (every hook
-        runs from AgentKit/tools/), the Python it starts with, and the agent programs' hook settings. 10.3: an
-        edit tool or a command the hook can read never got at them; one line it could NOT read did (`python -c
-        "open('AgentKit/tools/uak_main.py', 'w')"` leaves a hook that checks nothing), and that makes every other
-        wall worth nothing. Each under the switch of its stock rule (Kit files, Agent hook settings)."""
+        runs from AgentKit/tools/), the Python it starts with, subagent role records, and the agent programs' hook
+        settings. 10.3: an edit tool or a command the hook can read never got at them; one line it could NOT read did
+        (`python -c "open('AgentKit/tools/uak_main.py', 'w')"` leaves a hook that checks nothing), and that makes
+        every other wall worth nothing. Each under the switch of its stock rule (Kit files, Agent hook settings)."""
         inside = self._under(full, self.project_dir)
-        if inside and self.on("kit-files"):
+        if inside:
             parts = [x.lower() for x in self.rel(full).split("/")]
-            if parts[:2] == ["agentkit", "tools"]:
-                return "part of AgentKit's own program, which every hook runs from"
-            if parts in (["agentkit", "agentkit"], ["agentkit", "agentkit.cmd"]) or (
-                    len(parts) == 1 and parts[0].startswith("ue_agentkit_setup") and parts[0].endswith(".cmd")):
-                return "an AgentKit setup launcher that the human runs directly"
-            if parts[:2] == ["agentkit", ".local"] and len(parts) == 3 and (
-                    parts[2] == "python.txt" or parts[2].startswith(KIT_CODE_PREFIX)):
-                return "what AgentKit's hooks start with"
+            if parts[:2] == ["agentkit", ".local"] and len(parts) == 3 and parts[2] in (
+                    "subagent-names.jsonl", "subagents.json", "subagents.lock"):
+                return "AgentKit's subagent role record, which strict delegation and read-only walls depend on"
+            if self.on("kit-files"):
+                if parts[:2] == ["agentkit", "tools"]:
+                    return "part of AgentKit's own program, which every hook runs from"
+                if parts in (["agentkit", "agentkit"], ["agentkit", "agentkit.cmd"]) or (
+                        len(parts) == 1 and parts[0].startswith("ue_agentkit_setup") and parts[0].endswith(".cmd")):
+                    return "an AgentKit setup launcher that the human runs directly"
+                if parts[:2] == ["agentkit", ".local"] and len(parts) == 3 and (
+                        parts[2] == "python.txt" or parts[2].startswith(KIT_CODE_PREFIX) or
+                        parts[2] in ("shell-sessions.json", "touched.jsonl", "activity.jsonl", "session.json",
+                                     "changes.jsonl", "changes.1.jsonl")):
+                    return "what AgentKit's hooks stand on"
         if self.on("agent-hook-settings"):
             hook_files = [x.lower() for x in HOOK_CONFIG_FILES]
             ws_rel = self.rel_ws(full)
@@ -13094,13 +13295,21 @@ class HookPolicy(object):
             return True
         if not call.mcp_server:
             return False
-        return editor_server_name(call.mcp_server) or _server_key(call.mcp_server) in self.editor_servers(call.cwd)
+        servers = self.editor_servers(call.cwd)
+        if editor_server_name(call.mcp_server) or _server_key(call.mcp_server) in servers:
+            return True
+        # 10.46: eager Antigravity/Gemini MCP tools (`mcp_<server>_<tool>`) where `<server>` contains `_`
+        low_tool = str(call.tool or "").lower()
+        if call.format in ("gemini", "antigravity") and low_tool.startswith("mcp_"):
+            rest = low_tool[len("mcp_"):]
+            for srv in servers:
+                if rest.startswith(srv + "_") or rest.startswith(srv.replace("-", "_") + "_"):
+                    return True
+        return False
 
     def user_editor_servers(self, call):
-        """{server name as hosts spell it: why} of the MCP servers that Claude Code's own config file connects to the
-        editor. `claude mcp add` writes there unless told otherwise (~/.claude.json: `mcpServers` at the top for the
-        user scope, `projects[<folder>].mcpServers` for the local scope of one folder), so such a server is in no
-        project file. Read only where the answer matters (strict delegation, a read-only role), once per hook run;
+        """{server name as hosts spell it: why} of the MCP servers that Claude Code's or Antigravity's global user
+        config connects to the editor (~/.claude.json or ~/.gemini/config/mcp_config.json). Read once per hook run;
         a file that is missing, too big or unreadable counts as empty."""
         if self._user_servers is None:
             found = {}
@@ -13128,17 +13337,36 @@ class HookPolicy(object):
                             found.setdefault(_server_key(entry["name"]), entry["why"] + " in Claude Code's own "
                                              "config (~/.claude.json)")
                             self._editor_ports.update(entry["ports"])
+            if call.format == "antigravity":
+                gpath = os.path.join(os.path.expanduser("~"), ".gemini", "config", "mcp_config.json")
+                try:
+                    if os.path.isfile(gpath) and os.path.getsize(gpath) <= 16 * 1024 * 1024:
+                        gservers = mcp_file_servers(gpath, "json", ("mcpServers",))
+                        for entry in editor_mcp_entries(gservers, port) if gservers else []:
+                            found.setdefault(_server_key(entry["name"]), entry["why"] + " in Antigravity's global "
+                                             "config (~/.gemini/config/mcp_config.json)")
+                            self._editor_ports.update(entry["ports"])
+                except (OSError, IOError, ValueError, RecursionError, MemoryError):
+                    pass
             self._user_servers = found
         return self._user_servers
 
     def maybe_editor_call(self, call):
         """True for a call to an MCP server that no project file names as the editor's, when it still looks like
         the editor's: its tool is one of AgentKitBridge's or shaped like Epic's (editor_like_call), or Claude Code's
-        own config points the server at the editor (user_editor_servers). Weaker evidence than is_editor_call: it
-        only ever tightens a decision."""
+        or Antigravity's global config points the server at the editor (user_editor_servers)."""
         if not call.mcp_server:
             return False
-        return editor_like_call(call) or _server_key(call.mcp_server) in self.user_editor_servers(call)
+        user_srvs = self.user_editor_servers(call)
+        if editor_like_call(call) or _server_key(call.mcp_server) in user_srvs:
+            return True
+        low_tool = str(call.tool or "").lower()
+        if call.format in ("gemini", "antigravity") and low_tool.startswith("mcp_"):
+            rest = low_tool[len("mcp_"):]
+            for srv in user_srvs:
+                if rest.startswith(srv + "_") or rest.startswith(srv.replace("-", "_") + "_"):
+                    return True
+        return False
 
     def own_data_dirs(self, call):
         """The folders under the home folder where the calling agent keeps its own work files, which it writes with
@@ -13177,13 +13405,16 @@ class HookPolicy(object):
                 if any(self._under(plans, r) and plans != r for r in roots(".gemini")):
                     out.append(plans)
         elif call.format == "antigravity":
-            data = [r for name in ("antigravity", "antigravity-cli", "antigravity-ide")
+            data = [r for name in ("antigravity", "antigravity-cli", "antigravity-ide", "jetski")
                     for r in roots(".gemini", name)]
-            out = [os.path.join(r, "brain") for r in data]
+            out = [os.path.join(r, "brain") for r in data] + [os.path.join(r, "*", "brain") for r in roots(".gemini")]
             own = call.payload.get("artifactDirectoryPath")
             if isinstance(own, str) and own.strip():
                 own = os.path.normcase(os.path.realpath(os.path.expanduser(own.strip())))
-                if any(self._under(own, r) and own != r for r in data):
+                gemini_roots = roots(".gemini")
+                if any(self._under(own, r) and own != r for r in data) or (
+                        any(self._under(own, r) and own != r for r in gemini_roots) and
+                        "brain" in own.replace("\\", "/").lower().split("/")):
                     out.append(own)
         elif call.format == "claude":
             config = roots(".claude")
@@ -13236,12 +13467,32 @@ class HookPolicy(object):
         return ""
 
     # -- paths --------------------------------------------------------------------------------------------------
+    def _remap_worktree(self, full):
+        """10.46: if `full` sits inside a linked git worktree of this project's main repository (for example an
+        Antigravity subagent spawned with Workspace: "branch"/"share"), map it onto its equivalent path inside the
+        main repository so never-touch, ask-first, rules_guard, kit-files, and strict-delegation still apply."""
+        if not self.main_repo_root or self._under(full, self.project_dir) or self._under(full, self.workspace):
+            return full
+        parent = full if os.path.isdir(full) else os.path.dirname(full)
+        key = os.path.normcase(parent)
+        if key not in self._wt_cache:
+            self._wt_cache[key] = _git_worktree_main(parent)
+        wt_root, main_root = self._wt_cache[key]
+        if wt_root and main_root and os.path.normcase(main_root) == self.main_repo_root:
+            try:
+                rel = os.path.relpath(full, wt_root)
+                return os.path.realpath(os.path.normpath(os.path.join(main_root, rel)))
+            except ValueError:
+                pass
+        return full
+
     def _abs(self, path, cwd):
         if not os.path.isabs(path):
             # the call's own folder, also when it is not there (yet): a path in it is still not a path in the project
             base = cwd if cwd and (os.path.isdir(cwd) or os.path.isabs(cwd)) else self.p.dir
             path = os.path.join(base, path)
-        return os.path.realpath(os.path.normpath(path))
+        full = os.path.realpath(os.path.normpath(path))
+        return self._remap_worktree(full)
 
     def _under(self, full, root):
         if not root:
@@ -13464,14 +13715,23 @@ class HookPolicy(object):
 
     def _kit_files(self):
         """Every file agents must not change by name, lower case with / separators: the whole files setup generated
-        outside AgentKit/ and the generated files inside it (not AgentKit/custom/, not AgentKit/.local/)."""
+        outside AgentKit/, the generated files inside it, and the protected hook state files under AgentKit/.local/."""
         if self._kit_all is None:
             kit_on = self.on("kit-files")
             names = dict((x.lower(), x) for x in kit_whole_files(self.p)) if kit_on else {}
             kit = os.path.normcase(os.path.realpath(self.p.agentkit_dir))
+            local = os.path.normcase(os.path.realpath(self.p.local_dir))
             mine = os.path.join(kit, "custom", CUSTOM_RULES_FILE)      # 10.2: the rules themselves, switch or not
             if os.path.isfile(mine):
                 names[mine.lower()] = mine
+            # 10.46: subagent identity/state files stay protected unconditionally (even if kit-files is off)
+            for fname in ("subagent-names.jsonl", "subagents.json", "subagents.lock"):
+                full = os.path.join(local, fname)
+                names[full.lower()] = full
+            if kit_on:
+                for fname in KIT_LOCAL_FILES:
+                    full = os.path.join(local, fname)
+                    names[full.lower()] = full
             try:
                 switches = os.path.join(kit, "custom", HOOK_RULES_DIR)
                 for f in os.listdir(switches)[:200]:
@@ -13824,14 +14084,14 @@ class HookPolicy(object):
         return best
 
     def _strict(self, call, paths):
-        """Strict delegation: only a uak-* specialist subagent changes project files. (deny, reason) or None. Hosts
-        that do not mark subagent calls (knows_subagent False) cannot be gated; the rule text covers them."""
+        """Strict delegation: only an installed uak-* specialist subagent changes project files. (deny, reason) or None.
+        Hosts that do not mark subagent calls (knows_subagent False) cannot be gated; the rule text covers them."""
         if self.delegation != "strict" or not call.knows_subagent:
             return None
-        if call.subagent and call.who and call.who.startswith(SPECIALIST_PREFIX):
+        if call.subagent and self.is_installed_specialist(call.role or call.who):
             return None
         if call.subagent and getattr(call, "subagent_unknown", False):
-            return None             # 9.9: the host does not say which subagent this is (Qwen Code): not gated
+            return None             # 9.9: the host does not say which subagent this is (Qwen Code / spawn race)
         hit = [self.rel(self._abs(x, call.cwd)) for x in paths if self.is_project_file(x, call.cwd)]
         if not hit:
             return None
@@ -13846,12 +14106,12 @@ class HookPolicy(object):
 
     def _strict_gates(self, call):
         """True when strict delegation applies to this call: the project is strict, the host says who calls, and the
-        caller is not a uak-* specialist (so: the Director, or a helper that is none)."""
+        caller is not an installed uak-* specialist (so: the Director, or a helper that is none)."""
         if self.delegation != "strict" or not call.knows_subagent:
             return False
         if call.subagent and getattr(call, "subagent_unknown", False):
             return False            # 9.9: an unnamed run of a host that names subagents only at their start
-        return not (call.subagent and call.who and call.who.startswith(SPECIALIST_PREFIX))
+        return not (call.subagent and self.is_installed_specialist(call.role or call.who))
 
     def editor_call_effect(self, call):
         """(effect, label) of a call to the editor's MCP server: "read" (it only reads), "gate" (the checks the
@@ -14002,13 +14262,17 @@ class HookPolicy(object):
         return None
 
     def readonly_role(self, call):
-        """The read-only role making this call, or "". Two records count, and either one makes the role read-only:
-        the list setup keeps in AgentKit/project.json ("roles.readonly": every role it made read-only, custom ones
-        included; agents cannot edit that file), and the role's agent file in this workspace (Claude:
-        .claude/agents/<name>.md, where setup takes the Write tool away from a read-only role). So a role stays
-        read-only when its agent file was changed, and a built-in role the owner made writable (`readonly: false` in
-        AgentKit/custom/roles/, then setup) is writable. A project.json without the list (written before 6.0): the
-        agent file decides, and the built-in names (READONLY_ROLE_IDS) when it cannot be read."""
+        """The read-only role making this call, or "". Three records count:
+        1) An ad-hoc subagent created without write tools (`subagent_readonly`, e.g. `define_subagent` with
+           `enable_write_tools=false`) or Antigravity's built-in `research` subagent;
+        2) The list setup keeps in AgentKit/project.json ("roles.readonly": every role it made read-only, custom ones
+           included; agents cannot edit that file);
+        3) The role's agent file in this workspace (Claude: .claude/agents/<name>.md, where setup takes the Write tool
+           away from a read-only role)."""
+        if getattr(call, "subagent_readonly", False):
+            return call.who or call.actor_label or "subagent"
+        if call.subagent and str(call.who or "").strip().lower() == "research":
+            return "research"
         name = call.role
         if not name:
             return ""
@@ -14140,9 +14404,9 @@ class HookPolicy(object):
             # a server that only looks like the editor's (maybe_editor_call) is denied the same way; one of the
             # bridge's read-only tool names on such a server is asked about below, like any unknown server
             tool = call.mcp_tool or call.editor_tool
-            if tool in READONLY_EDITOR_TOOLS and known:
+            if tool in READONLY_EDITOR_TOOLS and known and not call.subagent_readonly:
                 return "allow", ""
-            if tool not in READONLY_EDITOR_TOOLS:
+            if tool not in READONLY_EDITOR_TOOLS or call.subagent_readonly:
                 # the bridge's read-only tools are named only where the bridge is this project's editor link
                 may = ("of the editor link it may call only AgentKitBridge's read-only tools (%s)"
                        % ", ".join(READONLY_EDITOR_TOOLS)) if self.p.editor_link == "bridge" else \
@@ -14285,8 +14549,178 @@ class HookPolicy(object):
             return best
         return verdict
 
+    def _decide_orchestration(self, call):
+        """10.46: rules for agent creation, invocation, scheduling, and cross-agent messaging:
+        - Subagents, read-only roles, and Housekeeper cannot spawn, define, schedule, or kill other agents, and may
+          only send messages back to their parent/Director (never peer specialists).
+        - define_subagent may never claim the reserved `uak-*` prefix (blocks strict-delegation impersonation).
+        - Non-roster subagent creation/invocation, swarms, schedules, and workflows follow `spawn_agents`
+          (`never` / `ask` / `always`), separate from `delegation` (installed `uak-*` specialists always remain
+          callable by the Director).
+        - Branched/shared workspaces (`Workspace: "branch"|"share"` or Claude `isolation: "worktree"`) always ask."""
+        low = str(call.tool or "").lower()
+        inp = call.input if isinstance(call.input, dict) else {}
+        ro = self.readonly_role(call) if self.on("role-limits") else ""
+        hk = call.role if (call.role and call.role[len(SPECIALIST_PREFIX):] == HOUSEKEEPER_ROLE_ID and
+                           self.on("role-limits")) else ""
+        is_child = bool(call.subagent)
+
+        if low in ("send_message", "sendmessage"):
+            if is_child or ro or hk:
+                rec = str(inp.get("Recipient") or inp.get("recipient") or inp.get("to") or "").strip()
+                rec_tail = rec.rsplit("/", 1)[-1] if "/" in rec else rec
+                allowed_parents = set()
+                for pid in (call.root_conversation_id, getattr(call, "parent_id", "")):
+                    pid = str(pid or "").strip()
+                    if pid:
+                        allowed_parents.add(pid.lower())
+                        if "/" in pid:
+                            allowed_parents.add(pid.rsplit("/", 1)[-1].lower())
+                allowed_parents.update(("director", "coordinator", "parent"))
+                if not rec or (rec.lower() not in allowed_parents and rec_tail.lower() not in allowed_parents):
+                    who = ro or hk or call.who or "this subagent"
+                    return "deny", ("%s may only report back to the Director, not message other specialists or "
+                                    "subagents (`%s`). Return your findings to the Director instead (agent-safety)."
+                                    % (who, rec or "unknown recipient"))
+            return None
+
+        if low == "manage_subagents":
+            action = str(inp.get("Action") or inp.get("action") or "").strip().lower()
+            if action in ("kill", "kill_all") and (is_child or ro or hk):
+                who = ro or hk or call.who or "this subagent"
+                return "deny", ("%s cannot stop or kill subagents (%s): only the Director manages subagents "
+                                "(agent-safety)." % (who, action))
+            return None
+
+        if low == "swarm":
+            action = str(inp.get("action") or inp.get("Action") or "").strip().lower()
+            if action in ("status", "models"):
+                return None
+            if is_child or ro or hk:
+                who = ro or hk or call.who or "this subagent"
+                return "deny", ("%s cannot spawn or manage swarm agents (%s): report back to the Director instead "
+                                "(agent-safety)." % (who, action or "swarm"))
+            if action == "add":
+                decisions = []
+                ws_mode = str(inp.get("workspace") or inp.get("Workspace") or "").strip().lower()
+                if ws_mode in ("branch", "share"):
+                    decisions.append(("ask", "swarm(add) asks for an isolated workspace (workspace=%s), which creates "
+                                             "a separate working copy/branch of the repository: the human decides "
+                                             "(agent-safety)." % ws_mode))
+                if self.spawn_agents == "never":
+                    decisions.append(("deny", "Spawning extra agents is set to Not allowed in this project: agents "
+                                              "cannot add swarm workers. Change \"Spawning extra agents\" on the "
+                                              "Project rules page of the UE AgentKit app or run setup with "
+                                              "--spawn-agents."))
+                elif self.spawn_agents == "ask":
+                    decisions.append(("ask", "Spawning extra agents is set to At user's request: add swarm worker "
+                                             "`%s`? The human decides." % (inp.get("name") or "worker")))
+                best = self._strongest(decisions)
+                return best if best[0] else None
+            return None
+
+        if low in ("schedule", "create_trigger", "run_workflow"):
+            if is_child or ro or hk:
+                who = ro or hk or call.who or "this subagent"
+                return "deny", ("%s cannot schedule tasks or run workflows (%s): report back to the Director instead "
+                                "(agent-safety)." % (who, call.tool))
+            if self.spawn_agents == "never":
+                return "deny", ("Spawning extra agents is set to Not allowed in this project: agents cannot call %s. "
+                                "Change \"Spawning extra agents\" on the Project rules page of the UE AgentKit app "
+                                "or run setup with --spawn-agents." % call.tool)
+            if self.spawn_agents == "ask":
+                return "ask", ("Spawning extra agents is set to At user's request: allow %s? The human decides."
+                               % call.tool)
+            return None
+
+        if low == "define_subagent":
+            if is_child or ro or hk:
+                who = ro or hk or call.who or "this subagent"
+                return "deny", ("%s cannot define new subagents: only the Director can. Report back to the Director "
+                                "instead (agent-safety)." % who)
+            name = str(inp.get("name") or inp.get("Name") or "").strip()
+            if name.lower().startswith(SPECIALIST_PREFIX):
+                return "deny", ("define_subagent cannot create `%s`: the `uak-*` prefix is reserved for installed "
+                                "AgentKit specialists so custom agents cannot impersonate them (agent-safety)." % name)
+            if self.spawn_agents == "never":
+                return "deny", ("Spawning extra agents is set to Not allowed in this project: agents cannot call "
+                                "define_subagent (`%s`). Use an installed uak-* specialist or change \"Spawning "
+                                "extra agents\" on the Project rules page of the UE AgentKit app." % (name or "custom"))
+            if self.spawn_agents == "ask":
+                caps = []
+                if inp.get("enable_write_tools") is True:
+                    caps.append("write tools")
+                if inp.get("enable_mcp_tools") is True:
+                    caps.append("MCP tools")
+                if inp.get("enable_subagent_tools") is True:
+                    caps.append("subagent tools")
+                cap_text = ", ".join(caps) if caps else "read-only"
+                return "ask", ("Spawning extra agents is set to At user's request: define custom subagent `%s` (%s)? "
+                               "The human decides." % (name or "custom", cap_text))
+            return None
+
+        if low in ("invoke_subagent", "start_subagent"):
+            if is_child or ro or hk:
+                who = ro or hk or call.who or "this subagent"
+                return "deny", ("%s cannot spawn other subagents (%s): only the Director delegates work. Report back "
+                                "to the Director instead (agent-safety)." % (who, call.tool))
+            subs = inp.get("Subagents") if isinstance(inp.get("Subagents"), list) and inp.get("Subagents") else [inp]
+            decisions = []
+            for sub in subs:
+                if not isinstance(sub, dict):
+                    continue
+                tname = str(sub.get("TypeName") or sub.get("type_name") or sub.get("subagent_type") or
+                            sub.get("name") or "").strip()
+                role_lbl = str(sub.get("Role") or sub.get("role") or "").strip()
+                ws_mode = str(sub.get("Workspace") or sub.get("workspace") or "").strip().lower()
+                if ws_mode in ("branch", "share"):
+                    decisions.append(("ask", "%s asks for an isolated workspace (Workspace=%s for %s), which creates "
+                                             "a separate working copy/branch of the repository: the human decides "
+                                             "(agent-safety)." % (call.tool, ws_mode, role_lbl or tname or "subagent")))
+                if not self.is_installed_specialist(tname):
+                    shown = ("%s (%s)" % (tname or "subagent", role_lbl)) if role_lbl else (tname or "subagent")
+                    if self.spawn_agents == "never":
+                        decisions.append(("deny", "Spawning extra agents is set to Not allowed in this project: "
+                                                  "cannot invoke non-roster subagent %s. Use an installed uak-* "
+                                                  "specialist or change \"Spawning extra agents\" on the Project "
+                                                  "rules page of the UE AgentKit app." % shown))
+                    elif self.spawn_agents == "ask":
+                        decisions.append(("ask", "Spawning extra agents is set to At user's request: invoke "
+                                                 "non-roster subagent %s? The human decides." % shown))
+            best = self._strongest(decisions)
+            return best if best[0] else None
+
+        if low in ("agent", "task"):
+            if is_child or ro or hk:
+                who = ro or hk or call.who or "this subagent"
+                return "deny", ("%s cannot spawn other agents (%s): only the Director delegates work. Report back to "
+                                "the Director instead (agent-safety)." % (who, call.tool))
+            tname = str(inp.get("subagent_type") or inp.get("agent_type") or "").strip()
+            iso = str(inp.get("isolation") or "").strip().lower()
+            decisions = []
+            if iso == "worktree":
+                decisions.append(("ask", "%s asks for an isolated git worktree (isolation=worktree for %s): the human "
+                                         "decides (agent-safety)." % (call.tool, tname or "subagent")))
+            if not self.is_installed_specialist(tname):
+                shown = tname or str(inp.get("description") or "").strip()[:50] or "general helper"
+                if self.spawn_agents == "never":
+                    decisions.append(("deny", "Spawning extra agents is set to Not allowed in this project: cannot "
+                                              "start non-roster agent %s. Use an installed uak-* specialist or change "
+                                              "\"Spawning extra agents\" on the Project rules page of the UE AgentKit "
+                                              "app." % shown))
+                elif self.spawn_agents == "ask":
+                    decisions.append(("ask", "Spawning extra agents is set to At user's request: start non-roster "
+                                             "agent %s? The human decides." % shown))
+            best = self._strongest(decisions)
+            return best if best[0] else None
+
+        return None
+
     def _decide_stock(self, call):
         self._own_dirs = self.own_data_dirs(call)
+        orch = self._decide_orchestration(call)
+        if orch:
+            return orch
         role = self.readonly_role(call) if self.on("role-limits") else None
         if role:
             return self._decide_readonly(call, role)
@@ -14706,6 +15140,11 @@ def hook_host_states(project):
             user = claude_user_settings()
             docs = [claude_settings_doc(user)] + docs
             named = ["%s (your own Claude Code settings, which count for every project)" % user] + named
+        elif agent == "antigravity":
+            gpath = os.path.join(os.path.expanduser("~"), ".gemini", "config", "hooks.json")
+            if os.path.isfile(gpath):
+                docs = [_hooks_doc(gpath)] + docs
+                named = ["%s (your global Antigravity hooks file)" % gpath] + named
         off = hooks_switched_off(agent, docs)
         at = hooks_switch_at(agent, docs) if off else -1
         if agent == "goose" and not off:
@@ -15474,7 +15913,8 @@ ACTIVITY_FORCE_BYTES = 4000 * 1024
 OVERLAY_PYTHON_FILE = "overlay-python.txt"
 # the tools Claude Code's blocking pre-tool hook sees itself (adapters.py: its matcher). The background "activity"
 # hook leaves them to it, so one call is one line.
-_CLAUDE_SYNC_TOOLS = frozenset(("edit", "write", "notebookedit", "bash", "powershell", "monitor"))
+_CLAUDE_SYNC_TOOLS = frozenset(("edit", "write", "notebookedit", "bash", "powershell", "monitor",
+                                "agent", "task", "sendmessage"))
 
 
 def _write_small(path, text):
@@ -16237,10 +16677,37 @@ SESSION_ENV = "UAK_SESSION"
 SHELL_SESSIONS_NAME = "shell-sessions.json"
 
 
+def _norm_actor_id(value):
+    """Normalize a subagent conversation/agent ID to a safe short identifier (no slashes, max 64 chars)."""
+    s = str(value or "").strip()
+    if not s:
+        return ""
+    if "/" in s:
+        s = s.rsplit("/", 1)[-1] or s
+    s = re.sub(r"[^A-Za-z0-9_.:-]", "", s)
+    return s[:64]
+
+
+def _short_subagent_label(text, fallback=""):
+    """Short 1-3 word display label for an ephemeral or parallel subagent (max 32 chars)."""
+    raw = " ".join(str(text or "").replace("_", " ").split()).strip()
+    if not raw:
+        raw = " ".join(str(fallback or "").replace("_", " ").replace("-", " ").split()).strip()
+        if raw.lower().startswith("uak "):
+            raw = raw[4:].strip()
+    if not raw:
+        return ""
+    words = raw.split()
+    if len(raw) > 32:
+        cand = " ".join(words[:3])
+        raw = cand if len(cand) <= 32 else _plain(cand, 32)
+    return raw[:32]
+
+
 def _note_shell_session(project, call):
-    """10.43: remember which session just invoked a `uak` shell command so non-Claude hosts (Antigravity, Cursor,
-    Codex, Copilot, Gemini, Qwen, Factory, Goose) attribute `uak now`, `uak report`, `uak start`, `uak build`, and
-    `uak test` lines to the right session when multiple agents work in one project. Best effort."""
+    """10.43: remember which session (and display-only subagent actor) just invoked a `uak` shell command so non-Claude
+    hosts attribute `uak now`, `uak report`, `uak start`, `uak build`, and `uak test` lines to the right session and
+    subagent instance when multiple agents work in one project. Best effort; never used for policy/security."""
     sid = str(getattr(call, "session", "") or "")
     cmd = str(getattr(call, "command", "") or "")
     if not sid or not cmd or "uak" not in cmd.lower() or not re.match(r"^[A-Za-z0-9_.:-]{1,100}$", sid):
@@ -16252,29 +16719,41 @@ def _note_shell_session(project, call):
         if not isinstance(items, list):
             items = []
         items = [x for x in items if isinstance(x, dict) and now - float(x.get("ts") or 0) <= 45.0]
-        items.append({"ts": now, "session": sid, "cmd": cmd[:400]})
+        rec = {"ts": now, "session": sid, "cmd": cmd[:400]}
+        aid = _norm_actor_id(getattr(call, "actor_id", ""))
+        if aid:
+            rec["id"] = aid
+        who = _activity_who(call)
+        if who:
+            rec["who"] = who
+        lbl = str(getattr(call, "actor_label", "") or "").strip()
+        if lbl:
+            rec["label"] = lbl[:40]
+        if getattr(call, "actor_ephemeral", False):
+            rec["ephemeral"] = True
+        items.append(rec)
         write_json_atomic(path, items[-24:])
     except (OSError, IOError, ValueError, TypeError):
         pass
 
 
-def _infer_session(project):
-    """Recover the calling agent session for a `uak` CLI command when UAK_SESSION is not in the environment."""
+def _infer_shell_entry(project):
+    """Recover the matching shell-sessions.json entry for a `uak` CLI command, or None."""
     if project is None:
-        return ""
+        return None
     argv = list(sys.argv[1:])
     sub = next((x for x in argv if x and not x.startswith("-")), "")
     if not sub or sub == "hook":
-        return ""
+        return None
     try:
         path = os.path.join(project.local_dir, SHELL_SESSIONS_NAME)
         items = load_json_or(path, [])
         if not isinstance(items, list) or not items:
-            return ""
+            return None
         now = time.time()
         sub_rx = re.compile(r"(?:^|[^A-Za-z0-9_-])" + re.escape(sub) + r"(?:$|[^A-Za-z0-9_-])")
         args = [x for x in argv if x != sub and not x.startswith("-") and len(x) >= 2]
-        best, best_score = "", (-1, -1.0)
+        best, best_score = None, (-1, -1.0)
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -16288,10 +16767,16 @@ def _infer_session(project):
             hits = sum(1 for a in args if a in cmd)
             score = (hits, ts)
             if score > best_score:
-                best, best_score = sid, score
+                best, best_score = item, score
         return best
     except (OSError, IOError, ValueError, TypeError):
-        return ""
+        return None
+
+
+def _infer_session(project):
+    """Recover the calling agent session for a `uak` CLI command when UAK_SESSION is not in the environment."""
+    hit = _infer_shell_entry(project)
+    return str(hit.get("session") or "") if isinstance(hit, dict) else ""
 
 
 def session_env(call):
@@ -16612,8 +17097,61 @@ def describe_call(call, project):
                 return inp[k].strip()
         return ""
 
-    if low in ("toolsearch", "readnotifications", "tasklist", "taskget", "taskoutput", "listmcpresources"):
+    if low in ("toolsearch", "readnotifications", "tasklist", "taskget", "taskoutput", "listmcpresources",
+               "list_resources"):
         return None
+    if low == "manage_subagents":
+        action = str(inp.get("Action") or inp.get("action") or "").strip().lower()
+        if action in ("", "list"):
+            return None
+        return {"kind": "delegate",
+                "what": "Stopping subagents" if action == "kill_all" else "Stopping a subagent",
+                "detail": ""}
+    if low == "manage_task" and call.kind != "shell":
+        action = str(inp.get("Action") or inp.get("action") or "").strip().lower()
+        if action in ("", "list", "status"):
+            return None
+        return {"kind": "shell", "what": "Stopping a background command", "detail": ""}
+    if low in ("invoke_subagent", "start_subagent"):
+        subs = inp.get("Subagents") if isinstance(inp.get("Subagents"), list) and inp.get("Subagents") else [inp]
+        subs = [s for s in subs if isinstance(s, dict)]
+        if len(subs) > 1:
+            labels = [_short_subagent_label(s.get("Role") or s.get("role"),
+                                            s.get("TypeName") or s.get("type_name") or "") for s in subs]
+            labels = [x for x in labels if x]
+            return {"kind": "delegate", "what": "Handing work to %d helpers" % len(subs),
+                    "detail": _plain(", ".join(labels), 80), "target": ""}
+        sub = subs[0] if subs else {}
+        target = str(sub.get("TypeName") or sub.get("type_name") or sub.get("subagent_type") or
+                     sub.get("name") or "").strip()
+        role_lbl = str(sub.get("Role") or sub.get("role") or "").strip()
+        if target.lower().startswith("uak-"):
+            what = "Handing work to %s" % role_plain(target)
+        else:
+            lbl = _short_subagent_label(role_lbl, target)
+            what = ("Handing work to %s" % lbl) if lbl else "Handing work to a helper"
+        return {"kind": "delegate", "what": what,
+                "detail": _plain(role_lbl or str(sub.get("Prompt") or sub.get("prompt") or ""), 80),
+                "target": target if target.lower().startswith("uak-") else ""}
+    if low == "define_subagent":
+        name = str(inp.get("name") or inp.get("Name") or "").strip()
+        return {"kind": "delegate", "what": "Defining helper %s" % (_short_subagent_label(name, "agent") or "agent"),
+                "detail": _plain(text("description", "Description"), 80)}
+    if low in ("send_message", "sendmessage"):
+        return {"kind": "delegate",
+                "what": "Reporting back to the Director" if call.subagent else "Messaging a subagent",
+                "detail": _plain(text("Message", "message", "Recipient", "recipient"), 80)}
+    if low == "update_focus":
+        focus = text("focus", "Focus")
+        return {"kind": "think", "what": _plain(focus, 80), "detail": ""} if focus else None
+    if low in ("schedule", "create_trigger", "run_workflow"):
+        return {"kind": "delegate",
+                "what": "Running a workflow" if low == "run_workflow" else "Scheduling a task",
+                "detail": _plain(text("prompt", "workflow", "name"), 70)}
+    if low == "generate_image":
+        return {"kind": "plan", "what": "Generating an image", "detail": _plain(text("ImageName", "Prompt"), 70)}
+    if low == "read_resource":
+        return {"kind": "read", "what": "Reading a resource", "detail": _plain(text("uri", "Uri", "name"), 70)}
     if low in ("agent", "task"):
         target = text("subagent_type", "agent_type")
         what = ("Handing work to %s" % role_plain(target)) if target.lower().startswith("uak-") else \
@@ -16622,7 +17160,7 @@ def describe_call(call, project):
                 "target": target if target.lower().startswith("uak-") else ""}
     if low in _TODO_TOOLS:
         step = ""
-        todos = next((inp[k] for k in ("todos", "todoList", "plan") if isinstance(inp.get(k), list)), None)
+        todos = next((inp[k] for k in ("todos", "todoList", "plan", "steps") if isinstance(inp.get(k), list)), None)
         if low == "manage_todo_list" and str(inp.get("operation") or "write").lower() == "read":
             todos = None                    # Copilot reading its list back changes nothing
         if isinstance(todos, list):
@@ -16645,9 +17183,11 @@ def describe_call(call, project):
         elif isinstance(inp.get("question"), str):
             first = inp["question"]
         return {"kind": "wait", "what": "Asking you a question", "detail": _plain(first, 90)}
-    if low == "notify_user" and (inp.get("BlockedOnUser") is True or inp.get("blocked_on_user") is True):
+    if low == "notify_user":
         msg = str(inp.get("Message") or inp.get("message") or "")
-        return {"kind": "wait", "what": "Waiting for your answer", "detail": _plain(msg, 90)}
+        if inp.get("BlockedOnUser") is True or inp.get("blocked_on_user") is True:
+            return {"kind": "wait", "what": "Waiting for your answer", "detail": _plain(msg, 90)}
+        return {"kind": "think", "what": _plain(msg, 80) if msg.strip() else "Updating you", "detail": ""}
     if low == "exitplanmode":
         out = {"kind": "wait", "what": "Waiting for you to approve the plan", "detail": ""}
         steps = plan_steps(plan_text(inp), project.dir)
@@ -16657,8 +17197,13 @@ def describe_call(call, project):
         return out
     if low == "skill":
         return {"kind": "read", "what": "Opening a how-to guide", "detail": _plain(text("skill", "name"), 60)}
-    if low in ("webfetch", "websearch") or re.search(r"web_?(?:fetch|search)|browser|google", low):
-        where = text("query", "url", "prompt")
+    if low in ("webfetch", "websearch", "search_web", "read_url_content") or \
+            re.search(r"web_?(?:fetch|search)|search_?web|read_url|browser|google", low):
+        where = text("query", "Query", "url", "Url", "prompt")
+        if not where and isinstance(inp.get("queries"), list) and inp["queries"]:
+            where = str(inp["queries"][0] or "")
+        if not where and isinstance(inp.get("urls"), list) and inp["urls"]:
+            where = str(inp["urls"][0] or "")
         m = re.match(r"^https?://([^/]+)", where)
         return {"kind": "web", "what": "Looking something up online", "detail": _plain(m.group(1) if m else where, 70)}
     if low in ("grep", "glob") or re.search(r"grep|glob|search|find", low):
@@ -16672,7 +17217,7 @@ def describe_call(call, project):
     if call.kind == "edit":
         paths = [rel(x) for x in call.paths[:6]]
         name = _file_name(paths[0]) if paths else "a file"
-        verb = "Writing" if low in ("write", "create", "write_file", "write_to_file") else "Editing"
+        verb = "Writing" if low in ("write", "create", "create_file", "write_file", "write_to_file") else "Editing"
         return {"kind": "edit", "what": "%s %s" % (verb, name) if len(paths) < 2 else "%s %d files" % (verb, len(paths)),
                 "detail": paths[0] if paths else "", "files": [{"path": x, "mode": "edit"} for x in paths]}
     if call.kind == "shell":
@@ -16701,7 +17246,7 @@ def describe_call(call, project):
 
 def _activity_who(call):
     who = _who(call)
-    return "" if who in ("director", "unknown", "subagent", "") else who
+    return "" if who in ("director", "unknown", "") else who
 
 
 # -- 9.8: what each edit changed, for the overlay --------------------------------------------------------------------
@@ -16902,6 +17447,7 @@ def change_records(project, call, ts):
             if isinstance(val, str):
                 jobs.setdefault(full(""), []).append(("whole", val, is_append))
                 break
+    meta = _actor_meta(call)
     out = []
     patch = getattr(call, "patch_text", "") if not jobs else ""
     for name, lines in (change_from_patch(patch) if patch else {}).items():     # 9.9: a patch names its own files
@@ -16910,8 +17456,9 @@ def change_records(project, call, ts):
             rel = os.path.relpath(path, project.dir).replace("\\", "/")
         except ValueError:
             rel = path.replace("\\", "/")
-        rec = {"ts": ts, "session": call.session, "who": _activity_who(call), "path": rel, "tool": call.tool,
-               "lines": lines[:CHANGE_MAX_LINES], "cut": max(0, len(lines) - CHANGE_MAX_LINES), "note": ""}
+        rec = dict({"ts": ts, "session": call.session, "who": _activity_who(call), "path": rel, "tool": call.tool,
+                    "lines": lines[:CHANGE_MAX_LINES], "cut": max(0, len(lines) - CHANGE_MAX_LINES), "note": ""},
+                   **meta)
         out.append(rec)
     for path, todo in jobs.items():
         if not path:
@@ -16920,8 +17467,8 @@ def change_records(project, call, ts):
             rel = os.path.relpath(path, project.dir).replace("\\", "/")
         except ValueError:
             rel = path.replace("\\", "/")
-        rec = {"ts": ts, "session": call.session, "who": _activity_who(call), "path": rel, "tool": call.tool,
-               "lines": [], "cut": 0, "note": ""}
+        rec = dict({"ts": ts, "session": call.session, "who": _activity_who(call), "path": rel, "tool": call.tool,
+                    "lines": [], "cut": 0, "note": ""}, **meta)
         if rel.lower().endswith(_CHANGE_NOT_TEXT):
             rec["note"] = "not a text file: its changes cannot be shown"
             out.append(rec)
@@ -16951,6 +17498,20 @@ def change_records(project, call, ts):
             lines = lines[:CHANGE_MAX_LINES]
         rec["lines"] = lines
         out.append(rec)
+    return out
+
+
+def _actor_meta(call):
+    """Display-only subagent identity fields for activity.jsonl / changes.jsonl (empty for the Director)."""
+    out = {}
+    aid = _norm_actor_id(getattr(call, "actor_id", ""))
+    if aid:
+        out["id"] = aid
+    lbl = str(getattr(call, "actor_label", "") or "").strip()
+    if lbl:
+        out["label"] = lbl[:40]
+    if getattr(call, "actor_ephemeral", False):
+        out["ephemeral"] = True
     return out
 
 
@@ -17025,7 +17586,7 @@ def note_activity(project, call, decision="allow", reason=""):
             d = {"kind": "shell", "what": "Using %s" % _plain(call.tool or "a tool", 40), "detail": ""}
         if d is None:
             return
-        entry = {"agent": call.agent, "who": _activity_who(call), "session": call.session}
+        entry = dict({"agent": call.agent, "who": _activity_who(call), "session": call.session}, **_actor_meta(call))
         if call.tool:
             entry["tool"] = call.tool       # 7.91: the window tells a question's own call from the next one
         if decision == "ask":
@@ -17050,7 +17611,7 @@ def prompt_line(project, call):
     hook of Cursor, Copilot and Gemini CLI). Not a notice of the program itself, not a helper's own prompt."""
     # (9.9: Goose hands the prompt over as "message")
     prompt = str(call.payload.get(call.spec.get("prompt_key") or "prompt") or "").strip()
-    if not prompt or _activity_who(call) or program_notice(prompt):
+    if not prompt or call.subagent or _activity_who(call) or program_notice(prompt):
         return
     line = {"kind": "prompt", "what": _plain(prompt.splitlines()[0], 160), "agent": call.agent,
             "session": call.session}
@@ -17075,10 +17636,10 @@ def notice_line(project, call):
     except (TypeError, ValueError):
         pass
     words = _plain(str(call.payload.get("message") or ""), 110)
-    append_activity(project, {"kind": "wait", "agent": call.agent, "who": _activity_who(call),
-                              "session": call.session, "notice": True,
-                              "what": "Waiting for your yes" if kind == "permission_prompt" else
-                              "Waiting for your answer", "detail": words})
+    append_activity(project, dict({"kind": "wait", "agent": call.agent, "who": _activity_who(call),
+                                   "session": call.session, "notice": True,
+                                   "what": "Waiting for your yes" if kind == "permission_prompt" else
+                                   "Waiting for your answer", "detail": words}, **_actor_meta(call)))
 
 
 def activity_event(project, call):
@@ -17104,12 +17665,12 @@ def activity_event(project, call):
             append_activity(project, {"kind": "task", "op": "add", "id": _task_id(call.payload.get("tool_response")),
                                       "text": _plain(subject, 90), "agent": call.agent, "session": call.session,
                                       "who": _activity_who(call)})
-        elif low == "exitplanmode" and not _activity_who(call):
+        elif low == "exitplanmode" and not call.subagent and not _activity_who(call):
             plan_approved(project, call)
         return
     if name not in ("", "PreToolUse") or not call.tool:
         return
-    if low == "exitplanmode" and not _activity_who(call):
+    if low == "exitplanmode" and not call.subagent and not _activity_who(call):
         plan_report(project, call)          # 7.9: before the line that waits for the yes
     if low == "taskupdate":                 # a step of that list changes its state: no headline of its own
         task = call.input.get("taskId")
@@ -17191,7 +17752,10 @@ _REPORT_HEAD_RX = _rx(r"^[ \t>]*(?:\*\*)?Task:(?:\*\*)?[ \t]*\S")
 # command before the owner's yes, so `uak report --plan` came after it; and the plan file it writes looked like a
 # changed project file. When the agent asks for the yes (ExitPlanMode), Claude Code hands the hooks the plan's text and
 # its file ("plan", "planFilePath"; code.claude.com/docs/en/hooks, ExitPlanMode): the planned report is made from it.
-_AGENT_PLAN_RX = re.compile(r"(?i)[\\/]\.claude[\\/]plans[\\/][^\\/]+$|[\\/]\.gemini[\\/]tmp[\\/].+[\\/]plans[\\/][^\\/]+$")
+_AGENT_PLAN_RX = re.compile(
+    r"(?i)[\\/]\.claude[\\/]plans[\\/][^\\/]+$|"
+    r"[\\/]\.gemini[\\/]tmp[\\/].+[\\/]plans[\\/][^\\/]+$|"
+    r"[\\/]\.gemini[\\/][^\\/]+[\\/]brain[\\/].+[\\/]implementation_plan\.md$")
 _PLAN_TOPS = frozenset(("source", "content", "config", "plugins", "tools", "scripts", "docs", "build", "agentkit",
                         "game", "script", "programs", "platforms"))
 _PLAN_EXTS = frozenset(("cpp", "h", "hpp", "c", "cc", "inl", "cs", "ini", "uasset", "umap", "uproject", "uplugin",
@@ -17212,7 +17776,8 @@ _PLAN_HANDS_OFF_RX = re.compile(r"(?i)\b(?:do not|don.t|never|must not|will not|
 
 def is_agent_plan_file(path):
     """7.9: a file in an agent's own plan folder (Claude Code: ~/.claude/plans/, also below CLAUDE_CONFIG_DIR; Gemini
-    CLI: ~/.gemini/tmp/<project>/<session>/plans/), not a file of the project."""
+    CLI: ~/.gemini/tmp/<project>/<session>/plans/; Antigravity: ~/.gemini/*/brain/.../implementation_plan.md), not a
+    file of the project."""
     path = str(path or "")
     if _AGENT_PLAN_RX.search(path):
         return True
@@ -17228,10 +17793,10 @@ def is_agent_plan_file(path):
 
 # 7.98: the step-list tools of the agents with hook lines: Claude Code (TodoWrite, TaskCreate, TaskUpdate), Gemini CLI
 # (write_todos: todos [{description, status}]), GitHub Copilot (manage_todo_list: operation, todoList [{id, title,
-# status "not-started" | "in-progress" | "completed"}]), Cursor (todo_write: merge, todos [{id, content, status}]) and
-# Codex's update_plan (plan [{step, status}]), which no hook sees today
+# status "not-started" | "in-progress" | "completed"}]), Cursor (todo_write: merge, todos [{id, content, status}]),
+# Antigravity (update_steps: steps [{title, status}]), and Codex's update_plan (plan [{step, status}]).
 _TODO_TOOLS = ("todowrite", "taskcreate", "taskupdate", "enterplanmode", "write_todos", "todo_write",
-               "manage_todo_list", "update_plan")
+               "manage_todo_list", "update_plan", "update_steps")
 
 
 def _todo_text(t):
@@ -17242,9 +17807,9 @@ def _todo_text(t):
 
 
 def _todo_status(value):
-    """A step's state in the window's words: pending, in_progress, completed (cancelled counts as completed)."""
+    """A step's state in the window's words: pending, in_progress, completed (cancelled/skipped count as completed)."""
     low = str(value or "pending").strip().lower().replace("-", "_").replace(" ", "_")
-    if low in ("completed", "complete", "done", "cancelled", "canceled"):
+    if low in ("completed", "complete", "done", "cancelled", "canceled", "skipped"):
         return "completed"
     return "in_progress" if low in ("in_progress", "inprogress", "active", "doing") else "pending"
 
@@ -18170,9 +18735,10 @@ def activity_text(project, count=12):
             e = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(e, dict) or e.get("kind") in ("after", "sub-start", "sub-stop", None):
+        if not isinstance(e, dict) or e.get("kind") in ("after", "sub-start", "sub-stop", "sub-stop-all", None):
             continue
-        who = role_plain(e.get("who"))[4:].capitalize() if e.get("who") else "Director"
+        lbl = str(e.get("label") or "").strip()
+        who = lbl if lbl else (role_plain(e.get("who"))[4:].capitalize() if e.get("who") else "Director")
         when = time.strftime("%H:%M:%S", time.localtime(float(e.get("ts") or 0)))
         if e["kind"] == "say":
             text = "%s%s" % (e.get("what", ""), ("  (why: %s)" % e["why"]) if e.get("why") else "")
@@ -18198,17 +18764,32 @@ def activity_text(project, count=12):
 
 
 def cmd_now(ctx, a):
-    """The agent's own status line for the overlay: what it is doing and why, in plain words."""
+    """The agent's own status line for the overlay: what it is doing and why, in plain words. Display-only: never
+    writes to subagents.json or changes hook policy identity."""
     p = ctx.project()
     what = _plain(" ".join(a.what), 120)
     if not what:
         raise UakError('say what you are doing in a few plain words: uak now "Adding a key check to the door" '
                        '--why "the door must stay shut without the red key"', EXIT_USAGE)
+    inferred = _infer_shell_entry(p) or {}
+    ephemeral = bool(getattr(a, "ephemeral", False) or inferred.get("ephemeral"))
     who = str(a.who or os.environ.get("UAK_ROLE") or "").strip()
-    if who and not who.lower().startswith("uak-"):
-        who = "uak-" + who.lower()
+    if who:
+        if not ephemeral and not who.lower().startswith("uak-"):
+            who = "uak-" + who.lower()
+    elif inferred.get("who"):
+        who = str(inferred.get("who") or "").strip()
+    aid = _norm_actor_id(getattr(a, "id", "") or inferred.get("id") or "")
+    label = _plain(getattr(a, "label", "") or inferred.get("label") or "", 40)
     if not OUT.dry_run:
-        append_activity(p, {"kind": "say", "what": what, "why": _plain(a.why, 160), "who": who})
+        entry = {"kind": "say", "what": what, "why": _plain(a.why, 160), "who": who}
+        if aid:
+            entry["id"] = aid
+        if label:
+            entry["label"] = label
+        if ephemeral:
+            entry["ephemeral"] = True
+        append_activity(p, entry)
     OUT.result({"ok": True, "what": what, "why": _plain(a.why, 160)}) if a.json else OUT.text("noted")
     return EXIT_OK
 
@@ -18425,6 +19006,472 @@ def _doctor_overlay(checks, p):
 
 SUBAGENT_NAMES_FILE = "subagent-names.jsonl"
 SUBAGENT_NAMES_MAX = 256 * 1024     # the file is cut back to its newest lines past this size
+SUBAGENTS_STATE_FILE = "subagents.json"
+SUBAGENTS_LOCK_FILE = "subagents.lock"
+_SUBAGENT_CONV_RX = _rx(r'"conversationId"\s*:\s*"([^"\r\n]{4,240})"')
+
+
+class _SubagentsLock(object):
+    """Cross-platform file lock around AgentKit/.local/subagents.json (best effort; never raises or deadlocks)."""
+
+    def __init__(self, project, timeout=1.5):
+        self.path = os.path.join(project.local_dir, SUBAGENTS_LOCK_FILE)
+        self.timeout = timeout
+        self.fp = None
+
+    def __enter__(self):
+        try:
+            ensure_dir(os.path.dirname(self.path))
+            self.fp = open(self.path, "a+")
+            deadline = time.time() + self.timeout
+            while True:
+                try:
+                    if IS_WINDOWS:
+                        import msvcrt
+                        self.fp.seek(0)
+                        msvcrt.locking(self.fp.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(self.fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return self
+                except (OSError, IOError):
+                    if time.time() >= deadline:
+                        return self
+                    time.sleep(0.025)
+        except (OSError, IOError):
+            self.fp = None
+            return self
+
+    def __exit__(self, _et, _ev, _tb):
+        if self.fp is not None:
+            try:
+                if IS_WINDOWS:
+                    import msvcrt
+                    self.fp.seek(0)
+                    msvcrt.locking(self.fp.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self.fp.fileno(), fcntl.LOCK_UN)
+            except (OSError, IOError):
+                pass
+            try:
+                self.fp.close()
+            except (OSError, IOError):
+                pass
+            self.fp = None
+
+
+def _subagents_empty():
+    return {"defined": {}, "children": {}, "turns": {}, "claude_pending": []}
+
+
+def _read_subagents(project):
+    """Read AgentKit/.local/subagents.json with brief Windows retry; returns normalized dict."""
+    path = os.path.join(project.local_dir, SUBAGENTS_STATE_FILE)
+    for attempt in range(4):
+        try:
+            doc = load_json_or(path, None)
+            if isinstance(doc, dict):
+                base = _subagents_empty()
+                for k in base:
+                    if isinstance(doc.get(k), type(base[k])):
+                        base[k] = doc[k]
+                return base
+            return _subagents_empty()
+        except (OSError, IOError):
+            if attempt < 3:
+                time.sleep(0.02)
+    return _subagents_empty()
+
+
+def _update_subagents(project, fn):
+    """Mutate AgentKit/.local/subagents.json under file lock; fn(doc) -> (changed, result)."""
+    path = os.path.join(project.local_dir, SUBAGENTS_STATE_FILE)
+    with _SubagentsLock(project):
+        doc = _read_subagents(project)
+        now = time.time()
+        cutoff = now - 48 * 3600.0
+        # Prune stale records to keep file small and fast
+        children = doc["children"]
+        if len(children) > 160:
+            keep = sorted(children.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0))[-120:]
+            doc["children"] = dict((k, v) for k, v in keep if isinstance(v, dict) and
+                                   (v.get("active") or float(v.get("ts") or 0) >= cutoff))
+        defined = doc["defined"]
+        if len(defined) > 60:
+            keep = sorted(defined.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0))[-40:]
+            doc["defined"] = dict(keep)
+        turns = doc["turns"]
+        if len(turns) > 40:
+            keep = sorted(turns.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0))[-30:]
+            doc["turns"] = dict(keep)
+        doc["claude_pending"] = [x for x in doc["claude_pending"]
+                                 if isinstance(x, dict) and now - float(x.get("ts") or 0) <= 120.0][-40:]
+        changed, result = fn(doc)
+        if changed:
+            ensure_dir(project.local_dir)
+            for attempt in range(5):
+                try:
+                    write_json_atomic(path, doc)
+                    break
+                except (OSError, IOError):
+                    if attempt < 4:
+                        time.sleep(0.025)
+        return result
+
+
+def _find_child(doc, cid):
+    """Look up a subagent record by raw or normalized conversation/agent id."""
+    children = doc.get("children") if isinstance(doc, dict) else None
+    if not isinstance(children, dict) or not cid:
+        return None
+    norm = _norm_actor_id(cid)
+    rec = children.get(norm) or children.get(str(cid).strip())
+    return rec if isinstance(rec, dict) else None
+
+
+def _is_installed_role(project, name):
+    """True when `name` is an installed AgentKit uak-* specialist for this project."""
+    low = str(name or "").strip().lower()
+    if not low or not low.startswith(SPECIALIST_PREFIX):
+        return False
+    installed = HookPolicy._load_specialist_roles(project)
+    return (low in installed) if installed else bool(re.match(r"^uak-[a-z0-9][a-z0-9-]*$", low))
+
+
+def _register_child_in_doc(project, doc, cid, root_id, parent_id, tname, role_lbl, now):
+    """Insert/update one subagent entry in doc['children']; returns (rec, promoted_list)."""
+    key = _norm_actor_id(cid)
+    if not key:
+        return None, []
+    tname_clean = str(tname or "").strip()
+    is_static = _is_installed_role(project, tname_clean)
+    who = tname_clean.lower() if is_static else (tname_clean or "subagent")
+    short_role = _short_subagent_label(role_lbl, "" if is_static else who)
+    children = doc["children"]
+    # Check whether another active sibling in the same session already runs this same static specialist
+    same_active = [k for k, v in children.items()
+                   if k != key and isinstance(v, dict) and v.get("active") and
+                   v.get("session") == root_id and v.get("who") == who]
+    promoted = []
+    if is_static and not same_active:
+        ephemeral = False
+        label = _short_subagent_label(role_lbl) if role_lbl else ""
+    elif is_static and same_active:
+        ephemeral = True
+        # Promote already-running static sibling(s) to ephemeral badges so parallel instances are distinct
+        for idx, sk in enumerate(same_active, 1):
+            sv = children[sk]
+            if not sv.get("ephemeral"):
+                sv["ephemeral"] = True
+                if not sv.get("label"):
+                    sv["label"] = _short_subagent_label("%s #%d" % (role_plain(who)[4:].capitalize(), idx))
+                promoted.append(dict(sv, id=sk))
+        used_labels = set((children[sk].get("label") or "").lower() for sk in same_active)
+        cand = _short_subagent_label(role_lbl) if role_lbl else ""
+        if not cand or cand.lower() in used_labels:
+            cand = _short_subagent_label("%s #%d" % (role_plain(who)[4:].capitalize(), len(same_active) + 1))
+        label = cand
+    else:
+        ephemeral = True
+        label = short_role or _short_subagent_label(who, "Helper")
+    defined = doc["defined"].get(tname_clean) or doc["defined"].get(tname_clean.lower()) or {}
+    readonly = False
+    defined_write = False
+    if tname_clean.lower() == "research":
+        readonly = True
+    elif isinstance(defined, dict) and defined:
+        if defined.get("enable_write_tools") is True:
+            defined_write = True
+        else:
+            readonly = True
+    prev = children.get(key) if isinstance(children.get(key), dict) else {}
+    rec = {
+        "session": root_id,
+        "parent": _norm_actor_id(parent_id) or root_id,
+        "who": who,
+        "label": label,
+        "ephemeral": ephemeral,
+        "readonly": readonly,
+        "defined_write": defined_write,
+        "active": True,
+        "started_logged": bool(prev.get("started_logged")),
+        "ts": now,
+    }
+    children[key] = rec
+    return dict(rec, id=key), promoted
+
+
+def _extract_subagent_ids(payload, call):
+    """Extract newly spawned subagent conversationIds in Subagents[] order from PostToolUse payload (result first,
+    bounded 128 KB transcript tail fallback for older Antigravity builds)."""
+    def scan(text):
+        seen, out = set(), []
+        for m in _SUBAGENT_CONV_RX.finditer(text or ""):
+            cid = m.group(1).strip()
+            if cid and cid not in seen:
+                seen.add(cid)
+                out.append(cid)
+        return out
+
+    def walk(obj, seen, out):
+        if isinstance(obj, dict):
+            for k in ("conversationIds", "conversation_ids"):
+                arr = obj.get(k)
+                if isinstance(arr, list):
+                    for item in arr:
+                        if isinstance(item, str) and item.strip() and item.strip() not in seen:
+                            seen.add(item.strip())
+                            out.append(item.strip())
+            for k in ("conversationId", "conversation_id"):
+                v = obj.get(k)
+                if isinstance(v, str) and v.strip() and v.strip() not in seen:
+                    seen.add(v.strip())
+                    out.append(v.strip())
+            for v in obj.values():
+                if isinstance(v, (dict, list)):
+                    walk(v, seen, out)
+        elif isinstance(obj, list):
+            for item in obj:
+                if isinstance(item, (dict, list)):
+                    walk(item, seen, out)
+
+    for key in ("result", "tool_response", "output"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            try:
+                parsed = json.loads(val)
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                seen, out = set(), []
+                walk(parsed, seen, out)
+                if out:
+                    return out
+            ids = scan(val)
+            if ids:
+                return ids
+        elif isinstance(val, (dict, list)):
+            seen, out = set(), []
+            walk(val, seen, out)
+            if out:
+                return out
+            try:
+                ids = scan(json.dumps(val))
+                if ids:
+                    return ids
+            except (TypeError, ValueError):
+                pass
+    # Fallback: bounded 128 KB tail scan of transcriptPath (never read unbounded logs inside a hook)
+    tpath = str(payload.get("transcriptPath") or "").strip()
+    if tpath:
+        cands = []
+        if os.path.basename(tpath) == "transcript.jsonl":
+            full_t = os.path.join(os.path.dirname(tpath), "transcript_full.jsonl")
+            if os.path.isfile(full_t):
+                cands.append(full_t)
+        if os.path.isfile(tpath):
+            cands.append(tpath)
+        node = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+        tc_id = str(node.get("id") or "").strip()
+        for path in cands:
+            try:
+                with open(path, "rb") as f:
+                    f.seek(0, os.SEEK_END)
+                    start = max(0, f.tell() - 131072)
+                    f.seek(start)
+                    lines = f.read().decode("utf-8", "replace").splitlines()[1 if start else 0:]
+                for line in reversed(lines):
+                    if "conversationId" not in line:
+                        continue
+                    if tc_id and tc_id not in line and "invoke_subagent" not in line:
+                        continue
+                    ids = scan(line)
+                    if ids:
+                        return ids
+            except (OSError, IOError):
+                continue
+    return []
+
+
+def _record_defined_subagent(project, call):
+    """Record a permitted define_subagent call in subagents.json so later invoke_subagent inherits its write flag."""
+    if str(call.tool or "").lower() != "define_subagent":
+        return
+    inp = call.input if isinstance(call.input, dict) else {}
+    name = str(inp.get("name") or inp.get("Name") or "").strip()
+    if not name or name.lower().startswith(SPECIALIST_PREFIX):
+        return
+    def _mut(doc):
+        doc["defined"][name] = {
+            "enable_write_tools": bool(inp.get("enable_write_tools") is True),
+            "enable_mcp_tools": bool(inp.get("enable_mcp_tools") is True),
+            "ts": round(time.time(), 2),
+        }
+        return True, None
+    try:
+        _update_subagents(project, _mut)
+    except Exception as exc:  # noqa: BLE001
+        hooks_log(project, "define_subagent state not kept: %s: %s" % (type(exc).__name__, exc))
+
+
+def _record_claude_pending(project, call):
+    """Record a permitted Claude Agent/Task call so SubagentStart can attach its short description label."""
+    if call.format != "claude" or str(call.tool or "").lower() not in ("agent", "task"):
+        return
+    inp = call.input if isinstance(call.input, dict) else {}
+    who = str(inp.get("subagent_type") or inp.get("agent_type") or "").strip()
+    desc = str(inp.get("description") or "").strip()
+    label = _short_subagent_label(desc, "" if _is_installed_role(project, who) else who)
+    def _mut(doc):
+        doc["claude_pending"].append({
+            "session": call.session,
+            "who": who,
+            "label": label,
+            "ts": round(time.time(), 2),
+        })
+        return True, None
+    try:
+        _update_subagents(project, _mut)
+    except Exception as exc:  # noqa: BLE001
+        hooks_log(project, "claude pending subagent not kept: %s: %s" % (type(exc).__name__, exc))
+
+
+def _maybe_antigravity_prompt(project, call):
+    """10.46: detect new Antigravity user prompt boundaries from lastUserInput inside existing PreToolUse/Stop hooks
+    without adding a blocking PreInvocation hook."""
+    if call.format != "antigravity" or call.subagent or not overlay_on(project):
+        return
+    prompt = str(call.payload.get("lastUserInput") or "").strip()
+    if not prompt or program_notice(prompt):
+        return
+    sid = call.session
+    if not sid:
+        return
+    def _mut(doc):
+        turn = doc["turns"].get(sid) if isinstance(doc["turns"].get(sid), dict) else {}
+        clipped = prompt[:500]
+        if clipped != turn.get("last_prompt") or turn.get("idle"):
+            doc["turns"][sid] = {"last_prompt": clipped, "idle": False, "ts": round(time.time(), 2)}
+            return True, True
+        return False, False
+    try:
+        if _update_subagents(project, _mut):
+            line = {"kind": "prompt", "what": _plain(prompt.splitlines()[0], 160), "agent": call.agent, "session": sid}
+            if prompt.startswith("/"):
+                line["soft"] = True
+            append_activity(project, line)
+    except Exception as exc:  # noqa: BLE001
+        hooks_log(project, "antigravity prompt not kept: %s: %s" % (type(exc).__name__, exc))
+
+
+def _emit_sub_event(project, kind, rec, agent, session):
+    """Write a sub-start or sub-stop activity line with base who + optional id/label/ephemeral."""
+    if not overlay_on(project) or not isinstance(rec, dict):
+        return
+    entry = {"kind": kind, "who": rec.get("who") or "subagent", "agent": agent, "session": session}
+    aid = _norm_actor_id(rec.get("id") or "")
+    if aid:
+        entry["id"] = aid
+    lbl = str(rec.get("label") or "").strip()
+    if lbl:
+        entry["label"] = lbl[:40]
+    if rec.get("ephemeral"):
+        entry["ephemeral"] = True
+    append_activity(project, entry)
+
+
+def _post_tool_subagents(project, call):
+    """10.46: correlate Antigravity invoke_subagent, send_message, and manage_subagents PostToolUse events."""
+    low = str(call.tool or "").lower()
+    inp = call.input if isinstance(call.input, dict) else {}
+    if low in ("invoke_subagent", "start_subagent"):
+        subs = inp.get("Subagents") if isinstance(inp.get("Subagents"), list) and inp.get("Subagents") else [inp]
+        subs = [s for s in subs if isinstance(s, dict)]
+        ids = _extract_subagent_ids(call.payload, call)
+        if not subs or not ids:
+            return
+        pairs = list(zip(ids, subs))
+        parent_id = call.conversation_id or call.session
+        root_id = call.session
+        now = round(time.time(), 2)
+        def _mut(doc):
+            created, promoted = [], []
+            for cid, sub in pairs:
+                tname = str(sub.get("TypeName") or sub.get("type_name") or sub.get("subagent_type") or
+                            sub.get("name") or "").strip()
+                role_lbl = str(sub.get("Role") or sub.get("role") or "").strip()
+                rec, prom = _register_child_in_doc(project, doc, cid, root_id, parent_id, tname, role_lbl, now)
+                if rec:
+                    key = rec["id"]
+                    need_log = not doc["children"][key].get("started_logged")
+                    doc["children"][key]["started_logged"] = True
+                    created.append((rec, need_log))
+                promoted.extend(prom)
+            return bool(created or promoted), (created, promoted)
+        created, promoted = _update_subagents(project, _mut)
+        if created:
+            session = load_session(project)
+            if not session.get("task_started"):
+                _start_task_clock(session)
+                save_session(project, session)
+        for prom in promoted:
+            _emit_sub_event(project, "sub-start", prom, call.agent, call.session)
+        for rec, need_log in created:
+            if need_log and rec.get("who"):
+                append_touched(project, {"t": iso_now(), "event": "subagent-start", "agent": call.agent,
+                                         "who": rec["who"], "session": call.session})
+            _emit_sub_event(project, "sub-start", rec, call.agent, call.session)
+    elif low in ("send_message", "sendmessage") and not call.subagent:
+        rec_id = _norm_actor_id(inp.get("Recipient") or inp.get("recipient") or "")
+        if not rec_id:
+            return
+        def _mut(doc):
+            ch = doc["children"].get(rec_id)
+            if isinstance(ch, dict):
+                ch["active"] = True
+                ch["ts"] = round(time.time(), 2)
+                return True, dict(ch, id=rec_id)
+            return False, None
+        woken = _update_subagents(project, _mut)
+        if woken:
+            _emit_sub_event(project, "sub-start", woken, call.agent, call.session)
+    elif low == "manage_subagents":
+        action = str(inp.get("Action") or inp.get("action") or "").strip().lower()
+        if action not in ("kill", "kill_all"):
+            return
+        target_ids = [_norm_actor_id(x) for x in (inp.get("ConversationIds") or []) if _norm_actor_id(x)] \
+            if isinstance(inp.get("ConversationIds"), list) else []
+        def _mut(doc):
+            children = doc["children"]
+            stopped = []
+            if action == "kill_all":
+                for k, v in children.items():
+                    if isinstance(v, dict) and v.get("active") and v.get("session") == call.session:
+                        v["active"] = False
+                        stopped.append(dict(v, id=k))
+            else:
+                victims = set(target_ids)
+                # Cascade to all descendants via parent link
+                growing = True
+                while growing:
+                    growing = False
+                    for k, v in children.items():
+                        if k not in victims and isinstance(v, dict) and v.get("parent") in victims:
+                            victims.add(k)
+                            growing = True
+                for k in sorted(victims):
+                    v = children.get(k)
+                    if isinstance(v, dict) and v.get("active"):
+                        v["active"] = False
+                        stopped.append(dict(v, id=k))
+            return bool(stopped), stopped
+        stopped = _update_subagents(project, _mut)
+        for rec in stopped:
+            _emit_sub_event(project, "sub-stop", rec, call.agent, call.session)
+            if rec.get("who"):
+                append_touched(project, {"t": iso_now(), "event": "subagent-stop", "agent": call.agent,
+                                         "who": rec["who"], "session": call.session})
 
 
 def _subagent_name(project, run, session):
@@ -18452,17 +19499,85 @@ def _subagent_name(project, run, session):
 
 
 def name_subagent(project, call):
-    """9.9: Qwen Code names a subagent (agent_type) only in its SubagentStart event; the tool calls of that run carry
-    its agent_id alone. The name is written down when the run starts (one line each in
-    AgentKit/.local/subagent-names.jsonl: lines are only added, so runs that start together lose none) and looked
-    up for every later call. A uak-* name makes the call that specialist's (its role's limits apply, and the window
-    shows who did it); any other name (a general helper, a fork of the main session) stays that name, and strict
-    delegation refuses its edits as it does any subagent's that is no specialist. Only a run whose start was never
-    seen stays unnamed and is not held to strict delegation (`subagent_unknown`): the hook cannot tell a specialist
-    from a helper there, and refusing would stop the specialists. Never raises."""
-    if call.spec.get("subagent_names") != "start-event":
-        return
+    """Resolve subagent identity across hosts (never raises):
+    - Qwen Code (`subagent_names == "start-event"`): tracks agent_id -> agent_type in subagent-names.jsonl.
+    - Antigravity (`call.child_id`): resolves child conversationId from subagents.json (populated by
+      PostToolUse(invoke_subagent)), setting role (installed uak-* only), label, ephemeral, readonly, parent_id.
+    - Claude Code (`call.agent_id`): tracks per-instance labels and parallel-same-role promotion in subagents.json."""
     try:
+        if call.format == "antigravity" and call.child_id:
+            doc = _read_subagents(project)
+            rec = _find_child(doc, call.child_id)
+            call.actor_id = _norm_actor_id(call.child_id)
+            if rec:
+                who = str(rec.get("who") or "").strip()
+                call.who = who
+                if _is_installed_role(project, who):
+                    call.role = who.lower()
+                call.actor_label = str(rec.get("label") or "").strip()
+                call.actor_ephemeral = bool(rec.get("ephemeral"))
+                call.subagent_readonly = bool(rec.get("readonly"))
+                call.subagent_defined_write = bool(rec.get("defined_write"))
+                call.parent_id = str(rec.get("parent") or call.root_conversation_id or "")
+            else:
+                call.who = ""
+                call.actor_ephemeral = True
+                call.parent_id = call.root_conversation_id
+            return
+
+        if call.format == "claude" and call.agent_id:
+            aid = _norm_actor_id(call.agent_id)
+            call.actor_id = aid
+            if call.event == "subagent-start":
+                who = str(call.who or "").strip()
+                now = round(time.time(), 2)
+                def _mut(doc):
+                    pend = doc["claude_pending"]
+                    matched_label = ""
+                    matched_any = False
+                    for idx, item in enumerate(pend):
+                        if item.get("session") == call.session and (
+                                (who and item.get("who") == who) or (not who and not item.get("who"))):
+                            matched_label = str(item.get("label") or "")
+                            matched_any = True
+                            pend.pop(idx)
+                            break
+                    if not who and not matched_any:
+                        return False, (None, [])
+                    rec, prom = _register_child_in_doc(project, doc, aid, call.session, call.session,
+                                                       who or "subagent", matched_label, now)
+                    if rec:
+                        doc["children"][rec["id"]]["started_logged"] = True
+                    return bool(rec or prom), (rec, prom)
+                rec, prom = _update_subagents(project, _mut)
+                if rec:
+                    call.who = rec["who"]
+                    if _is_installed_role(project, call.who):
+                        call.role = call.who.lower()
+                    call.actor_label = rec["label"]
+                    call.actor_ephemeral = bool(rec["ephemeral"])
+                call._promoted = prom
+                return
+            doc = _read_subagents(project)
+            rec = _find_child(doc, aid)
+            if rec:
+                if not call.who:
+                    call.who = str(rec.get("who") or "")
+                call.actor_label = str(rec.get("label") or "")
+                call.actor_ephemeral = bool(rec.get("ephemeral"))
+                call.parent_id = str(rec.get("parent") or call.session or "")
+            if call.event == "subagent-stop" and rec:
+                def _stop(d):
+                    ch = d["children"].get(aid)
+                    if isinstance(ch, dict) and ch.get("active"):
+                        ch["active"] = False
+                        return True, None
+                    return False, None
+                _update_subagents(project, _stop)
+            return
+
+        if call.spec.get("subagent_names") != "start-event":
+            return
         run = call.payload.get("agent_id")
         if not isinstance(run, str) or not run.strip():
             return
@@ -18472,20 +19587,21 @@ def name_subagent(project, call):
             if isinstance(name, str) and name.strip():
                 path = os.path.join(project.local_dir, SUBAGENT_NAMES_FILE)
                 ensure_dir(project.local_dir)
-                try:
-                    if os.path.getsize(path) > 2 * SUBAGENT_NAMES_MAX:
-                        with open(path, "rb") as f:
-                            f.seek(-SUBAGENT_NAMES_MAX, os.SEEK_END)
-                            keep = f.read().split(b"\n", 1)[-1]
-                        tmp = "%s.tmp.%d.%d" % (path, os.getpid(), threading.get_ident())
-                        with open(tmp, "wb") as f:
-                            f.write(keep)
-                        os.replace(tmp, path)
-                except (OSError, IOError):
-                    pass
-                with open(path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps({"t": iso_now(), "session": call.session, "id": run,
-                                        "name": name.strip()[:100]}) + "\n")
+                with _SubagentsLock(project):
+                    try:
+                        if os.path.getsize(path) > 2 * SUBAGENT_NAMES_MAX:
+                            with open(path, "rb") as f:
+                                f.seek(-SUBAGENT_NAMES_MAX, os.SEEK_END)
+                                keep = f.read().split(b"\n", 1)[-1]
+                            tmp = "%s.tmp.%d.%d" % (path, os.getpid(), threading.get_ident())
+                            with open(tmp, "wb") as f:
+                                f.write(keep)
+                            os.replace(tmp, path)
+                    except (OSError, IOError):
+                        pass
+                    with open(path, "a", encoding="utf-8") as f:
+                        f.write(json.dumps({"t": iso_now(), "session": call.session, "id": run,
+                                            "name": name.strip()[:100]}) + "\n")
             return
         if call.event not in ("pre-tool", "post-tool") or call.role:
             return
@@ -18515,12 +19631,18 @@ def cmd_hook(ctx, a):
         # fail open: a non-zero exit would block (Claude's SubagentStop treats exit 2 as "do not stop") when a
         # newer settings file meets an older uak
         sys.stderr.write("uak hook: unknown event %r ignored (known: %s)\n" % (event, ", ".join(HOOK_EVENTS)))
+        if (HOOK_AGENTS.get(a.agent) or {}).get("format") in EMPTY_JSON_FORMATS:
+            print("{}")
         return EXIT_OK
     try:
         p = ctx.project()
     except UakError as err:
         sys.stderr.write("uak hook: %s\n" % err.message)
-        return EXIT_OK          # fail open: the hook is misplaced, the agent keeps working
+        if a.agent == "antigravity":
+            _hook_failed_answer(a.agent, event, err.message)
+        elif (HOOK_AGENTS.get(a.agent) or {}).get("format") in EMPTY_JSON_FORMATS:
+            print("{}")
+        return EXIT_OK          # fail open for other hosts when misplaced; Antigravity still receives valid JSON
     answered = False
     try:
         payload = _hook_payload(a)
@@ -18529,19 +19651,39 @@ def cmd_hook(ctx, a):
             _hook_failed_answer(a.agent, event, payload["_unreadable"], unreadable=True)
             return EXIT_OK
         call = HookCall(a.agent, event, payload, cursor_event=a.cursor_event)
-        name_subagent(p, call)          # 9.9: a host that names a subagent only when it starts (Qwen Code)
+        name_subagent(p, call)
         if event == "activity":         # 6.3, the overlay: a background hook, never an answer
             activity_event(p, call)
             return EXIT_OK
         if event in ("prompt", "reply"):    # 7.7, the overlay: never a decision
             try:
-                if overlay_on(p) and not _activity_who(call) and event == "prompt":
+                if overlay_on(p) and not call.subagent and not _activity_who(call) and event == "prompt":
                     prompt_line(p, call)        # 7.8: "reply" (the final text) is no news: the report is not in it
             except Exception as exc:  # noqa: BLE001 - the overlay is never worth a held-up request
                 hooks_log(p, "%s not written: %s: %s" % (event, type(exc).__name__, exc))
             _plain_answer(call)
             return EXIT_OK
         if event == "session-start":
+            if call.subagent:
+                # 10.46: child SessionStart (e.g. Antigravity subagent) must never inject Director instructions,
+                # open/focus the overlay, clobber session.json, or emit a main "session" restart line.
+                if call.format == "antigravity" and call.actor_id:
+                    def _mark_started(doc):
+                        ch = doc["children"].get(call.actor_id)
+                        if isinstance(ch, dict) and not ch.get("started_logged"):
+                            ch["started_logged"] = True
+                            ch["active"] = True
+                            return True, dict(ch, id=call.actor_id)
+                        return False, None
+                    started_rec = _update_subagents(p, _mark_started)
+                    if started_rec:
+                        if started_rec.get("who"):
+                            append_touched(p, {"t": iso_now(), "event": "subagent-start", "agent": call.agent,
+                                               "who": started_rec["who"], "session": call.session})
+                        _emit_sub_event(p, "sub-start", started_rec, call.agent, call.session)
+                if call.format in EMPTY_JSON_FORMATS:
+                    print("{}")
+                return EXIT_OK
             session = load_session(p)
             try:
                 found = new_crashes(p, session) if p.uproject else []
@@ -18558,7 +19700,7 @@ def cmd_hook(ctx, a):
                 session_env(call)
                 # 7.99: the window learns of a new session at once, and of one that "clear" began (a /clear, or the
                 # plan's approval that clears the context): that one takes over the plan of the session before it
-                if call.session and not _activity_who(call):
+                if call.session and not call.subagent and not _activity_who(call):
                     append_activity(p, {"kind": "session", "source": str(call.payload.get("source") or ""),
                                         "agent": call.agent, "session": call.session})
             # crashes stay new (here, in `uak info` and in `uak doctor`) until `uak logs --crash` shows them
@@ -18587,11 +19729,52 @@ def cmd_hook(ctx, a):
                     hooks_log(p, "overlay not started: %s: %s" % (type(exc).__name__, exc))
             return EXIT_OK
         if event in HANDOFF_EVENTS:
+            if call.subagent:
+                # 10.46: child Stop/SessionEnd marks ONLY this child stopped on Antigravity (which has no SubagentStop
+                # event); hosts with SubagentStop handle sub-stop there. Never overwrites handoff.md or emits main stop.
+                if event in ("stop", "session-end") and call.format == "antigravity":
+                    aid = _norm_actor_id(call.actor_id)
+                    stopped_rec = None
+                    if aid:
+                        def _mark_stopped(doc):
+                            ch = doc["children"].get(aid)
+                            if isinstance(ch, dict):
+                                ch["active"] = False
+                                return True, dict(ch, id=aid)
+                            return False, None
+                        stopped_rec = _update_subagents(p, _mark_stopped)
+                    if not stopped_rec:
+                        stopped_rec = {"id": aid, "who": _activity_who(call) or "subagent",
+                                       "label": call.actor_label, "ephemeral": call.actor_ephemeral}
+                    if call.who:
+                        append_touched(p, {"t": iso_now(), "event": "subagent-stop", "agent": call.agent,
+                                           "who": call.who, "session": call.session})
+                    _emit_sub_event(p, "sub-stop", stopped_rec, call.agent, call.session)
+                if call.format in EMPTY_JSON_FORMATS:
+                    print("{}")
+                return EXIT_OK
+            if event == "stop" and call.format == "antigravity":
+                _maybe_antigravity_prompt(p, call)
+                if call.payload.get("fullyIdle") is False:
+                    # Background subagents are still running: keep the task active in the overlay
+                    print("{}")
+                    return EXIT_OK
+                if call.session:
+                    def _mark_turn_idle(doc):
+                        turn = doc["turns"].get(call.session) if isinstance(doc["turns"].get(call.session), dict) else {}
+                        turn["idle"] = True
+                        turn["ts"] = round(time.time(), 2)
+                        doc["turns"][call.session] = turn
+                        for v in doc["children"].values():
+                            if isinstance(v, dict) and v.get("session") == call.session and v.get("active"):
+                                v["active"] = False
+                        return True, None
+                    _update_subagents(p, _mark_turn_idle)
             try:
                 write_handoff(p, "%s hook (%s)" % (event, call.agent))
             except (OSError, IOError, ValueError) as exc:
                 hooks_log(p, "handoff not written: %s" % exc)
-            if overlay_on(p) and event in ("stop", "session-end") and not _activity_who(call):
+            if overlay_on(p) and event in ("stop", "session-end") and not call.subagent and not _activity_who(call):
                 append_activity(p, {"kind": "stop" if event == "stop" else "idle", "agent": call.agent,
                                     "session": call.session})
             if call.format in EMPTY_JSON_FORMATS:
@@ -18609,12 +19792,14 @@ def cmd_hook(ctx, a):
             append_touched(p, {"t": iso_now(), "event": event, "agent": call.agent, "who": call.who,
                                "session": call.session})
             if overlay_on(p):
-                append_activity(p, {"kind": "sub-start" if event == "subagent-start" else "sub-stop",
-                                    "who": call.who, "agent": call.agent, "session": call.session})
+                for prom in getattr(call, "_promoted", ()):
+                    _emit_sub_event(p, "sub-start", prom, call.agent, call.session)
+                append_activity(p, dict({"kind": "sub-start" if event == "subagent-start" else "sub-stop",
+                                         "who": call.who, "agent": call.agent, "session": call.session},
+                                        **_actor_meta(call)))
             if call.format in EMPTY_JSON_FORMATS:
                 print("{}")
             return EXIT_OK
-        policy = HookPolicy(p)
         if event == "pre-tool":
             limit = hook_time_limit()
             clock = {"open": True}
@@ -18628,6 +19813,7 @@ def cmd_hook(ctx, a):
 
             stop = hook_deadline(limit, late)
             try:
+                policy = HookPolicy(p)
                 decision, reason = policy.decide(call)
             finally:
                 clock["open"] = False
@@ -18637,7 +19823,11 @@ def cmd_hook(ctx, a):
             _hook_answer(call, decision, reason, event)
             answered = True
             sys.stdout.flush()
+            if decision != "deny":
+                _record_defined_subagent(p, call)
+                _record_claude_pending(p, call)
             if overlay_on(p):
+                _maybe_antigravity_prompt(p, call)
                 if call.kind == "shell" and decision != "deny":
                     _note_shell_session(p, call)
                 note_activity(p, call, decision, reason)
@@ -18652,6 +19842,7 @@ def cmd_hook(ctx, a):
                 except (OSError, IOError, ValueError) as exc:     # ValueError: a name the log cannot encode
                     hooks_log(p, "touched log not writable: %s" % exc)
             return EXIT_OK
+        policy = HookPolicy(p)
         # 10.3: the rule files changed and the human has not accepted it (a command the hook could not read, a
         # project-wide replace, a branch switch): said once per change, in the log, the touched-files log and the
         # overlay. The change cannot make the rules looser (effective_rules), so this is news, not an alarm
@@ -18666,18 +19857,30 @@ def cmd_hook(ctx, a):
         if overlay_on(p):
             last = _last_log_line(activity_path(p), session=call.session or None)
             if isinstance(last, dict) and last.get("kind") == "wait":
-                append_activity(p, {"kind": "after", "agent": call.agent, "session": call.session})
+                last_actor = str(last.get("id") or last.get("who") or "")
+                my_actor = _norm_actor_id(call.actor_id) or _activity_who(call)
+                if last_actor == my_actor:
+                    append_activity(p, dict({"kind": "after", "agent": call.agent, "session": call.session},
+                                            **({"who": _activity_who(call)} if _activity_who(call) else {}),
+                                            **({"id": _norm_actor_id(call.actor_id)} if _norm_actor_id(call.actor_id)
+                                               else {})))
         if failed:
             pass
-        elif call.kind == "edit" and call.paths:
-            append_touched(p, {"t": iso_now(), "event": "post-tool", "agent": call.agent, "who": _who(call),
-                               "tool": call.tool, "kind": "edit",
-                               "paths": [policy.rel(policy._abs(x, call.cwd)) for x in call.paths],
-                               "session": call.session})
-        elif call.kind == "shell" and call.command and _VCS_LOG_RX.search(call.command):
-            append_touched(p, {"t": iso_now(), "event": "post-tool", "agent": call.agent, "who": _who(call),
-                               "tool": call.tool, "kind": "vcs", "command": call.command[:300],
-                               "session": call.session})
+        else:
+            if call.format == "antigravity":
+                try:
+                    _post_tool_subagents(p, call)
+                except Exception as exc:  # noqa: BLE001 - never worth a failed hook
+                    hooks_log(p, "subagent post-tool not kept: %s: %s" % (type(exc).__name__, exc))
+            if call.kind == "edit" and call.paths:
+                append_touched(p, {"t": iso_now(), "event": "post-tool", "agent": call.agent, "who": _who(call),
+                                   "tool": call.tool, "kind": "edit",
+                                   "paths": [policy.rel(policy._abs(x, call.cwd)) for x in call.paths],
+                                   "session": call.session})
+            elif call.kind == "shell" and call.command and _VCS_LOG_RX.search(call.command):
+                append_touched(p, {"t": iso_now(), "event": "post-tool", "agent": call.agent, "who": _who(call),
+                                   "tool": call.tool, "kind": "vcs", "command": call.command[:300],
+                                   "session": call.session})
         if call.format in EMPTY_JSON_FORMATS:
             print("{}")
         return EXIT_OK
@@ -23315,6 +24518,9 @@ def build_parser():
     p.add_argument("what", nargs="*", help="what you are doing, 3 to 8 plain words")
     p.add_argument("--why", default="", help="why, up to 12 plain words")
     p.add_argument("--who", default="", help="your role id when you are a specialist (uak-gameplay-engineer)")
+    p.add_argument("--label", default="", help="short display label for an ad-hoc/parallel helper (overlay only)")
+    p.add_argument("--id", default="", help="instance id for a parallel helper (overlay only)")
+    p.add_argument("--ephemeral", action="store_true", help="mark this status line as an ad-hoc helper (overlay only)")
 
     p = add("overlay", cmd_overlay, "the always-on-top window that shows what the agents are doing and why")
     p.add_argument("--stop", action="store_true", help="close the window")

@@ -398,6 +398,10 @@ def ask_advanced(prompter, answers, det, registry):
                                                         answers.get("delegation") == "flexible" else ""),
         profile.DELEGATION, profile.DEFAULT_DELEGATION if prompter.interactive or
         answers.get("delegation") not in profile.DELEGATION else answers["delegation"])
+    answers["spawn_agents"] = prompter.choice(
+        "May the Director create or spawn extra (ad-hoc) agents beyond the installed specialists?",
+        profile.SPAWN_AGENTS, answers.get("spawn_agents") if answers.get("spawn_agents") in profile.SPAWN_AGENTS
+        else profile.DEFAULT_SPAWN_AGENTS)
     answers["hooks"] = prompter.yesno(
         "Install tool hooks where the agent supports them? (they deny edits to binary assets, build products and "
         "AgentKit's generated files, ask before VCS submit/push/revert, and log every touched file for the "

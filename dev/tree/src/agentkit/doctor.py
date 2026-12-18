@@ -68,6 +68,22 @@ def check_outputs(workspace, entries, report):
                 size = os.path.getsize(full) if os.path.isfile(full) else 0
                 if size > limit:
                     report.warn("%s is %d bytes: %s" % (e["path"], size, why))
+    # 10.46: Antigravity aggregate always-on rules budget (20,000 tokens ~ 80,000 bytes across AGENTS.md + always_on rules)
+    agy_always_bytes = 0
+    for e in entries:
+        p = e["path"]
+        if re.search(r"(^|/)AGENTS\.md$", p) or p.startswith(".agents/rules/"):
+            full = os.path.join(workspace, *p.split("/"))
+            if not os.path.isfile(full):
+                continue
+            if p.startswith(".agents/rules/"):
+                head = (util.read_text(full, "") or "")[:400]
+                if "trigger: always_on" not in head:
+                    continue
+            agy_always_bytes += os.path.getsize(full)
+    if agy_always_bytes > 80000:
+        report.warn("Always-on rules total %d bytes (~%d tokens): Antigravity demotes rules past its 20,000-token "
+                    "aggregate rules budget to path pointers" % (agy_always_bytes, agy_always_bytes // 4))
     tomls = set(e["path"] for e in entries if e["path"].endswith(".toml"))
     for path in sorted(tomls):
         text = util.read_text(os.path.join(workspace, *path.split("/")))
@@ -131,15 +147,33 @@ def check_codex_trust(workspace, report):
                     "ignored. Run `codex` in that folder and accept the trust prompt." % workspace)
 
 
+def _find_agent_exe(adapter):
+    cmds = (adapter.get("detect") or {}).get("commands", [])
+    for c in cmds:
+        hit = util.which(c)
+        if hit:
+            return hit
+    if adapter.id == "antigravity":
+        home = util.home()
+        cands = [os.path.join(home, ".local", "bin", "agy.exe" if util.IS_WINDOWS else "agy"),
+                 os.path.join(home, ".gemini", "bin", "agy.exe" if util.IS_WINDOWS else "agy")]
+        if util.IS_WINDOWS:
+            local_app = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+            cands.insert(0, os.path.join(local_app, "agy", "bin", "agy.exe"))
+        for cand in cands:
+            if os.path.isfile(cand):
+                return cand
+    return None
+
+
 def check_versions(enabled, report):
     kw = {"creationflags": 0x08000000} if util.IS_WINDOWS else {}
     for a in enabled.values():
-        cmds = (a.get("detect") or {}).get("commands", [])
-        found = next((c for c in cmds if util.which(c)), None)
-        if not found:
+        exe = _find_agent_exe(a)
+        if not exe:
             continue
         try:
-            out = subprocess.run([util.which(found), "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            out = subprocess.run([exe, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                  timeout=8, **kw).stdout.decode("utf-8", "replace").strip().splitlines()
             ver = out[0] if out else "?"
         except (OSError, subprocess.SubprocessError):

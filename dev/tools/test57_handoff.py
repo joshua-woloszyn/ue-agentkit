@@ -669,7 +669,7 @@ def t_archive_docs(_version):
           "(the four tool names, as a custom adapter), says where the folder rules go and which entry stays "
           "next to Epic's proxy; QUICKSTART tells the owner to try a specialist once",
           "**If an Antigravity specialist hangs**" in readme and
-          '"tools": ["view_file", "replace_file_content", "grep_search", "run_command"]' in readme and
+          '"tools": ["read_file", "edit_file", "write_file", "run_command"]' in readme and
           "`AgentKit/custom/adapters/antigravity.json`" in readme and "`.agents/rules/`" in readme and
           "the kit's own `unreal-mcp` entry stays" in readme and
           "Also ask one specialist to change a file" in quick, "")

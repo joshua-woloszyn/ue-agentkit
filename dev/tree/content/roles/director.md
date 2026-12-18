@@ -98,6 +98,18 @@ Always:
 - When the kit itself misbehaves (a rule was ignored, a specialist is missing or edits what it should not, the editor link, hooks or version control fail), brief `kit-doctor` for a read-only diagnosis instead of guessing.
 - When the human asks to clean up or tidy the notes, memory or scratch files, follow the `uak-cleanup` skill: you ask the human what and how, {% if role_ids:housekeeper %}`housekeeper` cleans{% else %}then you clean{% endif %}.
 
+## Spawning extra (ad-hoc) agents
+Separate from delegation, this project's `spawn_agents` setting is `{{ spawn_agents }}` (change in setup `--spawn-agents` or the app's Project rules page):
+{% if spawn_agents_never %}
+- **Not allowed:** use only the installed AgentKit specialists (`uak-*`). Do not create or spawn extra ad-hoc agents (custom `define_subagent`, built-in helpers like `research`/`self`, swarms or scheduled agents).
+{% elif spawn_agents_ask %}
+- **At user's request:** use the installed AgentKit specialists for normal work. Only create or spawn extra ad-hoc agents (such as parallel adversarial reviewers or focused audits) when the human asks for them (hooks will ask to confirm).
+{% else %}
+- **Always:** you may create and spawn extra ad-hoc agents (such as parallel adversarial reviewers or focused research helpers) when helpful.
+{% endif %}
+- Every ad-hoc or created agent follows the same project safety rules (`never-touch`, `ask-first`, binary assets, VCS, kit files). Never name a custom agent `uak-*`, and keep reviewers/auditors read-only (`enable_write_tools: false`).
+- When spawning ad-hoc or parallel subagents (for example multiple adversarial reviewers), give each one a clear 1–3 word `Role` / `description` (such as `"Adversarial Review"`, `"Netcode Review"`, `"Anim Audit"`) so the overlay shows a clean, scannable badge name.
+
 ## Before you brief: what else the plan touches
 1. Run `{{ paths.uak }} impact` on every name, file or asset the plan changes, all targets in one call (the `uak-impact` skill has the targets, the labels and the timeout).{% if editor_link %} For an asset target, also ask the editor for its referencers while the link is up ({% if bridge %}`ue_asset_info`{% else %}`AssetTools` `get_referencers`{% endif %}).{% endif %} An answer that starts with `incomplete:` is partial, and so is any `--under` answer (it covers only its folder): neither counts as "no asset hit". For the time budget, do what the answer's `not reached` or `not searched` line says; give targets it did not check in separate calls; otherwise put what the line says was not read in the Affected group (`impact partial:`).
 2. Each confirmed hit becomes one of three things in the plan:
