@@ -19174,6 +19174,46 @@ def t_1043_overlay_and_antigravity():
           (len(pop_src), "_DarkScroll" in chg_src, "_DarkScroll" in lst_src))
 
 
+def t_1044_sweep_bar():
+    """10.44: the top loading sweep bar animates smoothly at the headline divider only (no second bar between panels)."""
+    print("\n== 10.44: single smooth top loading bar (no closure overwrite)")
+    ov = load("overlay_1044", os.path.join(SRC, "content", "runtime", "overlay.py"))
+    now = [1000.0]
+    board = ov.Board(["uak-gameplay-engineer"])
+    board.add({"ts": now[0] - 5, "session": "s1", "kind": "prompt", "what": "Build movement"})
+    board.add({"ts": now[0] - 2, "session": "s1", "kind": "edit", "what": "Editing Move.cpp",
+               "files": ["Source/Move.cpp"]})
+    w = overlay_window_71(ov, board, w=480, h=560)
+    w.t0 = now[0] - 10.0
+    w.now = lambda: now[0]
+    w.frozen = None
+    w.draw()
+
+    def moving_sweep_ys(calls):
+        ys = []
+        for nm, a, k in calls:
+            if nm == "create_line" and k.get("tags") == "moving" and len(a) == 4 and abs(a[1] - a[3]) < 0.01 \
+                    and abs(a[2] - a[0]) > 30:
+                ys.append(round(a[1], 1))
+        return ys
+
+    draw_ys = moving_sweep_ys(w.bc.calls)
+    w.bc.calls[:] = []
+    anim_ys = []
+    for dt in (0.1, 0.4, 0.9, 1.4):
+        now[0] = 1000.0 + dt
+        w.animate()
+        anim_ys.extend(moving_sweep_ys(w.bc.calls))
+        w.bc.calls[:] = []
+    files_top = round(w.panel_boxes["files"][1], 1) if "files" in w.panel_boxes else -1
+    steps_top = round(w.panel_boxes["steps"][1], 1) if "steps" in w.panel_boxes else -1
+    check("H1044-1 the loading sweep bar draws only at the single top rule under the headline during both draw() "
+          "and 30fps animate() frames, never jumping down between docked panels",
+          bool(draw_ys) and bool(anim_ys) and len(set(draw_ys)) == 1 and set(anim_ys) == set(draw_ys) and
+          steps_top > draw_ys[0] and abs(anim_ys[0] - files_top) > 20,
+          (draw_ys, anim_ys[:6], steps_top, files_top))
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -19213,7 +19253,7 @@ def main():
                t_83_snap_flush, t_92_taskbar_preview, t_94_crash_fixes, t_98_file_changes,
                t_99_more_hooks, t_99_hook_review, t_99_test_file, t_99_checks, t_991_revised_plan,
                t_101_patch_audit, t_102_project_rules, t_103_review_fixes, t_104_audit_fixes,
-               t_1043_overlay_and_antigravity):
+               t_1043_overlay_and_antigravity, t_1044_sweep_bar):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

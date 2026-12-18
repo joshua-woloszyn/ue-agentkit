@@ -2,6 +2,18 @@
 
 Versioning rule (see `MAINTAINING.md`): every merge to `main` bumps the version by `+0.01` with two decimal places (`10.4` -> `10.41` -> ... -> `10.49` -> `10.50` -> `10.51`; `11.00` -> `11.01`), or more when the owner asks. Versions are ordered as decimal numbers. Larger minor bumps need `--owner-approved-bump` and major bumps (`X.00`) need `--owner-approved-major` (without approval, `X.99` steps to `X.991`).
 
+## 10.44
+
+Fixes the glitchy duplicate loading bar in the overlay window so there is one smooth loading bar at the top under the headline.
+
+What generated projects get that differs from 10.43: updated `AgentKit/tools/overlay.py` (fixes `sweep()` closure variable capture in `_draw_body`) and 10.44 version strings. Neither plugin's code changed: no rebuild is needed after this update. What an existing project must do: click "Update AgentKit to 10.44" in the app (or run the new setup file once).
+
+### Fixed
+- [3] Glitchy loading bar at the top and a second glitchy bar between docked panels - `overlay.py` (`Overlay._draw_body`) - the panel layout loop reused the local variable `y0` captured by the `sweep()` animation closure, causing full redraws to flash the bar at the top while 30 fps animation frames drew it between the Actions and Team/Files boxes; `rule_y` is now bound by value in `sweep()` and never overwritten (severity 3).
+
+### Still open
+See `OPEN_BUGS.md`.
+
 ## 10.43
 
 Adds drag-and-dock overlay layouts with moveable borders and named presets, themed dark borders on Plan and File Inspect windows, multiple concurrent tabs for the same project, a remembered Home filter and drag-to-reorder project list, and fixes missing Antigravity file diffs.

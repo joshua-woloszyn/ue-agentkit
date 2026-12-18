@@ -939,7 +939,7 @@ questions waiting for the owner, what is not tested, and ideas not done. Replace
 the history.
 
 ## Current state
-- **Work:** finished: 10.43 is released (`UE_AgentKit_v10.43`). The public repository is
+- **Work:** finished: 10.44 is released (`UE_AgentKit_v10.44`). The public repository is
   https://github.com/joshua-woloszyn/ue-agentkit (no dash at the end since 10.4): its `releases/` folder holds the
   published version (`latest.json` says which), its `dev/` folder this tree (`dev/tree/`), the tools and fixtures
   (`dev/tools/`) and the docs, laid out as a work folder. Keep `dev/` in step with every release that is published;
@@ -947,21 +947,17 @@ the history.
   was made anew for 10.4: its history holds no setup file older than 10.3 (they held the owner's PC name) and the
   owner's commits carry the GitHub no-reply address. The tree, the docs and the tests hold made-up names (`devuser`,
   `DevPC`, `Dev_Main`) where the owner's Perforce user, PC name, and workspace name stood.
-- **Version:** 10.43 (after 10.42; the next one is 10.44). Every merge to `main` bumps `+0.01` with two decimal places
-  (`10.41` -> `10.42` -> `10.43` -> ... -> `10.49` -> `10.50`; `11.00` -> `11.01`). Larger minor bumps require
-  `--owner-approved-bump`, and major bumps (`X.00`) are always the owner's decision
+- **Version:** 10.44 (after 10.43; the next one is 10.45). Every merge to `main` bumps `+0.01` with two decimal places
+  (`10.41` -> `10.42` -> `10.43` -> `10.44` -> ... -> `10.49` -> `10.50`; `11.00` -> `11.01`). Larger minor bumps
+  require `--owner-approved-bump`, and major bumps (`X.00`) are always the owner's decision
   (`BUNDLE_FLAGS=--owner-approved-major`) with no breaking change to project updates. The kit's version is its own
   number, not an engine version: `CHECKED_ENGINE` is still 5.8.
-- **What changed in 10.43:**
-  - Added full drag-and-dock overlay layouts (**Actions**, **Team**, **Files** can be dragged to split left/right/top/bottom or swap center and expand to fill their area), moveable splitters between sections, and right-click **Layout** presets (**Save layout as...**, switch/delete saved layouts, **Reset to default**) persisted across all projects in `settings.json` (`overlay.py`, `app.py`).
-  - Themed Plan (`open_list`) and File Inspect (`open_changes`) windows like the main overlay using custom frameless dark chrome (`_make_popup` with 1px `LINE` border, dark `PANEL` titlebar, resize grip) and dark canvas scrollbars (`_DarkScroll`) instead of white native OS frames/scrollbars (`overlay.py`).
-  - Added multi-tab support for the same project (`app.py`, `overlay.py`, `uak.py`): manual open via tab-strip **+**, right-click tab, overlay right-click, and Home **More...**, plus automatic second tab when a second concurrent active session starts on the same project (with dismissal memory, refcounted shared `overlay.lock`, `#1`/`#2` labels, per-tab session pinning, and non-Claude shell session attribution via `AgentKit/.local/shell-sessions.json`).
-  - Added remembered Home screen **Hide not set up** filter and drag-and-drop project card reordering in `app.py` (`hide_no_agent`, `project_order` in `settings.json`).
-  - Fixed Antigravity file diff capture (`uak.py` `change_records`, `HookCall`, `overlay.py` `read_changes`) for `write_file` (`Path`, `Content`, `Append`), `edit_file` (`Path`, `Target`, `Replacement`), casing variants, `rootConversationId` session grouping, and session-scoped `read_changes()`.
-  - Added automated checks `t_1043_overlay_and_antigravity` in `dev/tools/test_60.py` and `t_1043_multitab_home_layout` in `dev/tools/test_90_app.py`.
-  - Earlier maintainer handoff notes (releases 6.1 through 10.3) are archived in `dev/HISTORY.md`; 10.41 and 10.42 details are in `dev/CHANGELOG.md`.
+- **What changed in 10.44:**
+  - Fixed a closure-variable reuse bug in `overlay.py` (`Overlay._draw_body`) where the docked panel layout loop overwrote `y0` captured by the `sweep()` animation, causing a glitchy flashing bar at the top and a second glitchy bar between docked panels. Bound `ry=rule_y` by value in `sweep()` and renamed the loop coordinates to `bx0, by0, bx1, by1` so one smooth loading bar animates under the headline.
+  - Added regression test `t_1044_sweep_bar` (`H1044-1`) in `dev/tools/test_60.py`.
+  - Earlier maintainer handoff notes (releases 6.1 through 10.3) are archived in `dev/HISTORY.md`; 10.41–10.43 details are in `dev/CHANGELOG.md`.
 - **Fixed:**
-  - [4] Antigravity file changes missing in overlay File Inspect - `uak.py` (`change_records`, `HookCall`), `overlay.py` (`read_changes`) - `write_file` (`Path`/`Content`/`Append`) and `edit_file` (`Path`/`Target`/`Replacement`) missed diff capture, showing "No kept changes for this file in this task" (covered by `t_1043_overlay_and_antigravity` H1043-1 in `dev/tools/test_60.py`).
+  - [3] Glitchy duplicate loading bar in overlay - `overlay.py` (`Overlay._draw_body`) - `sweep()` captured `y0` which the panel layout loop overwrote with `boxes["files"][1]`, flashing a bar at the top on full redraws and drawing a second glitchy bar between docked panels at 30 fps (covered by `t_1044_sweep_bar` H1044-1 in `dev/tools/test_60.py`).
 - **Open bugs:** kept in their own file, `OPEN_BUGS.md` next to this one (in the tree:
   `tree/content/kit/OPEN_BUGS.md`), as a severity list. A bug that is fixed moves from there to "Fixed" above.
 - **Questions for the owner:** none open (the 6.0 report answers are archived in `dev/HISTORY.md`).

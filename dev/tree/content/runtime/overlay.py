@@ -9107,25 +9107,25 @@ class Overlay(object):
                           fill=mix(col, TEXT, 0.15) if not alert else TEXT, font=f_wy)
             wy = min(y + 8 * s, top + 70 * s)
             self._help(tx, wy - 8 * s, W - 12 * s, wy + 8 * s, "why")
-        y0 = top + isz + 12 * s
-        if H - y0 < 34 * s:
+        rule_y = top + isz + 12 * s
+        if H - rule_y < 34 * s:
             self._grip(W, H, s)
             return
         # the rule under the headline; while an agent works a light runs along it
-        _line(c, 12 * s, y0, W - 12 * s, y0, fill=LINE, width=max(1, s))
+        _line(c, 12 * s, rule_y, W - 12 * s, rule_y, fill=LINE, width=max(1, s))
         if moves and kind not in ("wait", "blocked"):
-            def sweep(cc, tt):
+            def sweep(cc, tt, ry=rule_y):
                 u = (tt * 0.42) % 1.0
                 span = (W - 24 * s)
                 head = 12 * s + span * ease(min(1.0, u * 1.3))
                 tail = 12 * s + span * ease(max(0.0, u * 1.3 - 0.35))
                 if head - tail > 2:
-                    _line(cc, tail, y0, head, y0, fill=mix(col, BG, 0.45), width=max(2, 2.4 * s),
+                    _line(cc, tail, ry, head, ry, fill=mix(col, BG, 0.45), width=max(2, 2.4 * s),
                                    capstyle="round")
                     mid = tail + (head - tail) * 0.6
-                    _line(cc, mid, y0, head, y0, fill=col, width=max(2, 2.4 * s), capstyle="round")
+                    _line(cc, mid, ry, head, ry, fill=col, width=max(2, 2.4 * s), capstyle="round")
             self.moving(c, sweep)
-        y = y0 + 6 * s
+        y = rule_y + 6 * s
         row_h = 17 * s
         # the editor's state, one row of chips
         if self.shown("status") and not past and not rp and self._status_row(12 * s, y, W - 24 * s, s, t):
@@ -9181,16 +9181,16 @@ class Overlay(object):
             for key in ("steps", "team", "files"):
                 if key not in boxes:
                     continue
-                x0, y0, x1, y1 = boxes[key]
-                bw, bh = max(1.0, x1 - x0), max(1.0, y1 - y0)
+                bx0, by0, bx1, by1 = boxes[key]
+                bw, bh = max(1.0, bx1 - bx0), max(1.0, by1 - by0)
                 if key == "steps":
-                    self._actions(x0, y0, x1, y1, s, t, v, now, col, past, plan_rows)
+                    self._actions(bx0, by0, bx1, by1, s, t, v, now, col, past, plan_rows)
                 elif key == "team":
-                    self._card(c, x0, y0, x1, y1, 8 * s)
-                    self._team(x0 + 8 * s, y0 + 5 * s, max(10 * s, bw - 16 * s), max(10 * s, bh - 10 * s), s, t, v)
+                    self._card(c, bx0, by0, bx1, by1, 8 * s)
+                    self._team(bx0 + 8 * s, by0 + 5 * s, max(10 * s, bw - 16 * s), max(10 * s, bh - 10 * s), s, t, v)
                 else:
-                    self._card(c, x0, y0, x1, y1, 8 * s)
-                    self._files(x0 + 8 * s, y0 + 5 * s, max(10 * s, bw - 16 * s), max(10 * s, bh - 10 * s), s, t, now)
+                    self._card(c, bx0, by0, bx1, by1, 8 * s)
+                    self._files(bx0 + 8 * s, by0 + 5 * s, max(10 * s, bw - 16 * s), max(10 * s, bh - 10 * s), s, t, now)
             if "steps" not in boxes:
                 self.bars.pop("steps", None)
             self._draw_splitters(splitters, s)
