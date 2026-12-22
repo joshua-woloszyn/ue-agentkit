@@ -469,24 +469,960 @@ ALLOWED_PREV_DIFF = ("AgentKit/setup/ue_agentkit_setup.cmd", "AgentKit/project.j
 #   ["file: replaced"]           the path stays and the content is another file altogether: its one other hunk is
 #                                every line of the new file (the old lines are not listed).
 # 7.0 (first shipped as 6.10, then 6.91): against 6.91, only the 6.91 -> 7.0 words in AgentKit/tools/uak_main.py.
-PREV_CHANGED_FOR = "10.47"
+PREV_CHANGED_FOR = "10.48"
 PREV_CHANGED = {
-    ".agents/hooks.json": [
+    ".agents/agents/uak-blueprint-engineer.md": [
         [
-            "          \"timeout\": 10",
-            "        }",
-            "+     ],",
-            "+     \"PreInvocation\": [",
-            "+       {",
-            "+         \"type\": \"command\",",
-            "+         \"command\": \"d=\\\"$PWD\\\"; while [ ! -f \\\"$d/AgentKit/tools/uak\\\" ] && [ \\\"$d\\\" != \\\"${d%/*}\\\" ]; do d=\\\"${d%/*}\\\"; done; sh \\\"$d/AgentKit/tools/uak\\\" hook prompt --agent antigravity\",",
-            "+         \"timeout\": 10",
-            "+       }",
-            "      ]",
-            "    }"
+            "  ---",
+            "  name: uak-blueprint-engineer",
+            "- description: Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.",
+            "+ description: Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.",
+            "  model: inherit",
+            "  subagent: true",
+            "  mainAgent: false",
+            "+ inheritMcp: true",
+            "  tools: [read_file, write_file, edit_file, run_command, manage_task]",
+            "  ---",
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  2. Editor not running: launch it with `AgentKit/tools/uak editor` (respect agent-safety) and retry. Never fall back to editing files.",
+            "  3. Inspect before changing:",
+            "-    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`;",
+            "-    read the parent C++ class if there is one.",
+            "+    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`, plus `ue_graph_list` / `ue_graph_nodes` / `ue_graph_export` for graph logic;",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through editor Python inside a transaction (`with unreal.ScopedEditorTransaction(\"AgentKit: <what>\"):`), for example:",
+            "     - `bp = unreal.EditorAssetLibrary.load_asset(path)`"
+        ],
+        [
+            "  ",
+            "  ## Hand back to the Director",
+            "+ - For read-only inspect/audit briefs: assets inspected (full `/Game/...` path) and findings (confirm no assets were modified).",
+            "  - Assets changed (full `/Game/...` path + what changed: defaults, components, variables, functions), and C++ files if any.",
+            "  - How verified: compile result, saved status, tests run and results."
+        ],
+        [
+            "  ---",
+            "  name: uak-blueprint-engineer",
+            "- description: Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.",
+            "+ description: Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.",
+            "  model: inherit",
+            "  subagent: true",
+            "  mainAgent: false",
+            "+ inheritMcp: true",
+            "  tools: [read_file, write_file, edit_file, run_command, manage_task]",
+            "  ---",
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  3. Inspect before changing:",
+            "     `AssetTools` `find_assets` (`name`, `asset_type`), `ObjectTools` `get_properties`, `BlueprintTools` `list_variables` / `list_functions`;",
+            "-    read the parent C++ class if there is one.",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through EditorToolset's tools (`describe_toolset` gives exact names and arguments), for example:",
+            "     - class defaults: `ObjectTools` `set_properties` on the Blueprint (`values` as JSON, e.g. `{\"MaxHealth\": 150.0}`), then `get_properties` to confirm;"
         ]
     ],
-    "AgentKit/tools/uak_main.py": [["file: copy of content/runtime/uak.py"]],
+    ".agents/agents/uak-build-tools-engineer.md": [
+        [
+            "  subagent: true",
+            "  mainAgent: false",
+            "+ inheritMcp: true",
+            "  tools: [read_file, write_file, edit_file, run_command, manage_task]",
+            "  ---"
+        ]
+    ],
+    ".agents/agents/uak-code-reviewer.md": [
+        [
+            "  subagent: true",
+            "  mainAgent: false",
+            "+ inheritMcp: false",
+            "  tools: [read_file, run_command]",
+            "- inheritMcp: false",
+            "  ---",
+            "  "
+        ]
+    ],
+    ".agents/agents/uak-gameplay-engineer.md": [
+        [
+            "  subagent: true",
+            "  mainAgent: false",
+            "+ inheritMcp: true",
+            "  tools: [read_file, write_file, edit_file, run_command, manage_task]",
+            "  ---"
+        ]
+    ],
+    ".agents/agents/uak-housekeeper.md": [
+        [
+            "  subagent: true",
+            "  mainAgent: false",
+            "+ inheritMcp: false",
+            "  tools: [read_file, write_file, edit_file, run_command, manage_task]",
+            "  ---"
+        ]
+    ],
+    ".agents/agents/uak-kit-doctor.md": [
+        [
+            "  subagent: true",
+            "  mainAgent: false",
+            "+ inheritMcp: false",
+            "  tools: [read_file, run_command]",
+            "- inheritMcp: false",
+            "  ---",
+            "  "
+        ]
+    ],
+    ".agents/agents/uak-network-engineer.md": [
+        [
+            "  subagent: true",
+            "  mainAgent: false",
+            "+ inheritMcp: true",
+            "  tools: [read_file, write_file, edit_file, run_command, manage_task]",
+            "  ---"
+        ]
+    ],
+    ".agents/agents/uak-qa-engineer.md": [
+        [
+            "  subagent: true",
+            "  mainAgent: false",
+            "+ inheritMcp: true",
+            "  tools: [read_file, write_file, edit_file, run_command, manage_task]",
+            "  ---"
+        ]
+    ],
+    ".agents/agents/uak-systems-engineer.md": [
+        [
+            "  subagent: true",
+            "  mainAgent: false",
+            "+ inheritMcp: true",
+            "  tools: [read_file, write_file, edit_file, run_command, manage_task]",
+            "  ---"
+        ]
+    ],
+    ".agents/agents/uak-ui-engineer.md": [
+        [
+            "  subagent: true",
+            "  mainAgent: false",
+            "+ inheritMcp: true",
+            "  tools: [read_file, write_file, edit_file, run_command, manage_task]",
+            "  ---"
+        ]
+    ],
+    ".augment/agents/uak-blueprint-engineer.md": [
+        [
+            "  ---",
+            "  name: uak-blueprint-engineer",
+            "- description: Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.",
+            "+ description: Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.",
+            "  ---",
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  2. Editor not running: launch it with `AgentKit/tools/uak editor` (respect agent-safety) and retry. Never fall back to editing files.",
+            "  3. Inspect before changing:",
+            "-    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`;",
+            "-    read the parent C++ class if there is one.",
+            "+    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`, plus `ue_graph_list` / `ue_graph_nodes` / `ue_graph_export` for graph logic;",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through editor Python inside a transaction (`with unreal.ScopedEditorTransaction(\"AgentKit: <what>\"):`), for example:",
+            "     - `bp = unreal.EditorAssetLibrary.load_asset(path)`"
+        ],
+        [
+            "  ",
+            "  ## Hand back to the Director",
+            "+ - For read-only inspect/audit briefs: assets inspected (full `/Game/...` path) and findings (confirm no assets were modified).",
+            "  - Assets changed (full `/Game/...` path + what changed: defaults, components, variables, functions), and C++ files if any.",
+            "  - How verified: compile result, saved status, tests run and results."
+        ],
+        [
+            "  ---",
+            "  name: uak-blueprint-engineer",
+            "- description: Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.",
+            "+ description: Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.",
+            "  ---",
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  3. Inspect before changing:",
+            "     `AssetTools` `find_assets` (`name`, `asset_type`), `ObjectTools` `get_properties`, `BlueprintTools` `list_variables` / `list_functions`;",
+            "-    read the parent C++ class if there is one.",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through EditorToolset's tools (`describe_toolset` gives exact names and arguments), for example:",
+            "     - class defaults: `ObjectTools` `set_properties` on the Blueprint (`values` as JSON, e.g. `{\"MaxHealth\": 150.0}`), then `get_properties` to confirm;"
+        ]
+    ],
+    ".claude/agents/uak-blueprint-engineer.md": [
+        [
+            "  ---",
+            "  name: uak-blueprint-engineer",
+            "- description: Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.",
+            "+ description: Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.",
+            "  skills: [uak-editor, uak-asset-audit, uak-test, uak-logs, uak-graph-explain, uak-graph-text, uak-impact]",
+            "  disallowedTools: Agent, Task"
+        ],
+        [
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  2. Editor not running: launch it with `AgentKit/tools/uak editor` (respect agent-safety) and retry. Never fall back to editing files.",
+            "  3. Inspect before changing:",
+            "-    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`;",
+            "-    read the parent C++ class if there is one.",
+            "+    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`, plus `ue_graph_list` / `ue_graph_nodes` / `ue_graph_export` for graph logic;",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through editor Python inside a transaction (`with unreal.ScopedEditorTransaction(\"AgentKit: <what>\"):`), for example:",
+            "     - `bp = unreal.EditorAssetLibrary.load_asset(path)`"
+        ],
+        [
+            "  ",
+            "  ## Hand back to the Director",
+            "+ - For read-only inspect/audit briefs: assets inspected (full `/Game/...` path) and findings (confirm no assets were modified).",
+            "  - Assets changed (full `/Game/...` path + what changed: defaults, components, variables, functions), and C++ files if any.",
+            "  - How verified: compile result, saved status, tests run and results."
+        ],
+        [
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  3. Inspect before changing:",
+            "     `AssetTools` `find_assets` (`name`, `asset_type`), `ObjectTools` `get_properties`, `BlueprintTools` `list_variables` / `list_functions`;",
+            "-    read the parent C++ class if there is one.",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through EditorToolset's tools (`describe_toolset` gives exact names and arguments), for example:",
+            "     - class defaults: `ObjectTools` `set_properties` on the Blueprint (`values` as JSON, e.g. `{\"MaxHealth\": 150.0}`), then `get_properties` to confirm;"
+        ]
+    ],
+    ".codex/agents/uak-blueprint-engineer.toml": [
+        [
+            "  name = \"uak-blueprint-engineer\"",
+            "- description = \"Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.\"",
+            "+ description = \"Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.\"",
+            "  developer_instructions = '''",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  2. Editor not running: launch it with `AgentKit/tools/uak editor` (respect agent-safety) and retry. Never fall back to editing files.",
+            "  3. Inspect before changing:",
+            "-    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`;",
+            "-    read the parent C++ class if there is one.",
+            "+    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`, plus `ue_graph_list` / `ue_graph_nodes` / `ue_graph_export` for graph logic;",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through editor Python inside a transaction (`with unreal.ScopedEditorTransaction(\"AgentKit: <what>\"):`), for example:",
+            "     - `bp = unreal.EditorAssetLibrary.load_asset(path)`"
+        ],
+        [
+            "  ",
+            "  ## Hand back to the Director",
+            "+ - For read-only inspect/audit briefs: assets inspected (full `/Game/...` path) and findings (confirm no assets were modified).",
+            "  - Assets changed (full `/Game/...` path + what changed: defaults, components, variables, functions), and C++ files if any.",
+            "  - How verified: compile result, saved status, tests run and results."
+        ],
+        [
+            "  name = \"uak-blueprint-engineer\"",
+            "- description = \"Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.\"",
+            "+ description = \"Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.\"",
+            "  developer_instructions = '''",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  3. Inspect before changing:",
+            "     `AssetTools` `find_assets` (`name`, `asset_type`), `ObjectTools` `get_properties`, `BlueprintTools` `list_variables` / `list_functions`;",
+            "-    read the parent C++ class if there is one.",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through EditorToolset's tools (`describe_toolset` gives exact names and arguments), for example:",
+            "     - class defaults: `ObjectTools` `set_properties` on the Blueprint (`values` as JSON, e.g. `{\"MaxHealth\": 150.0}`), then `get_properties` to confirm;"
+        ]
+    ],
+    ".cursor/agents/uak-blueprint-engineer.md": [
+        [
+            "  ---",
+            "  name: uak-blueprint-engineer",
+            "- description: Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.",
+            "+ description: Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.",
+            "  model: inherit",
+            "  ---",
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  2. Editor not running: launch it with `AgentKit/tools/uak editor` (respect agent-safety) and retry. Never fall back to editing files.",
+            "  3. Inspect before changing:",
+            "-    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`;",
+            "-    read the parent C++ class if there is one.",
+            "+    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`, plus `ue_graph_list` / `ue_graph_nodes` / `ue_graph_export` for graph logic;",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through editor Python inside a transaction (`with unreal.ScopedEditorTransaction(\"AgentKit: <what>\"):`), for example:",
+            "     - `bp = unreal.EditorAssetLibrary.load_asset(path)`"
+        ],
+        [
+            "  ",
+            "  ## Hand back to the Director",
+            "+ - For read-only inspect/audit briefs: assets inspected (full `/Game/...` path) and findings (confirm no assets were modified).",
+            "  - Assets changed (full `/Game/...` path + what changed: defaults, components, variables, functions), and C++ files if any.",
+            "  - How verified: compile result, saved status, tests run and results."
+        ],
+        [
+            "  ---",
+            "  name: uak-blueprint-engineer",
+            "- description: Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.",
+            "+ description: Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.",
+            "  model: inherit",
+            "  ---",
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  3. Inspect before changing:",
+            "     `AssetTools` `find_assets` (`name`, `asset_type`), `ObjectTools` `get_properties`, `BlueprintTools` `list_variables` / `list_functions`;",
+            "-    read the parent C++ class if there is one.",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through EditorToolset's tools (`describe_toolset` gives exact names and arguments), for example:",
+            "     - class defaults: `ObjectTools` `set_properties` on the Blueprint (`values` as JSON, e.g. `{\"MaxHealth\": 150.0}`), then `get_properties` to confirm;"
+        ]
+    ],
+    ".devin/agents/uak-blueprint-engineer.md": [
+        [
+            "  ---",
+            "  name: uak-blueprint-engineer",
+            "- description: Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.",
+            "+ description: Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.",
+            "  ---",
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  2. Editor not running: launch it with `AgentKit/tools/uak editor` (respect agent-safety) and retry. Never fall back to editing files.",
+            "  3. Inspect before changing:",
+            "-    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`;",
+            "-    read the parent C++ class if there is one.",
+            "+    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`, plus `ue_graph_list` / `ue_graph_nodes` / `ue_graph_export` for graph logic;",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through editor Python inside a transaction (`with unreal.ScopedEditorTransaction(\"AgentKit: <what>\"):`), for example:",
+            "     - `bp = unreal.EditorAssetLibrary.load_asset(path)`"
+        ],
+        [
+            "  ",
+            "  ## Hand back to the Director",
+            "+ - For read-only inspect/audit briefs: assets inspected (full `/Game/...` path) and findings (confirm no assets were modified).",
+            "  - Assets changed (full `/Game/...` path + what changed: defaults, components, variables, functions), and C++ files if any.",
+            "  - How verified: compile result, saved status, tests run and results."
+        ],
+        [
+            "  ---",
+            "  name: uak-blueprint-engineer",
+            "- description: Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.",
+            "+ description: Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.",
+            "  ---",
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  3. Inspect before changing:",
+            "     `AssetTools` `find_assets` (`name`, `asset_type`), `ObjectTools` `get_properties`, `BlueprintTools` `list_variables` / `list_functions`;",
+            "-    read the parent C++ class if there is one.",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through EditorToolset's tools (`describe_toolset` gives exact names and arguments), for example:",
+            "     - class defaults: `ObjectTools` `set_properties` on the Blueprint (`values` as JSON, e.g. `{\"MaxHealth\": 150.0}`), then `get_properties` to confirm;"
+        ]
+    ],
+    ".factory/droids/uak-blueprint-engineer.md": [
+        [
+            "  ---",
+            "  name: uak-blueprint-engineer",
+            "- description: Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.",
+            "+ description: Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.",
+            "  model: inherit",
+            "  ---",
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  2. Editor not running: launch it with `AgentKit/tools/uak editor` (respect agent-safety) and retry. Never fall back to editing files.",
+            "  3. Inspect before changing:",
+            "-    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`;",
+            "-    read the parent C++ class if there is one.",
+            "+    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`, plus `ue_graph_list` / `ue_graph_nodes` / `ue_graph_export` for graph logic;",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through editor Python inside a transaction (`with unreal.ScopedEditorTransaction(\"AgentKit: <what>\"):`), for example:",
+            "     - `bp = unreal.EditorAssetLibrary.load_asset(path)`"
+        ],
+        [
+            "  ",
+            "  ## Hand back to the Director",
+            "+ - For read-only inspect/audit briefs: assets inspected (full `/Game/...` path) and findings (confirm no assets were modified).",
+            "  - Assets changed (full `/Game/...` path + what changed: defaults, components, variables, functions), and C++ files if any.",
+            "  - How verified: compile result, saved status, tests run and results."
+        ],
+        [
+            "  ---",
+            "  name: uak-blueprint-engineer",
+            "- description: Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.",
+            "+ description: Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.",
+            "  model: inherit",
+            "  ---",
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  3. Inspect before changing:",
+            "     `AssetTools` `find_assets` (`name`, `asset_type`), `ObjectTools` `get_properties`, `BlueprintTools` `list_variables` / `list_functions`;",
+            "-    read the parent C++ class if there is one.",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through EditorToolset's tools (`describe_toolset` gives exact names and arguments), for example:",
+            "     - class defaults: `ObjectTools` `set_properties` on the Blueprint (`values` as JSON, e.g. `{\"MaxHealth\": 150.0}`), then `get_properties` to confirm;"
+        ]
+    ],
+    ".gemini/agents/uak-blueprint-engineer.md": [
+        [
+            "  ---",
+            "  name: uak-blueprint-engineer",
+            "- description: Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.",
+            "+ description: Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.",
+            "  timeout_mins: 120",
+            "  max_turns: 100"
+        ],
+        [
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  2. Editor not running: launch it with `AgentKit/tools/uak editor` (respect agent-safety) and retry. Never fall back to editing files.",
+            "  3. Inspect before changing:",
+            "-    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`;",
+            "-    read the parent C++ class if there is one.",
+            "+    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`, plus `ue_graph_list` / `ue_graph_nodes` / `ue_graph_export` for graph logic;",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through editor Python inside a transaction (`with unreal.ScopedEditorTransaction(\"AgentKit: <what>\"):`), for example:",
+            "     - `bp = unreal.EditorAssetLibrary.load_asset(path)`"
+        ],
+        [
+            "  ",
+            "  ## Hand back to the Director",
+            "+ - For read-only inspect/audit briefs: assets inspected (full `/Game/...` path) and findings (confirm no assets were modified).",
+            "  - Assets changed (full `/Game/...` path + what changed: defaults, components, variables, functions), and C++ files if any.",
+            "  - How verified: compile result, saved status, tests run and results."
+        ],
+        [
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  3. Inspect before changing:",
+            "     `AssetTools` `find_assets` (`name`, `asset_type`), `ObjectTools` `get_properties`, `BlueprintTools` `list_variables` / `list_functions`;",
+            "-    read the parent C++ class if there is one.",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through EditorToolset's tools (`describe_toolset` gives exact names and arguments), for example:",
+            "     - class defaults: `ObjectTools` `set_properties` on the Blueprint (`values` as JSON, e.g. `{\"MaxHealth\": 150.0}`), then `get_properties` to confirm;"
+        ]
+    ],
+    ".github/agents/uak-blueprint-engineer.agent.md": [
+        [
+            "  ---",
+            "  name: uak-blueprint-engineer",
+            "- description: Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.",
+            "+ description: Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.",
+            "  agents: []",
+            "  include-custom-instructions: true"
+        ],
+        [
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  2. Editor not running: launch it with `AgentKit/tools/uak editor` (respect agent-safety) and retry. Never fall back to editing files.",
+            "  3. Inspect before changing:",
+            "-    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`;",
+            "-    read the parent C++ class if there is one.",
+            "+    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`, plus `ue_graph_list` / `ue_graph_nodes` / `ue_graph_export` for graph logic;",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through editor Python inside a transaction (`with unreal.ScopedEditorTransaction(\"AgentKit: <what>\"):`), for example:",
+            "     - `bp = unreal.EditorAssetLibrary.load_asset(path)`"
+        ],
+        [
+            "  ",
+            "  ## Hand back to the Director",
+            "+ - For read-only inspect/audit briefs: assets inspected (full `/Game/...` path) and findings (confirm no assets were modified).",
+            "  - Assets changed (full `/Game/...` path + what changed: defaults, components, variables, functions), and C++ files if any.",
+            "  - How verified: compile result, saved status, tests run and results."
+        ],
+        [
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  3. Inspect before changing:",
+            "     `AssetTools` `find_assets` (`name`, `asset_type`), `ObjectTools` `get_properties`, `BlueprintTools` `list_variables` / `list_functions`;",
+            "-    read the parent C++ class if there is one.",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through EditorToolset's tools (`describe_toolset` gives exact names and arguments), for example:",
+            "     - class defaults: `ObjectTools` `set_properties` on the Blueprint (`values` as JSON, e.g. `{\"MaxHealth\": 150.0}`), then `get_properties` to confirm;"
+        ]
+    ],
+    ".github/agents/uak-director.agent.md": [
+        [
+            "  - When the kit itself misbehaves (a rule was ignored, a specialist is missing or edits what it should not, the editor link, hooks or version control fail), brief `kit-doctor` for a read-only diagnosis instead of guessing.",
+            "  - When the human asks to clean up or tidy the notes, memory or scratch files, follow the `uak-cleanup` skill: you ask the human what and how, `housekeeper` cleans.",
+            "+ - When delegating Blueprint inspection or auditing (instead of reading a quick answer yourself), brief `blueprint-engineer` rather than defining a new ad-hoc inspector subagent.",
+            "  ",
+            "  ## Spawning extra (ad-hoc) agents"
+        ],
+        [
+            "  | Specialist | Delegate when | Mode |",
+            "  |---|---|---|",
+            "- | `blueprint-engineer` | Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary. | edits |",
+            "+ | `blueprint-engineer` | Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary. | edits |",
+            "  | `build-tools-engineer` | Use for build and pipeline work: UBT/UAT failures, packaging and cooking, CI scripts, commandlets, editor utility widgets/blueprints and Python editor scripting or automation. | edits |",
+            "  | `code-reviewer` | Use for an independent read-only review of a change set before the final gate: Epic coding standard, GC safety, Blueprint hygiene, threading, replication safety, performance smells and engine-version correctness. | read-only |"
+        ]
+    ],
+    ".junie/agents/uak-blueprint-engineer.md": [
+        [
+            "  ---",
+            "  name: uak-blueprint-engineer",
+            "- description: Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.",
+            "+ description: Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.",
+            "  ---",
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  2. Editor not running: launch it with `AgentKit/tools/uak editor` (respect agent-safety) and retry. Never fall back to editing files.",
+            "  3. Inspect before changing:",
+            "-    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`;",
+            "-    read the parent C++ class if there is one.",
+            "+    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`, plus `ue_graph_list` / `ue_graph_nodes` / `ue_graph_export` for graph logic;",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through editor Python inside a transaction (`with unreal.ScopedEditorTransaction(\"AgentKit: <what>\"):`), for example:",
+            "     - `bp = unreal.EditorAssetLibrary.load_asset(path)`"
+        ],
+        [
+            "  ",
+            "  ## Hand back to the Director",
+            "+ - For read-only inspect/audit briefs: assets inspected (full `/Game/...` path) and findings (confirm no assets were modified).",
+            "  - Assets changed (full `/Game/...` path + what changed: defaults, components, variables, functions), and C++ files if any.",
+            "  - How verified: compile result, saved status, tests run and results."
+        ],
+        [
+            "  ---",
+            "  name: uak-blueprint-engineer",
+            "- description: Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.",
+            "+ description: Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.",
+            "  ---",
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  3. Inspect before changing:",
+            "     `AssetTools` `find_assets` (`name`, `asset_type`), `ObjectTools` `get_properties`, `BlueprintTools` `list_variables` / `list_functions`;",
+            "-    read the parent C++ class if there is one.",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through EditorToolset's tools (`describe_toolset` gives exact names and arguments), for example:",
+            "     - class defaults: `ObjectTools` `set_properties` on the Blueprint (`values` as JSON, e.g. `{\"MaxHealth\": 150.0}`), then `get_properties` to confirm;"
+        ]
+    ],
+    ".kilo/agents/uak-blueprint-engineer.md": [
+        [
+            "  ---",
+            "- description: Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.",
+            "+ description: Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.",
+            "  mode: subagent",
+            "  permission: {task: deny}"
+        ],
+        [
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  2. Editor not running: launch it with `AgentKit/tools/uak editor` (respect agent-safety) and retry. Never fall back to editing files.",
+            "  3. Inspect before changing:",
+            "-    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`;",
+            "-    read the parent C++ class if there is one.",
+            "+    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`, plus `ue_graph_list` / `ue_graph_nodes` / `ue_graph_export` for graph logic;",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through editor Python inside a transaction (`with unreal.ScopedEditorTransaction(\"AgentKit: <what>\"):`), for example:",
+            "     - `bp = unreal.EditorAssetLibrary.load_asset(path)`"
+        ],
+        [
+            "  ",
+            "  ## Hand back to the Director",
+            "+ - For read-only inspect/audit briefs: assets inspected (full `/Game/...` path) and findings (confirm no assets were modified).",
+            "  - Assets changed (full `/Game/...` path + what changed: defaults, components, variables, functions), and C++ files if any.",
+            "  - How verified: compile result, saved status, tests run and results."
+        ],
+        [
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  3. Inspect before changing:",
+            "     `AssetTools` `find_assets` (`name`, `asset_type`), `ObjectTools` `get_properties`, `BlueprintTools` `list_variables` / `list_functions`;",
+            "-    read the parent C++ class if there is one.",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through EditorToolset's tools (`describe_toolset` gives exact names and arguments), for example:",
+            "     - class defaults: `ObjectTools` `set_properties` on the Blueprint (`values` as JSON, e.g. `{\"MaxHealth\": 150.0}`), then `get_properties` to confirm;"
+        ]
+    ],
+    ".kilo/agents/uak-director.md": [
+        [
+            "  - When the kit itself misbehaves (a rule was ignored, a specialist is missing or edits what it should not, the editor link, hooks or version control fail), brief `kit-doctor` for a read-only diagnosis instead of guessing.",
+            "  - When the human asks to clean up or tidy the notes, memory or scratch files, follow the `uak-cleanup` skill: you ask the human what and how, `housekeeper` cleans.",
+            "+ - When delegating Blueprint inspection or auditing (instead of reading a quick answer yourself), brief `blueprint-engineer` rather than defining a new ad-hoc inspector subagent.",
+            "  ",
+            "  ## Spawning extra (ad-hoc) agents"
+        ],
+        [
+            "  | Specialist | Delegate when | Mode |",
+            "  |---|---|---|",
+            "- | `blueprint-engineer` | Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary. | edits |",
+            "+ | `blueprint-engineer` | Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary. | edits |",
+            "  | `build-tools-engineer` | Use for build and pipeline work: UBT/UAT failures, packaging and cooking, CI scripts, commandlets, editor utility widgets/blueprints and Python editor scripting or automation. | edits |",
+            "  | `code-reviewer` | Use for an independent read-only review of a change set before the final gate: Epic coding standard, GC safety, Blueprint hygiene, threading, replication safety, performance smells and engine-version correctness. | read-only |"
+        ]
+    ],
+    ".kiro/agents/uak-blueprint-engineer.md": [
+        [
+            "  ---",
+            "  name: uak-blueprint-engineer",
+            "- description: Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.",
+            "+ description: Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.",
+            "  tools: [\"*\"]",
+            "  excludedTools: [subagent]"
+        ],
+        [
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  2. Editor not running: launch it with `AgentKit/tools/uak editor` (respect agent-safety) and retry. Never fall back to editing files.",
+            "  3. Inspect before changing:",
+            "-    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`;",
+            "-    read the parent C++ class if there is one.",
+            "+    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`, plus `ue_graph_list` / `ue_graph_nodes` / `ue_graph_export` for graph logic;",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through editor Python inside a transaction (`with unreal.ScopedEditorTransaction(\"AgentKit: <what>\"):`), for example:",
+            "     - `bp = unreal.EditorAssetLibrary.load_asset(path)`"
+        ],
+        [
+            "  ",
+            "  ## Hand back to the Director",
+            "+ - For read-only inspect/audit briefs: assets inspected (full `/Game/...` path) and findings (confirm no assets were modified).",
+            "  - Assets changed (full `/Game/...` path + what changed: defaults, components, variables, functions), and C++ files if any.",
+            "  - How verified: compile result, saved status, tests run and results."
+        ],
+        [
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  3. Inspect before changing:",
+            "     `AssetTools` `find_assets` (`name`, `asset_type`), `ObjectTools` `get_properties`, `BlueprintTools` `list_variables` / `list_functions`;",
+            "-    read the parent C++ class if there is one.",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through EditorToolset's tools (`describe_toolset` gives exact names and arguments), for example:",
+            "     - class defaults: `ObjectTools` `set_properties` on the Blueprint (`values` as JSON, e.g. `{\"MaxHealth\": 150.0}`), then `get_properties` to confirm;"
+        ]
+    ],
+    ".opencode/agents/uak-blueprint-engineer.md": [
+        [
+            "  ---",
+            "- description: Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.",
+            "+ description: Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.",
+            "  mode: subagent",
+            "  permission: {task: deny}"
+        ],
+        [
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  2. Editor not running: launch it with `AgentKit/tools/uak editor` (respect agent-safety) and retry. Never fall back to editing files.",
+            "  3. Inspect before changing:",
+            "-    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`;",
+            "-    read the parent C++ class if there is one.",
+            "+    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`, plus `ue_graph_list` / `ue_graph_nodes` / `ue_graph_export` for graph logic;",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through editor Python inside a transaction (`with unreal.ScopedEditorTransaction(\"AgentKit: <what>\"):`), for example:",
+            "     - `bp = unreal.EditorAssetLibrary.load_asset(path)`"
+        ],
+        [
+            "  ",
+            "  ## Hand back to the Director",
+            "+ - For read-only inspect/audit briefs: assets inspected (full `/Game/...` path) and findings (confirm no assets were modified).",
+            "  - Assets changed (full `/Game/...` path + what changed: defaults, components, variables, functions), and C++ files if any.",
+            "  - How verified: compile result, saved status, tests run and results."
+        ],
+        [
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  3. Inspect before changing:",
+            "     `AssetTools` `find_assets` (`name`, `asset_type`), `ObjectTools` `get_properties`, `BlueprintTools` `list_variables` / `list_functions`;",
+            "-    read the parent C++ class if there is one.",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through EditorToolset's tools (`describe_toolset` gives exact names and arguments), for example:",
+            "     - class defaults: `ObjectTools` `set_properties` on the Blueprint (`values` as JSON, e.g. `{\"MaxHealth\": 150.0}`), then `get_properties` to confirm;"
+        ]
+    ],
+    ".opencode/agents/uak-director.md": [
+        [
+            "  - When the kit itself misbehaves (a rule was ignored, a specialist is missing or edits what it should not, the editor link, hooks or version control fail), brief `kit-doctor` for a read-only diagnosis instead of guessing.",
+            "  - When the human asks to clean up or tidy the notes, memory or scratch files, follow the `uak-cleanup` skill: you ask the human what and how, `housekeeper` cleans.",
+            "+ - When delegating Blueprint inspection or auditing (instead of reading a quick answer yourself), brief `blueprint-engineer` rather than defining a new ad-hoc inspector subagent.",
+            "  ",
+            "  ## Spawning extra (ad-hoc) agents"
+        ],
+        [
+            "  | Specialist | Delegate when | Mode |",
+            "  |---|---|---|",
+            "- | `blueprint-engineer` | Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary. | edits |",
+            "+ | `blueprint-engineer` | Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary. | edits |",
+            "  | `build-tools-engineer` | Use for build and pipeline work: UBT/UAT failures, packaging and cooking, CI scripts, commandlets, editor utility widgets/blueprints and Python editor scripting or automation. | edits |",
+            "  | `code-reviewer` | Use for an independent read-only review of a change set before the final gate: Epic coding standard, GC safety, Blueprint hygiene, threading, replication safety, performance smells and engine-version correctness. | read-only |"
+        ]
+    ],
+    ".qwen/agents/uak-blueprint-engineer.md": [
+        [
+            "  ---",
+            "  name: uak-blueprint-engineer",
+            "- description: Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.",
+            "+ description: Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.",
+            "  ---",
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  2. Editor not running: launch it with `AgentKit/tools/uak editor` (respect agent-safety) and retry. Never fall back to editing files.",
+            "  3. Inspect before changing:",
+            "-    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`;",
+            "-    read the parent C++ class if there is one.",
+            "+    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`, plus `ue_graph_list` / `ue_graph_nodes` / `ue_graph_export` for graph logic;",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through editor Python inside a transaction (`with unreal.ScopedEditorTransaction(\"AgentKit: <what>\"):`), for example:",
+            "     - `bp = unreal.EditorAssetLibrary.load_asset(path)`"
+        ],
+        [
+            "  ",
+            "  ## Hand back to the Director",
+            "+ - For read-only inspect/audit briefs: assets inspected (full `/Game/...` path) and findings (confirm no assets were modified).",
+            "  - Assets changed (full `/Game/...` path + what changed: defaults, components, variables, functions), and C++ files if any.",
+            "  - How verified: compile result, saved status, tests run and results."
+        ],
+        [
+            "  ---",
+            "  name: uak-blueprint-engineer",
+            "- description: Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.",
+            "+ description: Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.",
+            "  ---",
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  3. Inspect before changing:",
+            "     `AssetTools` `find_assets` (`name`, `asset_type`), `ObjectTools` `get_properties`, `BlueprintTools` `list_variables` / `list_functions`;",
+            "-    read the parent C++ class if there is one.",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through EditorToolset's tools (`describe_toolset` gives exact names and arguments), for example:",
+            "     - class defaults: `ObjectTools` `set_properties` on the Blueprint (`values` as JSON, e.g. `{\"MaxHealth\": 150.0}`), then `get_properties` to confirm;"
+        ]
+    ],
+    "AGENTS.md": [
+        [
+            "  **Delegation is flexible:** the Director may do small single-domain work itself (first read that area's `AgentKit/custom/notes/<role>.md`) and must say so in its report; multi-area work goes to specialists.",
+            "  Specialists are subagents named `uak-<role>`. If your tool cannot run subagents, adopt a specialist from its playbook, `AgentKit/roles/<role>.md`, then return to the Director role.",
+            "- - `uak-blueprint-engineer`: Use to create or change Blueprint assets through the live editor link, and to design the Blueprint/C++ boundary",
+            "+ - `uak-blueprint-engineer`: Use to inspect, audit, create or edit Blueprint assets via the live editor link and design the BP/C++ boundary",
+            "  - `uak-build-tools-engineer`: Use for build and pipeline work",
+            "  - `uak-code-reviewer`: Use for an independent read-only review of a change set before the final gate"
+        ]
+    ],
+    "AgentKit/roles/blueprint-engineer.md": [
+        [
+            "  # Blueprint Engineer (`uak-blueprint-engineer`)",
+            "  ",
+            "- > Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.",
+            "+ > Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.",
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.7 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  2. Editor not running: launch it with `AgentKit/tools/uak editor` (respect agent-safety) and retry. Never fall back to editing files.",
+            "  3. Inspect before changing:",
+            "-    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`;",
+            "-    read the parent C++ class if there is one.",
+            "+    `ue_find_assets` (`class_name=\"Blueprint\"`, `name_contains`) and `ue_asset_info`, plus `ue_graph_list` / `ue_graph_nodes` / `ue_graph_export` for graph logic;",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through editor Python inside a transaction (`with unreal.ScopedEditorTransaction(\"AgentKit: <what>\"):`), for example:",
+            "     - `bp = unreal.EditorAssetLibrary.load_asset(path)`"
+        ],
+        [
+            "  ",
+            "  ## Hand back to the Director",
+            "+ - For read-only inspect/audit briefs: assets inspected (full `/Game/...` path) and findings (confirm no assets were modified).",
+            "  - Assets changed (full `/Game/...` path + what changed: defaults, components, variables, functions), and C++ files if any.",
+            "  - How verified: compile result, saved status, tests run and results."
+        ],
+        [
+            "  # Blueprint Engineer (`uak-blueprint-engineer`)",
+            "  ",
+            "- > Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary.",
+            "+ > Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary.",
+            "  ",
+            "  ## Mission",
+            "- Author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "+ Inspect, audit, author and maintain MyGame's Blueprints on UE 5.8 exclusively through the editor link (`unreal-mcp`), and keep the Blueprint/C++ boundary clean: C++ for systems and heavy logic, Blueprints for content wiring, tuning and presentation.",
+            "  ",
+            "  You are a specialist. Do not delegate to other agents; if work falls outside your scope, say so in your hand-back."
+        ],
+        [
+            "  3. Inspect before changing:",
+            "     `AssetTools` `find_assets` (`name`, `asset_type`), `ObjectTools` `get_properties`, `BlueprintTools` `list_variables` / `list_functions`;",
+            "-    read the parent C++ class if there is one.",
+            "+    read the parent C++ class if there is one. For a read-only inspect or audit brief, stop after Step 3 and report your findings; do not edit, compile or save any asset.",
+            "  4. Change through EditorToolset's tools (`describe_toolset` gives exact names and arguments), for example:",
+            "     - class defaults: `ObjectTools` `set_properties` on the Blueprint (`values` as JSON, e.g. `{\"MaxHealth\": 150.0}`), then `get_properties` to confirm;"
+        ]
+    ],
+    "AgentKit/roles/director.md": [
+        [
+            "  - When the kit itself misbehaves (a rule was ignored, a specialist is missing or edits what it should not, the editor link, hooks or version control fail), brief `kit-doctor` for a read-only diagnosis instead of guessing.",
+            "  - When the human asks to clean up or tidy the notes, memory or scratch files, follow the `uak-cleanup` skill: you ask the human what and how, `housekeeper` cleans.",
+            "+ - When delegating Blueprint inspection or auditing (instead of reading a quick answer yourself), brief `blueprint-engineer` rather than defining a new ad-hoc inspector subagent.",
+            "  ",
+            "  ## Spawning extra (ad-hoc) agents"
+        ],
+        [
+            "  | Specialist | Delegate when | Mode |",
+            "  |---|---|---|",
+            "- | `blueprint-engineer` | Use to create or change Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) through the live editor link, and to design the Blueprint/C++ boundary. | edits |",
+            "+ | `blueprint-engineer` | Use to inspect, audit, create or edit Blueprint assets (classes, defaults, components, variables, data-only BPs, widgets wiring) via the live editor link and design the BP/C++ boundary. | edits |",
+            "  | `build-tools-engineer` | Use for build and pipeline work: UBT/UAT failures, packaging and cooking, CI scripts, commandlets, editor utility widgets/blueprints and Python editor scripting or automation. | edits |",
+            "  | `code-reviewer` | Use for an independent read-only review of a change set before the final gate: Epic coding standard, GC safety, Blueprint hygiene, threading, replication safety, performance smells and engine-version correctness. | read-only |"
+        ]
+    ]
 }
 PREV_P4_NEW = []
 PREV_P4_READ_ONLY = ("-ztag info", "-ztag clients", "set", "login -s", "-ztag -x - fstat", "fstat")

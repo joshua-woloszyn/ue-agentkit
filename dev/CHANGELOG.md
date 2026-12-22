@@ -2,6 +2,18 @@
 
 Versioning rule (see `AGENTS.md` and `MAINTAINING.md`): only publish when the owner asks, and only bump the version by `+0.01` with two decimal places (`10.4` -> `10.41` -> ... -> `10.49` -> `10.50` -> `10.51`; `11.00` -> `11.01`) on push/ship/publish (or more when the owner asks). Versions are ordered as decimal numbers. Larger minor bumps need `--owner-approved-bump` and major bumps (`X.00`) need `--owner-approved-major` (without approval, `X.99` steps to `X.991`).
 
+## 10.48
+
+Improves Google Antigravity Blueprint inspection/auditing delegation by explicitly sharing workspace MCP servers with writing specialists (`inheritMcp: true`) while locking `uak-housekeeper` out (`inheritMcp: false`), and updating Blueprint Engineer and Director instructions to cover read-only Blueprint inspecting and auditing.
+
+What generated projects get that differs from 10.47: updated `.agents/agents/uak-*.md` (`inheritMcp: true` on writing specialists, `inheritMcp: false` on `uak-housekeeper.md` alongside read-only roles), updated `AgentKit/roles/blueprint-engineer.md` and `blueprint-engineer` descriptions across generated role/agent files and root `AGENTS.md` (explicit inspect/audit scope, read-only stop rule after Step 3, and graph-read tools), updated `AgentKit/roles/director.md` and director files (Blueprint inspect/audit delegation rule in `Always:` for both strict and flexible modes plus the routing table), and 10.48 version strings. Neither plugin's code changed: no rebuild is needed after this update. What an existing project must do: click "Update AgentKit to 10.48" in the app (or run the new setup file once).
+
+### Fixed
+- [4] Antigravity skipped `uak-blueprint-engineer` for Blueprint inspections/audits and defined ad-hoc subagents instead - `adapters.py`, `blueprint-engineer.md`, `director.md` - explicitly sets `inheritMcp: true` on Antigravity writing specialists while locking `uak-housekeeper` to `inheritMcp: false` via `housekeeper_fields` (validated in `AGENTS_KEYS` / `validate_spec`, watched by `replaced_builtins` for `--accept-overrides`, and merged before `readonly_fields`), expands `blueprint-engineer` description/Mission/Step 3/Hand-back to cover read-only inspecting and auditing without truncating root `AGENTS.md`, and instructs `director.md` (`Always:` and routing table) to delegate Blueprint inspection/auditing to `blueprint-engineer` rather than defining a new ad-hoc inspector (severity 4).
+
+### Still open
+See `OPEN_BUGS.md`.
+
 ## 10.47
 
 Hardens Google Antigravity integration end-to-end against real Antigravity hook behavior (subagent attribution without `PostToolUse` `result`, `send_command_input`/`move_file`/trigger/skill safety walls, global `~/.gemini/config/` MCP & hooks checks, non-git subfolder hooks, overlay plan/report/wait polish, Phone Companion labels, and `H-7` hook performance), auto-opens the overlay on new chat messages when closed across all 9 hooked agents (with an overlay-only Antigravity `PreInvocation` hook), and consolidates standing repository maintainer rules into `AGENTS.md`.

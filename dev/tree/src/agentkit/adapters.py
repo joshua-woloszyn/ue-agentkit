@@ -443,13 +443,15 @@ BUILTIN = [
         # 10.46: active Antigravity tool names (antigravity.google/docs/hooks, subagents): read_file, write_file,
         # edit_file, run_command, manage_task (retired legacy names view_file/write_to_file/replace_file_content can
         # hang custom subagents; uak.py hooks still recognize both sets). subagent: true and mainAgent: false keep
-        # specialists out of the primary chat selector. Delegation tools (invoke_subagent, define_subagent,
-        # manage_subagents, schedule) are left out on purpose; hooks also enforce no-delegation and read-only shell
-        # limits on read-only roles (read_file + run_command with inheritMcp: false).
+        # specialists out of the primary chat selector; inheritMcp: true explicitly shares workspace MCP servers with
+        # writing specialists, while read-only roles and housekeeper set inheritMcp: false. Delegation tools
+        # (invoke_subagent, define_subagent, manage_subagents, schedule) are left out on purpose; hooks also enforce
+        # no-delegation and read-only shell limits on read-only roles (read_file + run_command with inheritMcp: false).
         "agents": {"dir": ".agents/agents", "ext": ".md", "format": "md",
                    "fields": {"name": "uak-{id}", "description": "{description}", "model": "inherit",
-                              "subagent": True, "mainAgent": False,
+                              "subagent": True, "mainAgent": False, "inheritMcp": True,
                               "tools": ["read_file", "write_file", "edit_file", "run_command", "manage_task"]},
+                   "housekeeper_fields": {"inheritMcp": False},
                    "readonly_fields": {"tools": ["read_file", "run_command"], "inheritMcp": False},
                    "readonly_editor": None},
         # printed by setup on every run (so: no word "warning" in it)
@@ -796,8 +798,8 @@ def _rules_with_nested(rules):
     return isinstance(rules, dict) and bool(rules.get("with_nested"))
 
 
-AGENTS_KEYS = {"dir", "ext", "format", "fields", "readonly_fields", "readonly_editor", "director", "body_field",
-               "also_reads", "also_reads_fields"}
+AGENTS_KEYS = {"dir", "ext", "format", "fields", "housekeeper_fields", "readonly_fields", "readonly_editor",
+               "director", "body_field", "also_reads", "also_reads_fields"}
 
 SCHEMA_KEYS = {"id", "name", "tier", "verified_against", "detect", "nested_agents_md", "outputs", "agents", "rules",
                "skills", "mcp", "global_mcp", "notes", "extends", "hooks", "list_note"}
@@ -849,6 +851,9 @@ def validate_spec(spec):
             unknown = set(agents) - AGENTS_KEYS
             if unknown:
                 problems.append("unknown agents keys: " + ", ".join(sorted(unknown)))
+            hk = agents.get("housekeeper_fields")
+            if hk is not None and not isinstance(hk, dict):
+                problems.append('"housekeeper_fields" must be an object or null')
             grant = agents.get("readonly_editor")
             if grant is not None and not (isinstance(grant, dict) and isinstance(grant.get("field"), str) and
                                           isinstance(grant.get("tool"), str) and "{tool}" in grant["tool"]):
@@ -919,7 +924,7 @@ def replaced_builtins(registry):
             changed.append("its hook lines")
         agents_a, agents_b = base.get("agents") or {}, mine.get("agents") or {}
         if any(json.dumps(agents_a.get(k), sort_keys=True) != json.dumps(agents_b.get(k), sort_keys=True)
-               for k in ("readonly_fields", "readonly_editor", "fields", "director")):
+               for k in ("readonly_fields", "readonly_editor", "housekeeper_fields", "fields", "director")):
             changed.append("the tool lists of the read-only roles")
         if any(json.dumps(base.get(k), sort_keys=True) != json.dumps(mine.get(k), sort_keys=True)
                for k in ("outputs", "mcp", "global_mcp")):
@@ -1349,6 +1354,9 @@ def adapter_outputs(adapter, ctx):
             meta = _fmt(OrderedDict(fields), rctx)
             access = ""
             if not is_director:
+                hk_fields = agents.get("housekeeper_fields")
+                if role.id == "housekeeper" and isinstance(hk_fields, dict):
+                    meta = deep_merge(meta, _fmt(OrderedDict(hk_fields), rctx))
                 if role.meta.get("readonly"):
                     meta = deep_merge(meta, _fmt(OrderedDict(agents.get("readonly_fields", {})), rctx))
                     access = readonly_editor_access(adapter, facts)

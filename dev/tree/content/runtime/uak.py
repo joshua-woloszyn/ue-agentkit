@@ -93,7 +93,7 @@ except ImportError:  # pragma: no cover
     def _html_unescape(s):
         return s
 
-UAK_VERSION = "10.47"
+UAK_VERSION = "10.48"
 # The newest Unreal Engine this kit was checked against (the same value as CHECKED_ENGINE in setup's
 # agentkit/__init__.py). On a newer engine everything still runs, but what the kit says about the editor link (how its
 # MCP server starts, tool names, Python) describes this version: `uak doctor` and setup say so.
