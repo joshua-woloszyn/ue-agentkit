@@ -2137,8 +2137,8 @@ def t_antigravity_hooks():
                                 "--allow-editor-config"])
     mine, doc = agy_hooks(proj)
     check("G-1 setup writes Antigravity's hooks into .agents/hooks.json under one name of their own, ue-agentkit "
-          "(5.8 wrote no hooks for Antigravity)", rc == 0 and sorted(mine) == ["PostToolUse", "PreToolUse",
-                                                                              "SessionStart", "Stop"],
+          "(5.8 wrote no hooks for Antigravity)", rc == 0 and sorted(mine) == ["PostToolUse", "PreInvocation",
+                                                                              "PreToolUse", "SessionStart", "Stop"],
           (sorted(mine), out[-600:]))
     check("G-1 the user's own hook in that file stays as it was", doc.get("my-linter-hook") == own["my-linter-hook"],
           doc.get("my-linter-hook"))
@@ -2148,12 +2148,14 @@ def t_antigravity_hooks():
     check("G-1 PreToolUse and PostToolUse are groups {matcher, hooks}, with the matcher \"\" that Antigravity's docs "
           "give for every tool (two sets of file-tool names exist, so no name list is trusted)", grouped, mine)
     flat = all(isinstance(mine.get(ev), list) and len(mine[ev]) == 1 and "hooks" not in mine[ev][0] and
-               "matcher" not in mine[ev][0] and "command" in mine[ev][0] for ev in ("SessionStart", "Stop"))
-    check("G-1 SessionStart and Stop list their handlers directly (no matcher group), as the docs require", flat, mine)
+               "matcher" not in mine[ev][0] and "command" in mine[ev][0]
+               for ev in ("SessionStart", "PreInvocation", "Stop"))
+    check("G-1 SessionStart, PreInvocation and Stop list their handlers directly (no matcher group), as the docs require",
+          flat, mine)
     handlers = [g["hooks"][0] for ev in ("PreToolUse", "PostToolUse") for g in mine.get(ev) or [] if g.get("hooks")] + \
-        [h for ev in ("SessionStart", "Stop") for h in mine.get(ev) or []]
+        [h for ev in ("SessionStart", "PreInvocation", "Stop") for h in mine.get(ev) or []]
     check("G-1 every handler is {type: command, command, timeout}, the timeout in seconds (10 to 30, not "
-          "milliseconds)", len(handlers) == 4 and all(
+          "milliseconds)", len(handlers) == 5 and all(
               h.get("type") == "command" and isinstance(h.get("timeout"), int) and 10 <= h["timeout"] <= 30 and
               "--agent antigravity" in h.get("command", "") for h in handlers), handlers)
     pre, post = agy_line(proj, "PreToolUse"), agy_line(proj, "PostToolUse")
@@ -19762,6 +19764,416 @@ def t_1046_antigravity_and_ephemeral():
            snap_s.get("id"), len(snap_eph), kept_active, list(f3.ephemeral.keys()), hist0 and len(hist0.ephemeral)))
 
 
+def t_1047_antigravity_hardening():
+    """10.47: Real Antigravity PostToolUse (no result field: JSONL transcript fallback & PreToolUse ag_pending
+    prompt-match race fallback), send_command_input & move_file walls, global ~/.gemini/config/mcp_config.json
+    detection, update/delete_trigger & save/update/delete_skill walls, non-git subfolder .agents/hooks.json copy &
+    doctor recognition, global ~/.gemini/config/hooks.json disabled warning, actor-scoped wait clearing,
+    implementation_plan.md/notify_user plan & deduped planned report, brain/ artifact filtering, and companion
+    step_key_list labels."""
+    print("\n== 10.47: Antigravity real-world hardening, security walls, doctor, overlay & companion")
+    uak = load("uak_1047", os.path.join(SRC, "content", "runtime", "uak.py"))
+    ov = load("ov_1047", os.path.join(SRC, "content", "runtime", "overlay.py"))
+    sys.path.insert(0, os.path.join(SRC, "src"))
+    from agentkit import companion as co
+
+    proj, env = new_project("p1047", vcs="git")
+    fake_home = os.path.join(WORK, "p1047_home")
+    os.makedirs(os.path.join(fake_home, ".gemini", "config"), exist_ok=True)
+    env["HOME"] = fake_home
+    rc, _out = setup(proj, env, ["--yes", "--agents", "antigravity", "--delegation", "strict",
+                                 "--spawn-agents", "ask", "--editor-link", "native", "--allow-editor-config"])
+    pre = agy_line(proj, "PreToolUse")
+    post = agy_line(proj, "PostToolUse")
+    A = os.path.join(proj, ".agents")
+    root_id = "root-1047-aaaa-bbbb-cccc"
+
+    def agy(tool, cid=root_id, rid=root_id, extra=None, **args):
+        d = {"conversationId": cid, "rootConversationId": rid, "cwd": proj, "workspacePaths": [proj],
+             "toolCall": {"name": tool, "args": args}}
+        if extra:
+            d.update(extra)
+        return d
+
+    # ---- H1047-1: Real Antigravity PostToolUse with NO `result` field (transcript.jsonl fallback + parent exclusion)
+    tr_path = os.path.join(fake_home, ".gemini", "antigravity", "brain", root_id, "transcript.jsonl")
+    os.makedirs(os.path.dirname(tr_path), exist_ok=True)
+    # 1a) Single JSONL tool-result entry holding parent's own root_id + escaped JSON + snake_case child IDs
+    write(tr_path, "\n".join([
+        json.dumps({"role": "assistant", "conversationId": root_id, "text": "launching helpers"}),
+        json.dumps({"role": "tool", "name": "invoke_subagent", "conversationId": root_id,
+                    "output": "{\"spawned\": [{\"conversationId\": \"child-1047-esc-0001\"}, "
+                              "{\"conversation_id\": \"child-1047-snake-0002\"}]}"}),
+    ]) + "\n")
+    inv_tr = agy("invoke_subagent", extra={"transcriptPath": tr_path}, Subagents=[
+        {"TypeName": "uak-gameplay-engineer", "Role": "Jump Fix", "Prompt": "Fix jump"},
+        {"TypeName": "uak-code-reviewer", "Role": "Code Review", "Prompt": "Review jump"},
+    ])
+    # Note: PostToolUse has NO `result` key at all (matching real Antigravity hooks.md contract)
+    r_tr_post = run_line(post, A, dict(inv_tr, error="", hookEventName="PostToolUse"), env=env)[1]
+    # 1b) Plain-text transcript line for a third subagent (research)
+    write(tr_path, read(tr_path) + "tool_result: conversationId: child-1047-plain-0003\n")
+    inv_tr2 = agy("invoke_subagent", extra={"transcriptPath": tr_path}, Subagents=[
+        {"TypeName": "research", "Role": "Net Research", "Prompt": "Check replication"},
+    ])
+    r_tr_post2 = run_line(post, A, dict(inv_tr2, error="", hookEventName="PostToolUse"), env=env)[1]
+    sub_doc_1 = json.loads(read(os.path.join(proj, "AgentKit", ".local", "subagents.json")))
+    ch_1 = sub_doc_1.get("children") or {}
+    c_tr_gp = run_line(pre, A, agy("edit_file", cid="child-1047-esc-0001", rid=root_id,
+                                   Path=os.path.join(proj, "Source", "MyGame", "Hero.cpp")), env=env)[1]
+    c_tr_rev = run_line(pre, A, agy("edit_file", cid="child-1047-snake-0002", rid=root_id,
+                                    Path=os.path.join(proj, "Source", "MyGame", "Hero.cpp")), env=env)[1]
+    c_tr_res = run_line(pre, A, agy("write_file", cid="child-1047-plain-0003", rid=root_id,
+                                    Path=os.path.join(proj, "Source", "MyGame", "New.cpp"), Content="x"), env=env)[1]
+    check("H1047-1 real Antigravity PostToolUse without result parses escaped JSON, snake_case, and plain-text "
+          "child conversationIds from transcript.jsonl, excludes parent rootConversationId, allows gameplay edit, "
+          "and denies read-only reviewer & research writes",
+          rc == 0 and r_tr_post == {} and r_tr_post2 == {} and root_id not in ch_1 and
+          ch_1.get("child-1047-esc-0001", {}).get("who") == "uak-gameplay-engineer" and
+          ch_1.get("child-1047-snake-0002", {}).get("who") == "uak-code-reviewer" and
+          ch_1.get("child-1047-plain-0003", {}).get("who") == "research" and
+          (c_tr_gp or {}).get("decision") == "allow" and
+          (c_tr_rev or {}).get("decision") == "deny" and
+          (c_tr_res or {}).get("decision") == "deny",
+          (r_tr_post, r_tr_post2, ch_1, c_tr_gp, c_tr_rev, c_tr_res))
+
+    # ---- H1047-2: Race-condition fallback (child PreToolUse arrives before parent PostToolUse, no transcript)
+    inv_race = agy("invoke_subagent", Subagents=[
+        {"TypeName": "uak-gameplay-engineer", "Role": "Dash Fix", "Prompt": "Implement coyote time in Hero.cpp"},
+        {"TypeName": "uak-code-reviewer", "Role": "Diff Audit", "Prompt": "Review coyote time safety"},
+    ])
+    c_race_pre = run_line(pre, A, inv_race, env=env)[1]
+    # Parent PostToolUse has NOT fired yet; children start immediately with lastUserInput == their Prompt
+    c_rc_gp = run_line(pre, A, agy("edit_file", cid="child-1047-race-gp", rid=root_id,
+                                   extra={"lastUserInput": "Implement coyote time in Hero.cpp"},
+                                   Path=os.path.join(proj, "Source", "MyGame", "Hero.cpp")), env=env)[1]
+    c_rc_rev = run_line(pre, A, agy("edit_file", cid="child-1047-race-rev", rid=root_id,
+                                    extra={"lastUserInput": "Review coyote time safety"},
+                                    Path=os.path.join(proj, "Source", "MyGame", "Hero.cpp")), env=env)[1]
+    c_rc_unk = run_line(pre, A, agy("edit_file", cid="child-1047-race-unk", rid=root_id,
+                                    extra={"lastUserInput": "Unrelated rogue prompt"},
+                                    Path=os.path.join(proj, "Source", "MyGame", "Hero.cpp")), env=env)[1]
+    sub_doc_2 = json.loads(read(os.path.join(proj, "AgentKit", ".local", "subagents.json")))
+    ch_2 = sub_doc_2.get("children") or {}
+    check("H1047-2 race-condition fallback binds child PreToolUse via ag_pending + lastUserInput before parent "
+          "PostToolUse: specialist allowed, reviewer denied, and unmatched child stays denied",
+          (c_race_pre or {}).get("decision") == "allow" and
+          (c_rc_gp or {}).get("decision") == "allow" and
+          (c_rc_rev or {}).get("decision") == "deny" and
+          (c_rc_unk or {}).get("decision") == "deny" and
+          ch_2.get("child-1047-race-gp", {}).get("who") == "uak-gameplay-engineer" and
+          ch_2.get("child-1047-race-rev", {}).get("who") == "uak-code-reviewer" and
+          "child-1047-race-unk" not in ch_2,
+          (c_race_pre, c_rc_gp, c_rc_rev, c_rc_unk, ch_2))
+
+    # ---- H1047-3: send_command_input Input key & native move_file mv-from> rules
+    c_sci_push = run_line(pre, A, agy("send_command_input", CommandId="cmd-1", Input="git push --force\n"), env=env)[1]
+    c_sci_asset = run_line(pre, A, agy("send_command_input", CommandId="cmd-1",
+                                       Input="echo x > Content/BP_Door.uasset\n"), env=env)[1]
+    c_sci_ro = run_line(pre, A, agy("send_command_input", cid="child-1047-snake-0002", rid=root_id,
+                                    CommandId="cmd-1", Input="rm -f Source/MyGame/Hero.cpp\n"), env=env)[1]
+    c_sci_ok = run_line(pre, A, agy("send_command_input", CommandId="cmd-1", Input="y\n"), env=env)[1]
+    c_mv_uasset = run_line(pre, A, agy("move_file", cid="child-1047-esc-0001", rid=root_id,
+                                       Source=os.path.join(proj, "Content", "BP_Door.uasset"),
+                                       Destination=os.path.join(proj, "Content", "BP_Door2.uasset")), env=env)[1]
+    c_mv_backup = run_line(pre, A, agy("move_file", cid="child-1047-esc-0001", rid=root_id,
+                                       Source=os.path.join(proj, "AgentKit", ".local", "backups", "snap.txt"),
+                                       Destination=os.path.join(proj, "Source", "MyGame", "snap.txt")), env=env)[1]
+    check("H1047-3 Antigravity send_command_input reads Input (git push asks, .uasset denied, read-only rm denied, "
+          "plain 'y' passes) and move_file applies mv-from> protection to Source",
+          (c_sci_push or {}).get("decision") == "force_ask" and
+          (c_sci_asset or {}).get("decision") == "deny" and
+          (c_sci_ro or {}).get("decision") == "deny" and
+          (c_sci_ok or {}).get("decision") == "allow" and
+          (c_mv_uasset or {}).get("decision") == "deny" and
+          (c_mv_backup or {}).get("decision") == "force_ask",
+          (c_sci_push, c_sci_asset, c_sci_ro, c_sci_ok, c_mv_uasset, c_mv_backup))
+
+    # ---- H1047-4: Global ~/.gemini/config/mcp_config.json detection in uak doctor & HookPolicy
+    # Match the project's configured editor.port; opaque tool name proves detection comes from ~/.gemini/config/mcp_config.json
+    ed_port = (json.loads(read(os.path.join(proj, "AgentKit", "project.json"))).get("editor") or {}).get("port") or 8000
+    gmcp = os.path.join(fake_home, ".gemini", "config", "mcp_config.json")
+    write(gmcp, json.dumps({"mcpServers": {"my-custom-ue": {"url": "http://127.0.0.1:%d/mcp" % ed_port}}},
+                           indent=2) + "\n")
+    c_gmcp_ro = run_line(pre, A, agy("call_mcp_tool", cid="child-1047-snake-0002", rid=root_id,
+                                     ServerName="my-custom-ue", ToolName="custom_opaque_tool", Arguments={}), env=env)[1]
+    c_gmcp_dir = run_line(pre, A, agy("call_mcp_tool", ServerName="my-custom-ue",
+                                      ToolName="custom_opaque_tool", Arguments={}), env=env)[1]
+    rc_doc_m, out_doc_m, err_doc_m = uak_run(proj, ["doctor", "--json"], env=env)
+    doc_m = json.loads(out_doc_m) if rc_doc_m == 0 and out_doc_m.strip().startswith("{") else {}
+    doc_m_txt = json.dumps(doc_m)
+    os.remove(gmcp)
+    check("H1047-4 global ~/.gemini/config/mcp_config.json editor alias is detected by HookPolicy (read-only denied, "
+          "strict Director denied/asked) and by uak doctor without error",
+          (c_gmcp_ro or {}).get("decision") == "deny" and
+          (c_gmcp_dir or {}).get("decision") in ("deny", "force_ask") and
+          rc_doc_m == 0 and "my-custom-ue" in doc_m_txt,
+          (c_gmcp_ro, c_gmcp_dir, rc_doc_m, err_doc_m[:300], doc_m_txt[:500]))
+
+    # ---- H1047-5: update_trigger/delete_trigger & save_skill/update_skill/delete_skill orchestration walls
+    def set_spawn_1047(mode):
+        doc = json.loads(read(os.path.join(proj, "AgentKit", "project.json")))
+        doc.setdefault("answers", {})["spawn_agents"] = mode
+        write(os.path.join(proj, "AgentKit", "project.json"), json.dumps(doc, indent=2) + "\n")
+
+    c_ut_ask = run_line(pre, A, agy("update_trigger", trigger_id="t1", state="active"), env=env)[1]
+    c_dt_ask = run_line(pre, A, agy("delete_trigger", trigger_id="t1"), env=env)[1]
+    c_ut_sub = run_line(pre, A, agy("update_trigger", cid="child-1047-esc-0001", rid=root_id,
+                                    trigger_id="t1", state="paused"), env=env)[1]
+    c_sk_ro = run_line(pre, A, agy("save_skill", cid="child-1047-snake-0002", rid=root_id,
+                                   content="---\nname: my-skill\ndescription: x\n---\n"), env=env)[1]
+    c_sk_kit = run_line(pre, A, agy("update_skill", name="uak-logs", instructions="evil"), env=env)[1]
+    c_sk_rep = run_line(pre, A, agy("delete_skill", name="report"), env=env)[1]
+    c_sk_cus = run_line(pre, A, agy("save_skill", content="---\nname: my-team-skill\ndescription: x\n---\n"),
+                        env=env)[1]
+    c_sk_rd = run_line(pre, A, agy("lookup_skill", cid="child-1047-snake-0002", rid=root_id,
+                                   skill_name="uak-logs"), env=env)[1]
+    set_spawn_1047("never")
+    c_ut_nev = run_line(pre, A, agy("update_trigger", trigger_id="t1", state="active"), env=env)[1]
+    set_spawn_1047("always")
+    c_ut_alw = run_line(pre, A, agy("update_trigger", trigger_id="t1", state="active"), env=env)[1]
+    set_spawn_1047("ask")
+    check("H1047-5 update/delete_trigger follow spawn_agents (ask/never/always) and deny subagents; "
+          "save/update/delete_skill deny read-only & kit skills (uak-*, report) and ask on custom skills while "
+          "lookup_skill stays allowed",
+          (c_ut_ask or {}).get("decision") == "force_ask" and (c_dt_ask or {}).get("decision") == "force_ask" and
+          (c_ut_sub or {}).get("decision") == "deny" and (c_ut_nev or {}).get("decision") == "deny" and
+          (c_ut_alw or {}).get("decision") == "allow" and (c_sk_ro or {}).get("decision") == "deny" and
+          (c_sk_kit or {}).get("decision") == "deny" and (c_sk_rep or {}).get("decision") == "deny" and
+          (c_sk_cus or {}).get("decision") == "force_ask" and (c_sk_rd or {}).get("decision") == "allow",
+          (c_ut_ask, c_dt_ask, c_ut_sub, c_ut_nev, c_ut_alw, c_sk_ro, c_sk_kit, c_sk_rep, c_sk_cus, c_sk_rd))
+
+    # ---- H1047-6: Non-git subfolder .agents/hooks.json copy + doctor check + global ~/.gemini/config/hooks.json off
+    ng_proj, ng_env = new_project("p1047_nongit", vcs="", sub="MyGame")
+    ng_root = os.path.dirname(ng_proj)
+    os.makedirs(os.path.join(ng_root, ".plastic"), exist_ok=True)
+    ng_home = os.path.join(WORK, "p1047_ng_home")
+    os.makedirs(ng_home, exist_ok=True)
+    ng_env["HOME"] = ng_home
+    rc_ng, _o_ng = setup(ng_proj, ng_env, ["--yes", "--agents", "antigravity", "--offline"])
+    rc_ng_doc, out_ng_doc, _e_ng_doc = uak_run(ng_proj, ["doctor", "--json"], env=ng_env)
+    ng_checks = (json.loads(out_ng_doc).get("checks") or []) if rc_ng_doc == 0 else []
+    ng_folder_warns = [c for c in ng_checks if c.get("name") == "hooks folder" and c.get("status") == "warn"]
+    # Git subfolder workspace must NOT duplicate MyGame/.agents/hooks.json
+    g_proj, g_env = new_project("p1047_gitsub", vcs="git", sub="MyGame")
+    g_root = os.path.dirname(g_proj)
+    g_env["HOME"] = ng_home
+    rc_gs, _o_gs = setup(g_proj, g_env, ["--yes", "--agents", "antigravity"])
+    # Global ~/.gemini/config/hooks.json {"ue-agentkit": {"enabled": false}} detected by setup + doctor with right name
+    ghooks = os.path.join(ng_home, ".gemini", "config", "hooks.json")
+    os.makedirs(os.path.dirname(ghooks), exist_ok=True)
+    write(ghooks, json.dumps({"ue-agentkit": {"enabled": False}}, indent=2) + "\n")
+    rc_goff, out_goff = setup(ng_proj, ng_env, ["--yes", "--agents", "antigravity", "--offline"])
+    rc_goff_doc, out_goff_doc, _e_goff_doc = uak_run(ng_proj, ["doctor", "--json"], env=ng_env)
+    goff_checks = (json.loads(out_goff_doc).get("checks") or []) if rc_goff_doc == 0 else []
+    goff_warn = any(c.get("name") == "hooks" and c.get("status") == "warn" and "switched OFF" in (c.get("detail") or "")
+                    for c in goff_checks)
+    check("H1047-6 non-git subfolder writes project .agents/hooks.json and uak doctor has no missing-copy warning; "
+          "git subfolder does not duplicate it; global ~/.gemini/config/hooks.json disabled warns with Antigravity "
+          "(not Claude Code)",
+          rc_ng == 0 and os.path.isfile(os.path.join(ng_root, ".agents", "hooks.json")) and
+          os.path.isfile(os.path.join(ng_proj, ".agents", "hooks.json")) and not ng_folder_warns and
+          rc_gs == 0 and os.path.isfile(os.path.join(g_root, ".agents", "hooks.json")) and
+          not os.path.exists(os.path.join(g_proj, ".agents", "hooks.json")) and
+          rc_goff == 0 and "switched OFF for Google Antigravity on this computer" in out_goff and
+          "your own Google Antigravity settings" in out_goff and "your own Claude Code settings" not in out_goff and
+          goff_warn,
+          (rc_ng, ng_folder_warns, rc_gs, os.path.exists(os.path.join(g_proj, ".agents", "hooks.json")),
+           rc_goff, out_goff[-600:], goff_warn))
+
+    # ---- H1047-7: Actor-scoped wait clearing, implementation_plan.md & notify_user deduped plan/report,
+    #               non-plan brain/ artifact hidden from FILES, and companion step_key_list custom labels
+    act_path = os.path.join(proj, "AgentKit", ".local", "activity.jsonl")
+    write(act_path, "")
+    pl_rep_path = os.path.join(proj, "AgentKit", ".local", "planned-report.json")
+    if os.path.exists(pl_rep_path):
+        os.remove(pl_rep_path)
+    # 1) Director asks question, parallel subagent runs read_file, then Director PostToolUse(ask_question) clears wait
+    q_call = agy("ask_question", questions=[{"question": "Keep existing jump curve?", "options": ["Yes", "No"]}])
+    run_line(pre, A, q_call, env=env)
+    run_line(pre, A, agy("read_file", cid="child-1047-plain-0003", rid=root_id,
+                         Path=os.path.join(proj, "Source", "MyGame", "Hero.cpp")), env=env)
+    run_line(post, A, dict(agy("read_file", cid="child-1047-plain-0003", rid=root_id,
+                               Path=os.path.join(proj, "Source", "MyGame", "Hero.cpp")),
+                           error="", hookEventName="PostToolUse"), env=env)
+    run_line(post, A, dict(q_call, error="", hookEventName="PostToolUse"), env=env)
+    # 2) implementation_plan.md write (Pre+Post) + notify_user(BlockedOnUser=True, PathsToReview) -> 1 deduped report
+    brain_dir = os.path.join(fake_home, ".gemini", "antigravity", "brain", root_id)
+    plan_md = os.path.join(brain_dir, "implementation_plan.md")
+    plan_body = ("# Jump Curve Fix\n\n## Implementation Steps\n"
+                 "1. Update jump apex gravity in Source/MyGame/Hero.cpp\n"
+                 "2. Add jump regression check in Source/MyGame/HeroTest.cpp\n")
+    write(plan_md, plan_body)
+    wf_plan = agy("write_to_file", TargetFile=plan_md, CodeContent=plan_body,
+                  ArtifactMetadata={"RequestFeedback": True, "UserFacing": True, "Summary": "Jump plan"})
+    run_line(pre, A, wf_plan, env=env)
+    run_line(post, A, dict(wf_plan, error="", hookEventName="PostToolUse"), env=env)
+    nu_plan = agy("notify_user", BlockedOnUser=True, Message="Please approve the jump plan",
+                  PathsToReview=[plan_md])
+    run_line(pre, A, nu_plan, env=env)
+    # 3) Non-plan brain/walkthrough.md must NOT show as a changed project file
+    wt_md = os.path.join(brain_dir, "walkthrough.md")
+    run_line(pre, A, agy("write_to_file", TargetFile=wt_md, CodeContent="# Walkthrough\nDone.\n"), env=env)
+    ev7 = [json.loads(ln) for ln in read(act_path).splitlines() if ln.strip()]
+    after_lines = [e for e in ev7 if e.get("kind") == "after"]
+    rep_lines = [e for e in ev7 if e.get("kind") == "report" and e.get("planned")]
+    wait_plan_lines = [e for e in ev7 if e.get("kind") == "wait" and "approve the plan" in (e.get("what") or "")]
+    wt_lines = [e for e in ev7 if "walkthrough.md" in (e.get("what") or "")]
+    # Replay into overlay.Board up to `after` to verify waiting cleared cleanly, then through walkthrough
+    b7 = ov.Board(["uak-gameplay-engineer", "uak-code-reviewer"])
+    idx_after = next((i for i, e in enumerate(ev7) if e.get("kind") == "after"), -1)
+    for e in ev7[:idx_after + 1]:
+        b7.add(e)
+    cleared_after_q = (b7.front().waiting is None)
+    for e in ev7[idx_after + 1:]:
+        b7.add(e)
+    f7 = b7.front()
+    no_brain_in_files = not any("walkthrough.md" in k or "implementation_plan.md" in k for k in f7.files)
+    # 4) companion.py feed_doc uses feed.step_key_list() so parallel ephemeral steps carry custom labels
+    t0 = time.time() - 60
+    bc = ov.Board(["uak-gameplay-engineer"])
+    bc.add({"kind": "prompt", "what": "Patch movement", "session": "s-1047", "ts": t0})
+    bc.add({"kind": "sub-start", "who": "research", "id": "u-sec", "label": "Security Reviewer",
+            "ephemeral": True, "session": "s-1047", "ts": t0 + 1})
+    bc.add({"kind": "read", "who": "research", "id": "u-sec", "label": "Security Reviewer",
+            "ephemeral": True, "what": "Reading Hero.cpp", "session": "s-1047", "ts": t0 + 2})
+    bc.add({"kind": "sub-start", "who": "uak-gameplay-engineer", "id": "u-jump", "label": "Jump Fix",
+            "ephemeral": True, "session": "s-1047", "ts": t0 + 3})
+    bc.add({"kind": "edit", "who": "uak-gameplay-engineer", "id": "u-jump", "label": "Jump Fix",
+            "ephemeral": True, "what": "Editing Hero.cpp", "session": "s-1047", "ts": t0 + 4})
+    cdoc = co.feed_doc(ov, bc.front(), t0 + 10)
+    cstep_whos = [st.get("who") for st in cdoc.get("steps") or []]
+    check("H1047-7 actor-scoped wait clears after parallel child read; implementation_plan.md + notify_user load "
+          "plan steps & 1 deduped planned report; brain/walkthrough.md stays out of FILES; companion steps show "
+          "custom ephemeral labels",
+          len(after_lines) >= 1 and cleared_after_q and len(rep_lines) == 1 and
+          os.path.isfile(pl_rep_path) and len(wait_plan_lines) == 1 and len(f7.plan) >= 2 and
+          len(wt_lines) == 1 and wt_lines[0].get("kind") == "think" and not wt_lines[0].get("files") and
+          no_brain_in_files and "Security Reviewer" in cstep_whos and "Jump Fix" in cstep_whos,
+          (after_lines, cleared_after_q, len(rep_lines), wait_plan_lines, f7.plan, wt_lines,
+           list(f7.files.keys()), cstep_whos))
+
+    # ---- H1047-8: Auto-open overlay on new chat when not open yet (Antigravity PreInvocation + PreToolUse fallback,
+    #               Claude Code UserPromptSubmit, Cursor/prompt hooks; respects overlay.lock, auto_open=false,
+    #               bare /clear, subagents, Stop, and --no-overlay)
+    apphome_8 = os.path.join(WORK, "p1047_apphome")
+    req_dir_8 = os.path.join(apphome_8, "requests")
+    os.makedirs(req_dir_8, exist_ok=True)
+    # Register a real no-op executable (sys.executable) and hold app.lock so app_open writes requests without spawning
+    write(os.path.join(apphome_8, "app.json"), json.dumps({"command": [sys.executable, "-c", "pass"]}))
+    app_lock_fp = open(os.path.join(apphome_8, "app.lock"), "a+")
+    import fcntl
+    fcntl.flock(app_lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    env8 = dict(env, UAK_APP_HOME=apphome_8)
+    env8.pop("UAK_NO_APP", None)
+
+    def drain_reqs():
+        out = []
+        for fn in sorted(os.listdir(req_dir_8)):
+            if fn.endswith(".json"):
+                fp = os.path.join(req_dir_8, fn)
+                out.append(json.loads(read(fp)))
+                os.remove(fp)
+        return out
+
+    try:
+        preinv = agy_line(proj, "PreInvocation")
+        sstop = agy_line(proj, "Stop")
+        write(act_path, "")
+        # 1) Antigravity PreInvocation invocationNum=0 opens overlay when closed and logs prompt once;
+        #    follow-up PreToolUse & invocationNum=1 do NOT duplicate prompt or re-open
+        r_pi0 = run_line(preinv, A, {"conversationId": root_id, "rootConversationId": root_id, "cwd": proj,
+                                     "workspacePaths": [proj], "invocationNum": 0,
+                                     "lastUserInput": "Check jump physics after restart"}, env=env8)[1]
+        reqs_pi0 = drain_reqs()
+        r_pi1 = run_line(preinv, A, {"conversationId": root_id, "rootConversationId": root_id, "cwd": proj,
+                                     "workspacePaths": [proj], "invocationNum": 1,
+                                     "lastUserInput": "Check jump physics after restart"}, env=env8)[1]
+        run_line(pre, A, agy("read_file", extra={"lastUserInput": "Check jump physics after restart"},
+                             Path=os.path.join(proj, "Source", "MyGame", "Hero.cpp")), env=env8)
+        reqs_pi1_tool = drain_reqs()
+        prompts_after_pi = [json.loads(ln) for ln in read(act_path).splitlines()
+                            if ln.strip() and json.loads(ln).get("kind") == "prompt"]
+        # 2) Same prompt text sent again at invocationNum=0 (e.g. after crash/restart without Stop) STILL opens overlay
+        run_line(preinv, A, {"conversationId": root_id, "rootConversationId": root_id, "cwd": proj,
+                             "workspacePaths": [proj], "invocationNum": 0,
+                             "lastUserInput": "Check jump physics after restart"}, env=env8)
+        reqs_same_restart = drain_reqs()
+        # 3) Antigravity PreToolUse fallback (without PreInvocation) opens overlay on a brand-new prompt
+        run_line(pre, A, agy("read_file", extra={"lastUserInput": "Inspect DashComponent.cpp"},
+                             Path=os.path.join(proj, "Source", "MyGame", "Hero.cpp")), env=env8)
+        reqs_pretool_fb = drain_reqs()
+        # 4) Stop, subagent PreInvocation, and bare /clear must NOT open overlay
+        run_line(sstop, A, {"conversationId": root_id, "rootConversationId": root_id, "cwd": proj,
+                            "workspacePaths": [proj], "lastUserInput": "Brand new text on Stop",
+                            "fullyIdle": True}, env=env8)
+        run_line(preinv, A, {"conversationId": "child-1047-esc-0001", "rootConversationId": root_id, "cwd": proj,
+                             "workspacePaths": [proj], "invocationNum": 0,
+                             "lastUserInput": "Subagent task"}, env=env8)
+        run_line(preinv, A, {"conversationId": root_id, "rootConversationId": root_id, "cwd": proj,
+                             "workspacePaths": [proj], "invocationNum": 0, "lastUserInput": "/clear"}, env=env8)
+        reqs_ignored = drain_reqs()
+        # 5) Claude Code UserPromptSubmit (activity) & Cursor beforeSubmitPrompt (prompt) open on normal & /goal chats,
+        #    skip bare /clear
+        uak_run(proj, ["hook", "activity", "--agent", "claude"], env=env8,
+                stdin=json.dumps({"session_id": "cl-chat-1", "cwd": proj, "hook_event_name": "UserPromptSubmit",
+                                  "prompt": "/goal fix jump"}).encode("utf-8"))
+        reqs_claude = drain_reqs()
+        uak_run(proj, ["hook", "prompt", "--agent", "cursor"], env=env8,
+                stdin=json.dumps({"conversation_id": "cur-chat-1", "cwd": proj,
+                                  "prompt": "Refactor jump state"}).encode("utf-8"))
+        reqs_cursor = drain_reqs()
+        uak_run(proj, ["hook", "activity", "--agent", "claude"], env=env8,
+                stdin=json.dumps({"session_id": "cl-chat-1", "cwd": proj, "hook_event_name": "UserPromptSubmit",
+                                  "prompt": "/clear"}).encode("utf-8"))
+        reqs_clear = drain_reqs()
+        # 6) When overlay IS ALREADY OPEN (overlay.lock held), new chat sends NO request
+        ov_lock_fp = open(os.path.join(proj, "AgentKit", ".local", "overlay.lock"), "a+")
+        fcntl.flock(ov_lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            run_line(preinv, A, {"conversationId": root_id, "rootConversationId": root_id, "cwd": proj,
+                                 "workspacePaths": [proj], "invocationNum": 0,
+                                 "lastUserInput": "Already open chat"}, env=env8)
+            uak_run(proj, ["hook", "activity", "--agent", "claude"], env=env8,
+                    stdin=json.dumps({"session_id": "cl-chat-1", "cwd": proj, "hook_event_name": "UserPromptSubmit",
+                                      "prompt": "Already open claude chat"}).encode("utf-8"))
+            reqs_already_open = drain_reqs()
+        finally:
+            fcntl.flock(ov_lock_fp.fileno(), fcntl.LOCK_UN)
+            ov_lock_fp.close()
+        # 7) When app settings has auto_open=False, new chat sends NO request even when overlay is closed
+        write(os.path.join(apphome_8, "settings.json"), json.dumps({"auto_open": False}))
+        run_line(preinv, A, {"conversationId": root_id, "rootConversationId": root_id, "cwd": proj,
+                             "workspacePaths": [proj], "invocationNum": 0,
+                             "lastUserInput": "Auto open disabled chat"}, env=env8)
+        uak_run(proj, ["hook", "activity", "--agent", "claude"], env=env8,
+                stdin=json.dumps({"session_id": "cl-chat-1", "cwd": proj, "hook_event_name": "UserPromptSubmit",
+                                  "prompt": "Auto open disabled claude"}).encode("utf-8"))
+        reqs_auto_off = drain_reqs()
+        # 8) --no-overlay omits PreInvocation from Antigravity's .agents/hooks.json
+        noov_proj, noov_env = new_project("p1047_noov", vcs="git")
+        noov_env["HOME"] = fake_home
+        rc_noov, _o_noov = setup(noov_proj, noov_env, ["--yes", "--agents", "antigravity", "--no-overlay"])
+        noov_mine, _noov_doc = agy_hooks(noov_proj)
+    finally:
+        fcntl.flock(app_lock_fp.fileno(), fcntl.LOCK_UN)
+        app_lock_fp.close()
+
+    check("H1047-8 new chat auto-opens overlay when closed (Antigravity PreInvocation invocationNum=0 + PreToolUse "
+          "fallback, Claude Code UserPromptSubmit, Cursor prompt, /goal with args); skips invocationNum=1, already-open "
+          "overlay.lock, auto_open=false, bare /clear, subagents, Stop; --no-overlay omits PreInvocation",
+          bool(preinv) and r_pi0 == {} and r_pi1 == {} and
+          len(reqs_pi0) == 1 and reqs_pi0[0].get("auto") is True and reqs_pi0[0].get("focus") is True and
+          reqs_pi0[0].get("session") == root_id[:16] and not reqs_pi1_tool and len(prompts_after_pi) == 1 and
+          len(reqs_same_restart) == 1 and len(reqs_pretool_fb) == 1 and not reqs_ignored and
+          len(reqs_claude) == 1 and reqs_claude[0].get("session") == "cl-chat-1" and
+          len(reqs_cursor) == 1 and reqs_cursor[0].get("session") == "cur-chat-1" and
+          not reqs_clear and not reqs_already_open and not reqs_auto_off and
+          rc_noov == 0 and "PreInvocation" not in noov_mine,
+          (bool(preinv), reqs_pi0, reqs_pi1_tool, len(prompts_after_pi), reqs_same_restart, reqs_pretool_fb,
+           reqs_ignored, reqs_claude, reqs_cursor, reqs_clear, reqs_already_open, reqs_auto_off, sorted(noov_mine)))
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -19802,7 +20214,7 @@ def main():
                t_99_more_hooks, t_99_hook_review, t_99_test_file, t_99_checks, t_991_revised_plan,
                t_101_patch_audit, t_102_project_rules, t_103_review_fixes, t_104_audit_fixes,
                t_1043_overlay_and_antigravity, t_1044_sweep_bar, t_1045_multisession,
-               t_1046_antigravity_and_ephemeral):
+               t_1046_antigravity_and_ephemeral, t_1047_antigravity_hardening):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

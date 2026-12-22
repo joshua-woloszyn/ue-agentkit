@@ -2,7 +2,7 @@
 
 Unreal Engine ready structure, rules, safety hooks, CLI tooling (`uak`), and a live desktop app / overlay window for AI coding agents.
 
-**Current version: 10.46** (kit version, not an Unreal Engine version; checked on UE 4.26–5.8, preview support for UE 5.9)
+**Current version: 10.47** (kit version, not an Unreal Engine version; checked on UE 4.26–5.8, preview support for UE 5.9)
 
 ## What it sets up
 
@@ -17,7 +17,7 @@ Unreal Engine ready structure, rules, safety hooks, CLI tooling (`uak`), and a l
 
 ### Windows (recommended: desktop app)
 
-1. Download [`UE_AgentKit_Setup_10.46.exe`](https://github.com/joshua-woloszyn/ue-agentkit/raw/main/releases/UE_AgentKit_Setup_10.46.exe).
+1. Download [`UE_AgentKit_Setup_10.47.exe`](https://github.com/joshua-woloszyn/ue-agentkit/raw/main/releases/UE_AgentKit_Setup_10.47.exe).
 2. Run it. If Windows says "Windows protected your PC", click **More info**, then **Run anyway**.
 3. Open **UE AgentKit**, pick your Unreal project, and click **Set up AgentKit**.
 
@@ -35,7 +35,7 @@ See [dev/QUICKSTART.md](dev/QUICKSTART.md) for the quick guide and [dev/README.m
 
 The app checks this repository for a newer version each time it starts (or click **...** > **Check for updates**). When one is ready, the banner offers **Update now**, which downloads and installs it. Individual projects are only updated when you click **Update AgentKit to ...** on them.
 
-If your app is 10.3 or older, it still queries the old repository address (`ue-agentkit-`) and stays silent. Install 10.46 by hand once (step 1 above); from 10.4 onward, in-app updates work again.
+If your app is 10.3 or older, it still queries the old repository address (`ue-agentkit-`) and stays silent. Install 10.47 by hand once (step 1 above); from 10.4 onward, in-app updates work again.
 
 ## Repository layout
 

@@ -3,16 +3,41 @@
 This repository holds the published releases (`releases/`) and the development files (`dev/`) for UE AgentKit.
 
 - **Using the kit:** see [README.md](README.md). Only `releases/UE_AgentKit_Setup_<version>.exe` or `releases/ue_agentkit_setup.cmd` goes to a user/project.
-- **Changing the kit:** read [dev/MAINTAINING.md](dev/MAINTAINING.md) first and follow its **Start here** checklist (also see [dev/AGENTS.md](dev/AGENTS.md)).
+- **Changing the kit:** follow the standing rules below, then read [dev/MAINTAINING.md](dev/MAINTAINING.md) for the code map, test suite, and packaging details (also see [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) and [dev/AGENTS.md](dev/AGENTS.md)).
 - **Talking to the owner:** use plain, short words; do not assume undocumented choices without asking.
 
 ## Standing development rules
 
-### Version bump on every merge to `main`
-Every time anything is merged to `main`, bump the kit version up by **`+0.01`** (or more whenever the owner requests it):
-- Always write two decimal places (`10.4` → `10.41` → ... → `10.49` → `10.50` → `10.51`; `11.00` → `11.01`).
-- Keep **major bumps** (`10.xx` → `11.00`) owner-approved only (`--owner-approved-major`); without approval, `10.99` steps to `10.991`. Larger minor bumps (more than `+0.01`) require owner request (`--owner-approved-bump`).
-- Update every version location listed in [dev/MAINTAINING.md](dev/MAINTAINING.md) (`Where the version lives`) and rebuild `releases/` when shipping.
+### Always plan first (default)
+- **ALWAYS plan first** before editing files or code: share a short, clear plan and wait for the owner's approval unless the owner explicitly says to skip planning.
+- **Suggest, then wait** on checks and reviews: the owner picks what gets done.
+
+### Git workflow (Branch + Pull Request, squash merge)
+- `main` is the live published branch. Never edit, commit, push, or merge directly to `main` unless the owner explicitly asks.
+- **In this git checkout, edit `dev/` directly on a new branch** (e.g., `feat/<topic>`, `fix/<topic>`, `docs/<topic>`) and skip the old release-archive `_work` folder copy/extract steps in [dev/MAINTAINING.md](dev/MAINTAINING.md).
+- Open a **Pull Request (PR)** against `main` for review. Never push, merge a PR, or publish without the owner's explicit request.
+- Merge PRs to `main` with a **squash merge** so each release is **one clean commit** (`UE AgentKit <version>`). No git tags or GitHub Releases unless asked.
+- Commit hygiene: use the owner's GitHub no-reply email (`214880322+joshua-woloszyn@users.noreply.github.com`), plain messages, and **no AI or `Co-Authored-By:` attribution lines**.
+
+### Publishing & version bumps (`+0.01`)
+- **Only publish when the owner explicitly asks.** Pushing `releases/latest.json` triggers the live in-app auto-updater for users within ~5 minutes.
+- **Only bump the kit version on push / ship / publish** (not during local or WIP branch commits).
+- Bump by **`+0.01`** (or more when the owner asks), always with two decimal places (`10.4` → `10.41` → ... → `10.49` → `10.50` → `10.51`; `11.00` → `11.01`).
+- Keep **major bumps** (`10.xx` → `11.00`) owner-approved only (`--owner-approved-major`); without approval, `10.99` steps to `10.991`. Larger minor bumps require owner request (`--owner-approved-bump`).
+- When shipping, update every version location listed in [dev/MAINTAINING.md](dev/MAINTAINING.md) (`Where the version lives`), package outside `.git`, rebuild `releases/` (`UE_AgentKit_Setup_<version>.exe`, `ue_agentkit_setup.cmd`, `latest.json`), remove the previous `.exe`, and never commit `.zip` archives. Never edit `dev/tools/released.txt` by hand.
+
+### Testing, open bugs & UI screenshots
+- **Targeted tests while working:** run focused checks (such as `validate_content.py`, `test57_handoff.py`, `UAK_ONLY_TESTS=...`, or `UAK_60_ONLY=...`) while iterating on a branch.
+- **Full tests before merge / ship:** `bash dev/tools/run_tests.sh dev/tree` (10–20 min) may wait until before merging to `main` or shipping. Never ship with a failing test; report any test issue to the owner (rated 1–5).
+- **Open bugs:** only update [dev/OPEN_BUGS.md](dev/OPEN_BUGS.md) (and its dual copy in `dev/tree/content/kit/OPEN_BUGS.md`) on merge/release, not during WIP work.
+- **UI screenshot proof:** for any desktop app or overlay UI change, ALWAYS render and show screenshots (via `Xvfb` on Linux) before merging so the owner can review and request changes.
+
+### Privacy & core technical invariants
+- **Placeholders only:** never commit real personal names, PC names, local machine paths, or Perforce usernames; always use `devuser`, `DevPC`, `Dev_Main`.
+- **Zero-dependency core:** `dev/tree/src/agentkit/`, `content/runtime/uak.py`, and `content/bridge_plugin/` use Python 3.8+ standard library only (plus `tkinter` for GUI/overlay).
+- **Safety walls only tighten** in minor releases: read-only roles stay read-only, subagents never delegate, hook policy defaults never widen without explicit owner approval, and unknown commands default to "ask".
+- **Protect user files & VCS:** local mode never touches version control; setup never overwrites `AgentKit/custom/` or user-edited files (writes `.agentkit-new` instead); older releases must update cleanly; generated root `AGENTS.md` stays under `ROOT_BUDGET` (11,700 chars; 12,000 cap).
+- **Dual-copy & pinned checks:** keep `dev/MAINTAINING.md` identical to `dev/tree/content/kit/MAINTAINING.md`, and `dev/OPEN_BUGS.md` identical to `dev/tree/content/kit/OPEN_BUGS.md`. Changing pinned sections of `dev/AGENTS.md` or `MAINTAINING.md` requires updating `PINNED` in `dev/tools/test57_handoff.py` on purpose and naming the change in your report.
 
 ### Large file group checks and reviews (1–5 rating)
 For all large file group checks or reviews, any suggested actions, bug reports, or other suggestions made by the agent MUST be grouped in a **1–5 rating** where **5** is the most intense suggestion/bug/highest priority and **1** is cosmetic/low priority:
