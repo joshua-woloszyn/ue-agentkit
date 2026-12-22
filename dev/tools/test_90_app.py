@@ -2549,10 +2549,163 @@ def t_1046_spawn_agents_rules_page():
         xproc.kill()
 
 
+PROBE_1047 = r'''
+import json, os, subprocess, sys, time
+src, apphome, docs = sys.argv[1:4]
+sys.path.insert(0, os.path.join(src, "src"))
+os.environ["UAK_APP_HOME"] = apphome
+from agentkit import app as appmod, projects
+import tkinter as tk, tkinter.font as tkfont
+
+def pump(root, secs=0.5):
+    end = time.time() + secs
+    while time.time() < end:
+        try:
+            root.update()
+        except tk.TclError:
+            break
+        time.sleep(0.02)
+
+alpha_dir = os.path.join(docs, "Alpha")
+uak_py = os.path.join(alpha_dir, "AgentKit", "tools", "uak.py")
+os.makedirs(apphome, exist_ok=True)
+projects.register(apphome, [sys.executable, "-c", "pass"])
+app_lock = projects.Lock(os.path.join(apphome, projects.LOCK))
+
+def fire_hook(args, payload):
+    env = dict(os.environ, UAK_APP_HOME=apphome, DISPLAY="", WAYLAND_DISPLAY="")
+    env.pop("UAK_NO_APP", None)
+    p = subprocess.run([sys.executable, "-I", uak_py] + list(args),
+                       input=json.dumps(payload).encode("utf-8"),
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=alpha_dir, env=env, timeout=30)
+    return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+
+root = tk.Tk()
+root.geometry("920x640+40+40")
+ovmod = appmod.load_overlay(apphome)
+A = appmod.App(root, tk, tkfont, ovmod, apphome, projects.load_settings(apphome), [sys.executable, "-c", "pass"], None)
+pump(root, 0.9)
+p = next(x for x in A.projects if x.name == "Alpha")
+
+# 1) Open Alpha tab (acquires overlay.lock), then close it (releases overlay.lock + marks session dismissed)
+t1 = A.open_tab(p, focus=True, session="ag-chat-1047")
+pump(root, 0.4)
+A.close_tab(t1)
+pump(root, 0.3)
+closed_state = [len(A.tabs_of(p)), A.current is None]
+
+# 2) Antigravity PreInvocation (invocationNum=0) after tab close reopens & focuses Alpha's tab
+rc_ag, out_ag, err_ag = fire_hook(
+    ["hook", "prompt", "--agent", "antigravity"],
+    {"conversationId": "ag-chat-1047", "rootConversationId": "ag-chat-1047", "cwd": alpha_dir,
+     "workspacePaths": [alpha_dir], "invocationNum": 0, "lastUserInput": "Back from restart"},
+)
+pump(root, 1.0)
+reopen_ag = [rc_ag, out_ag.strip(), len(A.tabs_of(p)), A.current.session if A.current else None]
+
+# 3) While Alpha's tab is already open (overlay.lock held), new chats write NO request and open NO duplicate tab
+req_dir = os.path.join(apphome, "requests")
+os.makedirs(req_dir, exist_ok=True)
+fire_hook(
+    ["hook", "prompt", "--agent", "antigravity"],
+    {"conversationId": "ag-chat-1047", "rootConversationId": "ag-chat-1047", "cwd": alpha_dir,
+     "workspacePaths": [alpha_dir], "invocationNum": 0, "lastUserInput": "Follow up while open"},
+)
+reqs_while_open = sorted(f for f in os.listdir(req_dir) if f.endswith(".json"))
+pump(root, 0.5)
+while_open_state = [reqs_while_open, len(A.tabs_of(p))]
+
+# 4) Close tab again, then Claude Code UserPromptSubmit reopens & focuses Alpha's tab on the Claude session
+A.close_tab(A.tabs_of(p)[0])
+pump(root, 0.3)
+rc_cl, _o_cl, _e_cl = fire_hook(
+    ["hook", "activity", "--agent", "claude"],
+    {"session_id": "cl-chat-1047", "cwd": alpha_dir, "hook_event_name": "UserPromptSubmit",
+     "prompt": "Check after break"},
+)
+pump(root, 1.0)
+reopen_cl = [rc_cl, len(A.tabs_of(p)), A.current.session if A.current else None]
+
+# 5) Close tab, switch auto_open OFF, send new chat -> tab stays CLOSED
+A.close_tab(A.tabs_of(p)[0])
+pump(root, 0.3)
+A.toggle_auto_open()
+pump(root, 0.2)
+fire_hook(
+    ["hook", "prompt", "--agent", "antigravity"],
+    {"conversationId": "ag-chat-1047", "rootConversationId": "ag-chat-1047", "cwd": alpha_dir,
+     "workspacePaths": [alpha_dir], "invocationNum": 0, "lastUserInput": "Should stay closed"},
+)
+pump(root, 0.8)
+auto_off_state = [A.auto_open, len(A.tabs_of(p)), A.current is None]
+
+A.quit()
+app_lock.release()
+print(json.dumps({
+    "closed": closed_state,
+    "reopen_ag": reopen_ag,
+    "while_open": while_open_state,
+    "reopen_cl": reopen_cl,
+    "auto_off": auto_off_state,
+    "err_ag": err_ag[-200:],
+}))
+'''
+
+
+def t_1047_chat_auto_open():
+    """10.47: sending a new chat message reopens a closed project overlay tab in the desktop app, skips when already
+    open (overlay.lock held), and respects the app's auto_open=False toggle."""
+    print("\n== 10.47: new chat auto-opens closed overlay tab in desktop app")
+    tkpy = tk_python()
+    xvfb = shutil.which("Xvfb")
+    if os.name == "nt" or not tkpy or not xvfb:
+        testpaths.skip("test_90 P1047-1: needs a Python with tkinter and Xvfb")
+        return
+    setup = bundle()
+    home = os.path.join(WORK, "home1047")
+    docs = os.path.join(home, "Documents", "Unreal Projects")
+    engine = os.path.join(testpaths.FIXTURES, "UE_5.7")
+    proj = os.path.join(docs, "Alpha")
+    testpaths.copy_fixture(os.path.join(testpaths.FIXTURES, "proj_template"), proj)
+    for f in os.listdir(proj):
+        if f.endswith(".uproject"):
+            os.rename(os.path.join(proj, f), os.path.join(proj, "Alpha.uproject"))
+    subprocess.run([sys.executable, "-I", "-X", "utf8", setup, "--project", os.path.join(proj, "Alpha.uproject"),
+                    "--engine", engine, "--yes", "--agents", "antigravity,claude"], cwd=proj, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=300, env=dict(os.environ, UAK_NO_APP="1"))
+    apphome = os.path.join(WORK, "apphome1047")
+    display = ":%d" % (80 + os.getpid() % 12)
+    xproc = subprocess.Popen([xvfb, display, "-screen", "0", "1400x900x24"], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(1.0)
+        probe = os.path.join(WORK, "probe_1047.py")
+        write(probe, PROBE_1047)
+        env = dict(os.environ, DISPLAY=display, HOME=home, XDG_CONFIG_HOME=os.path.join(home, ".config"),
+                   UAK_NO_UPDATE_CHECK="1", XDG_DATA_HOME=os.path.join(home, ".local", "share"), UAK_NO_APP="1")
+        p = subprocess.run([tkpy, "-I", probe, SRC, apphome, docs], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           env=env, timeout=180)
+        try:
+            r = json.loads(p.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            r = {}
+        err = p.stderr.decode("utf-8", "replace")[-1500:]
+        check("P1047-1 new chat (Antigravity PreInvocation / Claude UserPromptSubmit) reopens a closed project overlay "
+              "tab and focuses it, skips when already open (no duplicate tab), and stays closed when auto_open is off",
+              r.get("closed") == [0, True] and
+              r.get("reopen_ag") == [0, "{}", 1, "ag-chat-1047"] and
+              r.get("while_open") == [[], 1] and
+              r.get("reopen_cl") == [0, 1, "cl-chat-1047"] and
+              r.get("auto_off") == [False, 0, True], (r, err))
+    finally:
+        xproc.kill()
+
+
 def main():
     print("tree under test: %s" % SRC)
     for fn in (t_detect, t_files, t_uak_route, t_pipe, t_window, t_replace_retry, t_updates, t_companion,
-               t_installer, t_1043_multitab_home_layout, t_1045_multisession_reopen, t_1046_spawn_agents_rules_page):
+               t_installer, t_1043_multitab_home_layout, t_1045_multisession_reopen, t_1046_spawn_agents_rules_page,
+               t_1047_chat_auto_open):
         try:
             fn()
         except Exception as e:  # noqa: BLE001

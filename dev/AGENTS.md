@@ -7,7 +7,7 @@ MAINTAINING.md first and follow its "Start here" checklist.
 - Changing the kit: work in a copy of the newest release folder, never in a shipped one; tests are in `tools/`.
   An earlier session may have left work in a `_work` folder: Start here step 2 finds it or makes the copy, so follow
   it before you copy anything.
-- Merges to `main`: bump version +0.01 (two decimals: 10.41, 10.50, 11.01; more only when owner asks; MAINTAINING.md).
+- Workflow: ALWAYS plan first unless asked otherwise; only publish when owner asks; bump +0.01 only on push/ship/publish.
 
 Bugs: rate every bug 1-5 and, in every reply that lists bugs (reviews and questions too), list them highest first,
 one line each: `[5] short title - where - what goes wrong for the person using the kit`

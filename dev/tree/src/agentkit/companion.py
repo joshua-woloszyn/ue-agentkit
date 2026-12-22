@@ -267,7 +267,7 @@ def feed_doc(ovmod, feed, now):
                    for p in list(feed.plan)[:60] if isinstance(p, dict)]
     steps = []
     raw_steps = list(feed.steps)
-    raw_keys = feed._step_key_list() if hasattr(feed, "_step_key_list") else [st[1] for st in raw_steps]
+    raw_keys = feed.step_key_list() if hasattr(feed, "step_key_list") else [st[1] for st in raw_steps]
     for step, skey in list(zip(raw_steps, raw_keys))[-40:]:
         ts, who, kind, what = step[0], step[1], step[2], step[3]
         steps.append({"ts": _num(ts), "who": actor_label(skey or who), "kind": str(kind or ""),

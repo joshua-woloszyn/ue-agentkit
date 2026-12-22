@@ -892,12 +892,18 @@ def unready_hooks(writer, outputs, old, hook_files, prefix="", skip=()):
                 both = [claude_user_settings(), folder + "/settings.json", folder + "/settings.local.json"]
                 docs = [claude_reads(_file_bytes(both[0]))] + \
                     [claude_reads(raw if b == path else writer._read_bytes(b)) for b in both[1:]]
+            elif aid == "antigravity":
+                gpath = os.path.join(util.home(), ".gemini", "config", "hooks.json")
+                graw = _file_bytes(gpath)
+                if graw is not None:
+                    both = [gpath, path]
+                    docs = [_json_dict(graw), doc]
             off = hooks_switched_off(aid, docs)
             if off:
                 kind, why = "off", off
                 at = hooks_switch_at(aid, docs)
                 switch = both[at] if at >= 0 else path
-                user = aid == "claude" and at == 0
+                user = (aid == "claude" and at == 0) or (aid == "antigravity" and len(both) > 1 and at == 0)
             elif aid == "goose":
                 goff, gwhere, guser = _goose_plugin_disabled(writer)
                 if goff:
@@ -956,7 +962,7 @@ def unready_notes(records):
             if r.get("user"):
                 # the user's own file: true on this computer, for every project
                 lead += " on this computer"
-                where += " (your own Claude Code settings, which count for every project)"
+                where += " (your own %s settings, which count for every project)" % short
             notes.append("%s: %s in %s. %s. Setup left that setting as it is. To switch the hooks on again, take it "
                          "out of that file (or set it the other way)."
                          % (lead, r["why"], where, tail))

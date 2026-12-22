@@ -110,9 +110,8 @@ Keeping this file up to date (in the tree: `tree/content/kit/OPEN_BUGS.md`):
   `.claude/settings.local.json` and the game folder's copy, so each call is checked twice (twice the wait; the
   answers are the same, and the touched-files log keeps one entry). With shared files it loads one. A fix needs
   another way to give the game folder its hooks; not tried
-- [2] a hook switch outside the project is seen for Claude Code's user file only - `generate.py`, `uak.py` -
-  Gemini CLI's own `~/.gemini/settings.json`, a managed policy or `--settings` of Claude Code, and the Hooks
-  switch in the Antigravity App can switch the hooks off while setup and `uak doctor` say "installed"
+- [2] a hook switch outside the project is seen for Claude Code's user file and Antigravity's `~/.gemini/config/hooks.json` only - `generate.py`, `uak.py` -
+  Gemini CLI's own `~/.gemini/settings.json`, a managed policy or `--settings` of Claude Code, and any in-app Antigravity Hooks toggle outside `hooks.json` can switch the hooks off while setup and `uak doctor` say "installed"
 - [2] `--timeout` is not kept when the editor's answer comes in small pieces - `uak.py` `McpClient` - `uak py
   --live`, `uak console`, `uak test` and `uak doctor` wait as long as single bytes keep coming (a silent editor
   and a keep-alive stream do end at `--timeout`). Whether a real editor answers like this is not known
@@ -308,7 +307,7 @@ Keeping this file up to date (in the tree: `tree/content/kit/OPEN_BUGS.md`):
   rest of `AgentKit/.local/`; README says to copy `AgentKit/.local/history/` first
 - [1] in agents that report no requests an overlay task is a turn or a session, not a request - `Feed._next_turn`
   - Cursor, Copilot and Gemini CLI send no prompt line when overlay-only prompt hooks are off (Antigravity reports
-  prompts from `lastUserInput` starting in 10.46)
+  prompts from `PreInvocation` / `lastUserInput` starting in 10.46–10.47)
 - [1] a touched-files list drawn far from the skill's template may lose parts in the overlay's list window -
   `overlay.py` (`parse_list_html`, `parse_list_text`) - text outside the template's parts is shown as plain lines,
   and a part with other class names is not recognised

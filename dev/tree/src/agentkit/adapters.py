@@ -467,7 +467,7 @@ BUILTIN = [
         # handlers directly. Antigravity App 2.38+ / CLI 1.5.22+ send rootConversationId alongside conversationId and
         # PostToolUse.result, so uak attributes subagent calls and counts specialist runs.
         "hooks": {"path": ".agents/hooks.json", "key": [ANTIGRAVITY_HOOK_NAME], "format": "antigravity",
-                  "attribution": True, "counts_runs": True,
+                  "project_copy": "non_git", "attribution": True, "counts_runs": True,
                   "command": "d=\"$PWD\"; while [ ! -f \"$d/{uak}\" ] && [ \"$d\" != \"${{d%/*}}\" ]; "
                              "do d=\"${{d%/*}}\"; done; sh \"$d/{uak}\" hook {event} --agent antigravity",
                   "command_cmd": "if exist ..\\{uak_cmd} (..\\{uak_cmd} hook {event} --agent antigravity) else "
@@ -476,7 +476,9 @@ BUILTIN = [
                              {"name": "PostToolUse", "event": "post-tool", "matcher": "", "timeout": 20},
                              {"name": "SessionStart", "event": "session-start", "timeout": 30},
                              # Stop (end of every turn) rewrites the handoff note and updates overlay idle state; uak answers {}
-                             {"name": "Stop", "event": "stop", "timeout": 10}]},
+                             {"name": "Stop", "event": "stop", "timeout": 10},
+                             # PreInvocation (overlay-only): logs new user chat & opens overlay if closed at invocationNum 0
+                             {"name": "PreInvocation", "event": "prompt", "timeout": 10, "needs": "overlay"}]},
     },
     # ---------------------------------------------------------------- tier B (data-driven, best effort)
     {
@@ -1452,9 +1454,15 @@ def adapter_outputs(adapter, ctx):
 def project_copy_path(spec, facts):
     """Where a second copy of a settings output goes, or "": the same file inside the .uproject folder, for an output
     or hooks spec marked "project_copy" when agents are opened in a folder above the project. Such a host reads its
-    settings only from the folder it is started in, so a session started next to the .uproject gets the walls too."""
+    settings only from the folder it is started in, so a session started next to the .uproject gets the walls too.
+    "non_git" writes the copy only outside git repositories (Antigravity walks upward inside git repos)."""
     prefix = (facts.get("paths") or {}).get("project") or ""
-    return prefix + spec["path"] if prefix and spec.get("project_copy") and spec.get("path") else ""
+    mode = spec.get("project_copy")
+    if not prefix or not mode or not spec.get("path"):
+        return ""
+    if mode == "non_git" and facts.get("vcs") == "git":
+        return ""
+    return prefix + spec["path"]
 
 
 def hook_outputs(adapter, hooks, facts, project_copy=False):
