@@ -4402,13 +4402,28 @@ def t_antigravity_tools_and_rules():
           "the agent), and none of them starts or steers another agent or calls an MCP tool by itself",
           all(t in AGY_STANDARD_TOOLS for n in files for t in tools[n]) and
           not any(t in AGY_NEVER for n in files for t in tools[n]), tools)
-    check("F-03 a writing specialist keeps the workspace's MCP servers (no `inheritMcp: false`): the editor link is "
-          "not part of the `tools` list", all("inheritMcp" not in frontmatter(os.path.join(folder, n))
-                                                for n in writers), writers[:1])
+    mcp_writers = [n for n in writers if n != "uak-housekeeper.md"]
+    check("F-03 a writing specialist explicitly inherits workspace MCP servers (`inheritMcp: true`), while "
+          "uak-housekeeper.md keeps `inheritMcp: false` (no editor link)",
+          "uak-housekeeper.md" in files and "uak-blueprint-engineer.md" in files and len(mcp_writers) >= 5 and
+          all(str(frontmatter(os.path.join(folder, n)).get("inheritMcp")).lower() == "true" for n in mcp_writers) and
+          str(frontmatter(os.path.join(folder, "uak-housekeeper.md")).get("inheritMcp")).lower() == "false",
+          dict((n, frontmatter(os.path.join(folder, n)).get("inheritMcp")) for n in (mcp_writers[:2] + ["uak-housekeeper.md"])))
     check("F-03 the read-only roles keep their short list (read_file, run_command) and `inheritMcp: false`",
           all(tools.get(n) == ["read_file", "run_command"] and
               str(frontmatter(os.path.join(folder, n)).get("inheritMcp")).lower() == "false"
               for n in AGY_READONLY_ROLES), dict((n, tools.get(n)) for n in AGY_READONLY_ROLES))
+    bp_text = read(os.path.join(folder, "uak-blueprint-engineer.md"))
+    bp_fm = frontmatter(os.path.join(folder, "uak-blueprint-engineer.md"))
+    root_guide = read(os.path.join(proj, "AGENTS.md"))
+    dir_text = read(os.path.join(proj, "AgentKit", "roles", "director.md"))
+    check("F-03 uak-blueprint-engineer advertises inspect and audit without truncating AGENTS.md, stops after Step 3 "
+          "for read-only audits, and director.md routes Blueprint inspect/audit delegation to it",
+          "inspect, audit" in (bp_fm.get("description") or "").lower() and
+          "stop after step 3" in bp_text.lower() and
+          "via the live editor link and design the bp/c++ boundary" in root_guide.lower() and
+          "blueprint inspection or auditing" in dir_text.lower(),
+          (bp_fm.get("description"), [l for l in root_guide.splitlines() if "blueprint-engineer" in l]))
     # ---- F-17: the folder rules as .agents/rules files with a glob trigger
     rules = os.path.join(proj, ".agents", "rules")
     names = sorted(os.listdir(rules)) if os.path.isdir(rules) else []
@@ -4493,10 +4508,19 @@ def t_antigravity_tools_and_rules():
     rcf, outf = setup(proj, env, ["--yes", "--accept-overrides"])
     tools = dict((n, items(frontmatter(os.path.join(folder, n)).get("tools"))) for n in files)
     check("F-03 the fallback (AgentKit/custom/adapters/antigravity.json with the four core tool names) "
-          "gives every writing specialist exactly those four; the read-only roles keep their two",
+          "gives every writing specialist exactly those four (keeping inheritMcp true for writers, false for "
+          "housekeeper and read-only); the read-only roles keep their two",
           rcf == 0 and all(tools[n] == fallback["agents"]["fields"]["tools"] for n in writers) and
           all(tools[n] == ["read_file", "run_command"] for n in AGY_READONLY_ROLES) and
+          all(str(frontmatter(os.path.join(folder, n)).get("inheritMcp")).lower() == "true" for n in mcp_writers) and
+          str(frontmatter(os.path.join(folder, "uak-housekeeper.md")).get("inheritMcp")).lower() == "false" and
           os.path.isfile(os.path.join(rules, "uak-ue-cpp.md")), (rcf, dict((n, tools[n]) for n in files[:3])))
+    hk_override = {"id": "antigravity", "extends": "antigravity",
+                   "agents": {"housekeeper_fields": {"inheritMcp": True}}}
+    write(os.path.join(proj, "AgentKit", "custom", "adapters", "antigravity.json"), json.dumps(hk_override))
+    stopped_hk = setup(proj, env, ["--yes"])
+    check("F-03 overriding housekeeper_fields in a custom antigravity adapter stops and requires --accept-overrides",
+          stopped_hk[0] == 3 and "--accept-overrides" in stopped_hk[1], (stopped_hk[0], stopped_hk[1][-400:]))
     os.remove(os.path.join(proj, "AgentKit", "custom", "adapters", "antigravity.json"))
     # removing Antigravity takes the files away again
     rc4, _o = setup(proj, env, ["--yes", "--add-agent", "claude", "--remove-agent", "antigravity"])
