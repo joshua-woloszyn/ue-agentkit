@@ -163,7 +163,7 @@ class Perforce(object):
             cwd = "" if parent == cwd else parent
         try:
             proc = subprocess.run(["p4"] + list(args) + [path], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  timeout=30, cwd=cwd or None)
+                                  timeout=30, cwd=cwd or None, env=_p4_env(cwd or os.getcwd()))
         except subprocess.TimeoutExpired:
             self.went_offline("%s did not answer within 30 seconds (is the server reachable?)" % command)
             self._not_opened(self.offline_reason, path)
@@ -196,7 +196,7 @@ class Perforce(object):
             return "unknown", "p4 was not found on PATH"
         try:
             proc = subprocess.run(["p4", "login", "-s"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
-                                  cwd=cwd or None)
+                                  cwd=cwd or None, env=_p4_env(cwd or os.getcwd()))
         except (OSError, subprocess.SubprocessError) as exc:
             return "unknown", "p4 login -s could not run (%s)" % exc
         text = _problem_lines(proc.stderr) or _problem_lines(proc.stdout) or _first_line(proc.stdout)
@@ -364,7 +364,7 @@ def _p4_env(cwd):
     to where the shell is), so PWD names `cwd` and the P4CONFIG search starts there."""
     env = dict(os.environ)
     if cwd:
-        env["PWD"] = cwd
+        env["PWD"] = os.path.abspath(cwd)
     return env
 
 

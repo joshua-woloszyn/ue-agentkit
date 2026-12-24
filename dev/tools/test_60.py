@@ -20198,6 +20198,435 @@ def t_1047_antigravity_hardening():
            reqs_ignored, reqs_claude, reqs_cursor, reqs_clear, reqs_already_open, reqs_auto_off, sorted(noov_mine)))
 
 
+def t_1049_kit_problems():
+    print("\n== 10.49: kit-problem report fixes (resumed role, -script= slashes, p4 PWD, CreateComment, backup, start DLL)")
+    import importlib.util
+    uak_path = os.path.join(SRC, "content", "runtime", "uak.py")
+    spec = importlib.util.spec_from_file_location("uak_1049", uak_path)
+    uak_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(uak_mod)
+
+    # 1) Resumed specialist subagent role preservation (Claude Code, Codex, Antigravity, Qwen) + safety walls
+    proj, env = new_project("p1049_resume", vcs="git")
+    rc_s, out_s = setup(proj, env, ["--yes", "--agents", "claude,codex,antigravity,qwen",
+                                    "--delegation", "strict", "--editor-link", "native", "--no-overlay"],
+                        delegation=False)
+    check("K1049-1a setup strict multi-agent project succeeds", rc_s == 0, out_s[-300:])
+
+    # Claude Code: specialist SubagentStart -> SubagentStop -> resumed PreToolUse without agent_type
+    hook(proj, {"session_id": "s-cl", "cwd": proj, "agent_id": "spec-1", "agent_type": "uak-blueprint-engineer"},
+         event="subagent-start", agent="claude", env=env)
+    hook(proj, {"session_id": "s-cl", "cwd": proj, "agent_id": "spec-1", "agent_type": "uak-blueprint-engineer"},
+         event="subagent-stop", agent="claude", env=env)
+    d_cl_ed, r_cl_ed = hook(proj, {"session_id": "s-cl", "cwd": proj, "agent_id": "spec-1",
+                                   "tool_name": "mcp__unreal-mcp__ue_graph_add_comment",
+                                   "tool_input": {"asset_path": "/Game/BP_Test", "text": "Hi"}},
+                            event="pre-tool", agent="claude", env=env)
+    d_cl_py, r_cl_py = hook(proj, {"session_id": "s-cl", "cwd": proj, "agent_id": "spec-1",
+                                   "tool_name": "Bash",
+                                   "tool_input": {"command": "AgentKit/tools/uak py -c 'import unreal; unreal.EditorAssetLibrary.save_asset(\"/Game/A\")'"}},
+                            event="pre-tool", agent="claude", env=env)
+    # Claude Code: Agent(resume="spec-1") without subagent_type is allowed under spawn_agents=ask and never;
+    # SubagentStart without agent_type preserves role; resuming Explore with specialist subagent_type still asks/denies
+    d_cl_resume_ask, r_cl_resume_ask = hook(proj, {"session_id": "s-cl", "cwd": proj, "tool_name": "Agent",
+                                                   "tool_input": {"resume": "spec-1", "prompt": "Follow up"}},
+                                            event="pre-tool", agent="claude", env=env)
+    hook(proj, {"session_id": "s-cl", "cwd": proj, "agent_id": "spec-1"},
+         event="subagent-start", agent="claude", env=env)
+    d_cl_res2, r_cl_res2 = hook(proj, {"session_id": "s-cl", "cwd": proj, "agent_id": "spec-1",
+                                       "tool_name": "Write",
+                                       "tool_input": {"file_path": os.path.join(proj, "Source", "Test.h"), "content": "// ok"}},
+                                event="pre-tool", agent="claude", env=env)
+    # Claude Code explicit resume of an unrecorded agent_id with subagent_type keeps pending who across SubagentStart
+    hook(proj, {"session_id": "s-cl", "cwd": proj, "tool_name": "Agent",
+                "tool_input": {"resume": "unrec-spec", "subagent_type": "uak-blueprint-engineer", "prompt": "Continue"}},
+         event="pre-tool", agent="claude", env=env)
+    hook(proj, {"session_id": "s-cl", "cwd": proj, "agent_id": "unrec-spec"},
+         event="subagent-start", agent="claude", env=env)
+    d_cl_unrec, r_cl_unrec = hook(proj, {"session_id": "s-cl", "cwd": proj, "agent_id": "unrec-spec",
+                                         "tool_name": "Write",
+                                         "tool_input": {"file_path": os.path.join(proj, "Source", "Unrec.h"), "content": "// ok"}},
+                                  event="pre-tool", agent="claude", env=env)
+    # Claude Code lazy capture: turn 1 PreToolUse with agent_type (no SubagentStart), turn 2 resumed without agent_type
+    d_cl_lazy1, _ = hook(proj, {"session_id": "s-cl", "cwd": proj, "agent_id": "spec-lazy",
+                                "agent_type": "uak-blueprint-engineer",
+                                "tool_name": "Write",
+                                "tool_input": {"file_path": os.path.join(proj, "Source", "Lazy.h"), "content": "// 1"}},
+                         event="pre-tool", agent="claude", env=env)
+    d_cl_lazy2, r_cl_lazy2 = hook(proj, {"session_id": "s-cl", "cwd": proj, "agent_id": "spec-lazy",
+                                         "tool_name": "Write",
+                                         "tool_input": {"file_path": os.path.join(proj, "Source", "Lazy.h"), "content": "// 2"}},
+                                  event="pre-tool", agent="claude", env=env)
+    # Safety walls: read-only specialist (including with display agent_name alongside agent_type) stays read-only on
+    # resume with explicit read-only reason; Explore stays denied and cannot spoof resume as specialist; uninstalled &
+    # unknown agent_ids stay denied
+    hook(proj, {"session_id": "s-cl", "cwd": proj, "agent_id": "ro-1",
+                "agent_name": "Code Auditor", "agent_type": "uak-code-reviewer"},
+         event="subagent-start", agent="claude", env=env)
+    hook(proj, {"session_id": "s-cl", "cwd": proj, "agent_id": "ro-1", "agent_name": "Code Auditor"},
+         event="subagent-stop", agent="claude", env=env)
+    # Resumed SubagentStart omitting agent_type while carrying display agent_name must NOT clobber uak-code-reviewer
+    # or steal an unrelated queued spawn's pending label from claude_pending
+    hook(proj, {"session_id": "s-cl", "cwd": proj, "tool_name": "Agent",
+                "tool_input": {"subagent_type": "uak-blueprint-engineer", "description": "Fresh BP spawn"}},
+         event="pre-tool", agent="claude", env=env)
+    hook(proj, {"session_id": "s-cl", "cwd": proj, "agent_id": "ro-1", "agent_name": "Code Auditor"},
+         event="subagent-start", agent="claude", env=env)
+    hook(proj, {"session_id": "s-cl", "cwd": proj, "agent_id": "spec-1", "agent_type": "uak-blueprint-engineer"},
+         event="subagent-start", agent="claude", env=env)
+    d_cl_ro, r_cl_ro = hook(proj, {"session_id": "s-cl", "cwd": proj, "agent_id": "ro-1",
+                                   "tool_name": "Write",
+                                   "tool_input": {"file_path": os.path.join(proj, "Source", "Ro.h"), "content": "// no"}},
+                            event="pre-tool", agent="claude", env=env)
+    # Verify the unrelated fresh spawn's pending label was NOT stolen by resumed spec-1 or ro-1
+    sa_after_res = json.loads(open(os.path.join(proj, "AgentKit", ".local", "subagents.json"), encoding="utf-8").read())
+    fresh_pending_kept = any(x.get("label") == "Fresh BP spawn" for x in sa_after_res.get("claude_pending") or [])
+    hook(proj, {"session_id": "s-cl", "cwd": proj, "agent_id": "exp-1", "agent_type": "Explore"},
+         event="subagent-start", agent="claude", env=env)
+    hook(proj, {"session_id": "s-cl", "cwd": proj, "agent_id": "exp-1"},
+         event="subagent-stop", agent="claude", env=env)
+    d_cl_exp_res, r_cl_exp_res = hook(proj, {"session_id": "s-cl", "cwd": proj, "tool_name": "Agent",
+                                             "tool_input": {"resume": "exp-1", "subagent_type": "uak-blueprint-engineer",
+                                                            "prompt": "Try bypass"}},
+                                      event="pre-tool", agent="claude", env=env)
+    d_cl_exp, _ = hook(proj, {"session_id": "s-cl", "cwd": proj, "agent_id": "exp-1",
+                              "tool_name": "Write",
+                              "tool_input": {"file_path": os.path.join(proj, "Source", "Exp.h"), "content": "// no"}},
+                       event="pre-tool", agent="claude", env=env)
+    d_cl_uninst, _ = hook(proj, {"session_id": "s-cl", "cwd": proj, "agent_id": "uninst-1",
+                                 "agent_type": "uak-not-installed",
+                                 "tool_name": "Write",
+                                 "tool_input": {"file_path": os.path.join(proj, "Source", "Uninst.h"), "content": "// no"}},
+                          event="pre-tool", agent="claude", env=env)
+    d_cl_unk, _ = hook(proj, {"session_id": "s-cl", "cwd": proj, "agent_id": "ghost-999",
+                              "tool_name": "Write",
+                              "tool_input": {"file_path": os.path.join(proj, "Source", "Ghost.h"), "content": "// no"}},
+                       event="pre-tool", agent="claude", env=env)
+    # Also verify Agent(resume="spec-1") is allowed under spawn_agents=never while Explore resume is denied
+    pj_path = os.path.join(proj, "AgentKit", "project.json")
+    pj_raw = open(pj_path, encoding="utf-8").read()
+    pj_doc = json.loads(pj_raw)
+    pj_doc["spawn_agents"] = "never"
+    if isinstance(pj_doc.get("answers"), dict):
+        pj_doc["answers"]["spawn_agents"] = "never"
+    write(pj_path, json.dumps(pj_doc, indent=2))
+    try:
+        d_cl_resume_never, r_cl_resume_never = hook(proj, {"session_id": "s-cl", "cwd": proj, "tool_name": "Agent",
+                                                           "tool_input": {"resume": "spec-1", "prompt": "Follow up 2"}},
+                                                    event="pre-tool", agent="claude", env=env)
+        d_cl_exp_never, _ = hook(proj, {"session_id": "s-cl", "cwd": proj, "tool_name": "Agent",
+                                        "tool_input": {"resume": "exp-1", "subagent_type": "uak-blueprint-engineer",
+                                                       "prompt": "Try bypass 2"}},
+                                 event="pre-tool", agent="claude", env=env)
+    finally:
+        write(pj_path, pj_raw)
+    check("K1049-1b Claude resumed specialist keeps role (editor write + py + Agent resume under ask/never + "
+          "unrecorded pending resume + lazy capture) while read-only (with agent_name), Explore, uninstalled uak-*, "
+          "and unknown agent_ids remain denied",
+          d_cl_ed is None and d_cl_py is None and d_cl_resume_ask is None and d_cl_resume_never is None and
+          d_cl_res2 is None and d_cl_unrec is None and d_cl_lazy1 is None and d_cl_lazy2 is None and
+          d_cl_ro == "deny" and "read-only" in (r_cl_ro or "").lower() and fresh_pending_kept and
+          d_cl_exp == "deny" and d_cl_exp_res == "ask" and d_cl_exp_never == "deny" and
+          d_cl_uninst == "deny" and d_cl_unk == "deny",
+          (d_cl_ed, r_cl_ed, d_cl_py, r_cl_py, d_cl_resume_ask, r_cl_resume_ask, d_cl_resume_never, r_cl_resume_never,
+           d_cl_res2, r_cl_res2, d_cl_unrec, r_cl_unrec, d_cl_lazy1, d_cl_lazy2, r_cl_lazy2,
+           d_cl_ro, r_cl_ro, fresh_pending_kept, d_cl_exp, d_cl_exp_res, r_cl_exp_res, d_cl_exp_never, d_cl_uninst, d_cl_unk))
+
+    # Codex: turn 1 with agent_type -> resumed turn 2 without agent_type; read-only stays read-only with read-only reason
+    patch_txt = "*** Begin Patch\n*** Add File: Source/Codex.h\n+// hi\n*** End Patch\n"
+    d_cx1, _ = hook(proj, {"session_id": "s-cx", "cwd": proj, "agent_id": "cx-spec",
+                           "agent_type": "uak-blueprint-engineer",
+                           "tool_name": "apply_patch", "tool_input": {"command": patch_txt}},
+                    event="pre-tool", agent="codex", env=env)
+    d_cx2, r_cx2 = hook(proj, {"session_id": "s-cx", "cwd": proj, "agent_id": "cx-spec",
+                               "tool_name": "apply_patch", "tool_input": {"command": patch_txt}},
+                        event="pre-tool", agent="codex", env=env)
+    hook(proj, {"session_id": "s-cx", "cwd": proj, "agent_id": "cx-ro", "agent_type": "uak-code-reviewer"},
+         event="subagent-start", agent="codex", env=env)
+    d_cx_ro, r_cx_ro = hook(proj, {"session_id": "s-cx", "cwd": proj, "agent_id": "cx-ro",
+                                   "tool_name": "apply_patch", "tool_input": {"command": patch_txt}},
+                            event="pre-tool", agent="codex", env=env)
+    check("K1049-1c Codex resumed specialist keeps role and read-only stays denied with read-only reason",
+          d_cx1 is None and d_cx2 is None and d_cx_ro == "deny" and "read-only" in (r_cx_ro or "").lower(),
+          (d_cx1, d_cx2, r_cx2, d_cx_ro, r_cx_ro))
+
+    # Antigravity: resumed child keeps role/readonly; short lastUserInput & ambiguous pending prompts do not cross-bind
+    root_ag = "ag-root-1049"
+    ch_spec = "ag-child-spec-1049"
+    ch_ro = "ag-child-ro-1049"
+    hook(proj, {"conversationId": root_ag, "rootConversationId": root_ag, "cwd": proj,
+                "toolCall": {"name": "invoke_subagent", "args": {"Subagents": [
+                    {"TypeName": "uak-blueprint-engineer", "Role": "BP Eng", "Prompt": "Edit BP_Door"},
+                    {"TypeName": "research", "Role": "Reader", "Prompt": "Read BP_Door"},
+                ]}},
+                "result": json.dumps({"conversationIds": [ch_spec, ch_ro]})},
+         event="post-tool", agent="antigravity", env=env)
+    hook(proj, {"conversationId": ch_spec, "rootConversationId": root_ag, "cwd": proj},
+         event="stop", agent="antigravity", env=env)
+    hook(proj, {"conversationId": ch_ro, "rootConversationId": root_ag, "cwd": proj},
+         event="stop", agent="antigravity", env=env)
+    d_ag_spec, r_ag_spec = hook(proj, {"conversationId": ch_spec, "rootConversationId": root_ag, "cwd": proj,
+                                       "toolCall": {"name": "write_to_file",
+                                                    "args": {"TargetFile": os.path.join(proj, "Source", "Ag.h")}}},
+                                event="pre-tool", agent="antigravity", env=env)
+    d_ag_ro, r_ag_ro = hook(proj, {"conversationId": ch_ro, "rootConversationId": root_ag, "cwd": proj,
+                                   "toolCall": {"name": "write_to_file",
+                                                "args": {"TargetFile": os.path.join(proj, "Source", "AgRo.h")}}},
+                            event="pre-tool", agent="antigravity", env=env)
+    short_match = uak_mod._prompt_matches("ok", "ok, update the blueprint right now")
+    # Ambiguous pending spawns (two roles sharing same prompt) must not bind an unknown child to the write specialist
+    hook(proj, {"conversationId": root_ag, "rootConversationId": root_ag, "cwd": proj,
+                "toolCall": {"name": "invoke_subagent", "args": {"Subagents": [
+                    {"TypeName": "uak-blueprint-engineer", "Role": "BP", "Prompt": "Inspect shared blueprint task 1049"},
+                    {"TypeName": "research", "Role": "Read", "Prompt": "Inspect shared blueprint task 1049"},
+                ]}}},
+         event="pre-tool", agent="antigravity", env=env)
+    d_ag_ambig, _ = hook(proj, {"conversationId": "ag-child-ambig-1049", "rootConversationId": root_ag, "cwd": proj,
+                                "lastUserInput": "Inspect shared blueprint task 1049",
+                                "toolCall": {"name": "write_to_file",
+                                             "args": {"TargetFile": os.path.join(proj, "Source", "Ambig.h")}}},
+                         event="pre-tool", agent="antigravity", env=env)
+    check("K1049-1d Antigravity resumed specialist/research keep roles (with read-only reason); short/ambiguous pending "
+          "prompts cannot escalate",
+          d_ag_spec == "allow" and d_ag_ro == "deny" and "read-only" in (r_ag_ro or "").lower() and
+          not short_match and d_ag_ambig == "deny",
+          (d_ag_spec, r_ag_spec, d_ag_ro, r_ag_ro, short_match, d_ag_ambig))
+
+    # Qwen Code: uninstalled uak-* name cannot bypass strict delegation; installed specialist works
+    hook(proj, {"session_id": "s-qw", "cwd": proj, "agent_id": "qw-fake", "agent_type": "uak-not-installed"},
+         event="subagent-start", agent="qwen", env=env)
+    d_qw_fake, _ = hook(proj, {"session_id": "s-qw", "cwd": proj, "agent_id": "qw-fake",
+                               "tool_name": "write_file",
+                               "tool_input": {"file_path": os.path.join(proj, "Source", "QwFake.h")}},
+                        event="pre-tool", agent="qwen", env=env)
+    hook(proj, {"session_id": "s-qw", "cwd": proj, "agent_id": "qw-real", "agent_type": "uak-blueprint-engineer"},
+         event="subagent-start", agent="qwen", env=env)
+    d_qw_real, r_qw_real = hook(proj, {"session_id": "s-qw", "cwd": proj, "agent_id": "qw-real",
+                                       "tool_name": "write_file",
+                                       "tool_input": {"file_path": os.path.join(proj, "Source", "QwReal.h")}},
+                                event="pre-tool", agent="qwen", env=env)
+    check("K1049-1e Qwen blocks uninstalled uak-* role and allows installed specialist",
+          d_qw_fake == "deny" and d_qw_real is None, (d_qw_fake, d_qw_real, r_qw_real))
+
+    # 2) Headless Python -script= uses forward slashes (no Windows \t / \r escapes)
+    captured_cmds = []
+    orig_run_logged = uak_mod.run_logged
+    orig_norm = uak_mod.norm_user_path
+    try:
+        uak_mod.run_logged = lambda cmd, log_path, cwd=None, echo=None, timeout=None: (captured_cmds.append(list(cmd)) or (0, False))
+        uak_mod.norm_user_path = lambda p: r"C:\DevProj\AgentKit\.local\tmp\run_script.py"
+        ctx = uak_mod.Context(None)
+        ctx._project = uak_mod.Project(proj)
+        args_ns = type("A", (), {"file": "dummy.py", "force": True, "timeout": 30, "json": True, "shared_saved": True})()
+        uak_mod._py_headless_run(ctx, args_ns, "", log_name="py")
+    finally:
+        uak_mod.run_logged = orig_run_logged
+        uak_mod.norm_user_path = orig_norm
+    script_flags = [tok for tok in (captured_cmds[0] if captured_cmds else []) if tok.startswith("-script=")]
+    check("K1049-2 _py_headless_run normalizes backslashes in -script= to forward slashes",
+          len(script_flags) == 1 and "\\" not in script_flags[0] and
+          script_flags[0] == "-script=C:/DevProj/AgentKit/.local/tmp/run_script.py",
+          script_flags)
+
+    # 3) Perforce PWD override (uak.py, vcs.py, detect.py, hookrules.py) + changelist workspace error context
+    p4_proj, p4_env = new_project("p1049_p4", vcs="")
+    write(os.path.join(p4_proj, ".p4config"), "P4CLIENT=Dev_Main\nP4USER=devuser\nP4PORT=perforce:1666\n")
+    fake_bin = os.path.join(WORK, "bin_1049_p4")
+    os.makedirs(fake_bin, exist_ok=True)
+    pwd_log = os.path.join(WORK, "p4_1049_pwd.log")
+    fake_p4 = os.path.join(fake_bin, "p4")
+    write(fake_p4, "#!/usr/bin/env python3\n"
+          "import os, sys\n"
+          "with open(%r, 'a', encoding='utf-8') as f:\n"
+          "    f.write(os.environ.get('PWD', '') + '\\t' + ' '.join(sys.argv[1:]) + '\\n')\n"
+          "args = sys.argv[1:]\n"
+          "fail_client = os.environ.get('FAKE_P4_BAD_CLIENT') == '1'\n"
+          "if args == ['login', '-s']:\n"
+          "    print('User devuser ticket expires in 10 hours.')\n"
+          "    sys.exit(0)\n"
+          "if args[:1] == ['set']:\n"
+          "    if fail_client:\n"
+          "        print('P4CLIENT=DevPC (set)')\n"
+          "        print('P4CONFIG=.p4config (enviro)')\n"
+          "    else:\n"
+          "        print('P4CLIENT=Dev_Main (config \\'.p4config\\')')\n"
+          "        print('P4USER=devuser')\n"
+          "    sys.exit(0)\n"
+          "if args == ['change', '-o']:\n"
+          "    if fail_client:\n"
+          "        sys.stderr.write(\"Client 'DevPC' unknown - use 'client' command to create it.\\n\")\n"
+          "        sys.exit(1)\n"
+          "    print('Change:\\tnew\\n\\nClient:\\tDev_Main\\n\\nDescription:\\n\\t<enter description here>\\n')\n"
+          "    sys.exit(0)\n"
+          "if args == ['change', '-i']:\n"
+          "    sys.stdin.read()\n"
+          "    print('Change 4242 created.')\n"
+          "    sys.exit(0)\n"
+          "if args[-1:] == ['info']:\n"
+          "    print(os.environ.get('PWD', ''))\n"
+          "    sys.exit(0)\n"
+          "print('ok')\n" % pwd_log)
+    os.chmod(fake_p4, 0o755)
+    p4_env["PATH"] = fake_bin + os.pathsep + p4_env.get("PATH", "")
+    p4_env["PWD"] = "/c/wrong/gitbash/folder"
+    p4_env["UAK_OFFLINE"] = "0"
+    rc_p4s, out_p4s = setup(p4_proj, p4_env, ["--yes", "--agents", "claude", "--vcs", "perforce", "--no-overlay"])
+    if os.path.exists(pwd_log):
+        os.remove(pwd_log)
+    rc_st, out_st, err_st = uak_run(p4_proj, ["start", "p4 pwd test"], env=p4_env)
+    p4_env_bad = dict(p4_env, FAKE_P4_BAD_CLIENT="1")
+    rc_cl_bad, out_cl_bad, err_cl_bad = uak_run(p4_proj, ["cl", "bad client test", "--new"], env=p4_env_bad)
+    # Also exercise _redactor, vcs.Perforce._p4 / login_state, detect.vcs, hookrules.make_writable
+    orig_path = os.environ.get("PATH", "")
+    orig_pwd = os.environ.get("PWD")
+    try:
+        os.environ["PATH"] = fake_bin + os.pathsep + orig_path
+        os.environ["PWD"] = "/c/wrong/gitbash/folder"
+        p4_proj_obj = uak_mod.Project(p4_proj)
+        uak_mod._redactor(p4_proj_obj)
+        sys.path.insert(0, os.path.join(SRC, "src"))
+        from agentkit import vcs as vcs_mod, detect as detect_mod, hookrules as hr_mod
+        class _NullConsole(object):
+            def warn(self, _m): pass
+            def info(self, _m): pass
+        pf = vcs_mod.Perforce(_NullConsole(), offline=False)
+        pf.login_state(cwd=p4_proj)
+        pf._p4(os.path.join(p4_proj, ".p4config"), "fstat")
+        det_dir = os.path.join(WORK, "p1049_det_only")
+        os.makedirs(det_dir, exist_ok=True)
+        detect_mod.vcs(det_dir)
+        ro_file = os.path.join(p4_proj, "AgentKit", "rules", "temp_1049.txt")
+        write(ro_file, "x")
+        os.chmod(ro_file, 0o444)
+        hr_env_seen = []
+        class _HrDone(object):
+            stdout = b"ok\n"
+        def _hr_run(cmd, **kw):
+            hr_env_seen.append((kw.get("env") or {}).get("PWD"))
+            os.chmod(ro_file, 0o644)
+            return _HrDone()
+        hr_mod.make_writable(ro_file, p4_proj, run=_hr_run)
+        os.remove(ro_file)
+    finally:
+        os.environ["PATH"] = orig_path
+        if orig_pwd is None:
+            os.environ.pop("PWD", None)
+        else:
+            os.environ["PWD"] = orig_pwd
+    logged_pwds = [line.split("\t", 1)[0] for line in open(pwd_log, encoding="utf-8").read().splitlines() if line.strip()]
+    bad_pwds = [pw for pw in logged_pwds if pw == "/c/wrong/gitbash/folder" or not pw]
+    check("K1049-3 every p4 call overrides Git Bash PWD (uak, vcs, detect, hookrules) and changelist error names workspace",
+          rc_p4s == 0 and rc_st == 0 and "Task changelist 4242 created" in out_st and
+          rc_cl_bad != 0 and "workspace: DevPC (set)" in (out_cl_bad + err_cl_bad) and
+          len(logged_pwds) >= 5 and not bad_pwds and hr_env_seen == [os.path.abspath(p4_proj)],
+          (rc_p4s, rc_st, out_st[-200:], rc_cl_bad, (out_cl_bad + err_cl_bad)[-200:], logged_pwds, bad_pwds, hr_env_seen))
+
+    # 4) AgentKitGraph CreateComment order + ParseColor validation + GRAPH_SELFTEST_PY comment assertions
+    cpp_text = open(os.path.join(SRC, "content", "graph_plugin", "Source", "AgentKitGraph", "Private",
+                                 "AgentKitGraphLibrary.cpp"), encoding="utf-8").read()
+    m_cc = re.search(r"CreateComment\([^)]*\)\s*\{(.*?)\n\t\}", cpp_text, re.S)
+    cc_body = m_cc.group(1) if m_cc else ""
+    fin_idx = cc_body.find("Creator.Finalize();")
+    com_idx = cc_body.find("Comment->OnRenameNode(Text);")
+    col_idx = cc_body.find("Comment->CommentColor = Color;")
+    not_idx = cc_body.find("Graph->NotifyGraphChanged();")
+    cpp_ok = (0 <= fin_idx < com_idx and fin_idx < col_idx and col_idx < not_idx and
+              "ParseUnitFloat(" in cpp_text and 'ParseIntoArray(Parts, TEXT(","), false)' in cpp_text)
+    gp_proj, gp_env = new_project("p1049_graph", vcs="git")
+    rc_gs, _ = setup(gp_proj, gp_env, BRIDGE + ["--agents", "claude", "--graph-plugin", "--no-overlay"], engine=E57)
+    dll_path = os.path.join(gp_proj, "Plugins", "AgentKitGraph", "Binaries", "Linux", "libUnrealEditor-AgentKitGraph.so")
+    os.makedirs(os.path.dirname(dll_path), exist_ok=True)
+    header_names = re.findall(r"UFUNCTION\([^)]*\)\s*static\s+\w+\s+(\w+)\s*\(",
+                              open(os.path.join(gp_proj, "Plugins", "AgentKitGraph", "Source", "AgentKitGraph",
+                                                "Public", "AgentKitGraphLibrary.h"), encoding="utf-8").read())
+    with open(dll_path, "wb") as f:
+        f.write(b"fake-elf" + b"\x00" * 1200 + b"\x00".join(n.encode("ascii") for n in header_names))
+    gp_env["UAK_FAKE_UNREAL"] = os.path.join(os.path.dirname(__file__), "fixtures", "fake_unreal")
+    gp_env["UAK_EDITOR_STATE"] = "stopped"
+    rc_gt_ok, out_gt_ok, err_gt_ok = uak_run(gp_proj, ["graph-selftest", "--headless", "--json"], env=gp_env)
+    gp_env_bad = dict(gp_env, UAK_FAKE_GRAPH="badcomment")
+    rc_gt_bad, out_gt_bad, err_gt_bad = uak_run(gp_proj, ["graph-selftest", "--headless", "--json"], env=gp_env_bad)
+    check("K1049-4 CreateComment applies text/colour via OnRenameNode after Finalize(), ParseColor validates floats, "
+          "and graph-selftest passes with real comment properties while catching default Comment/grey regressions",
+          cpp_ok and rc_gs == 0 and rc_gt_ok == 0 and rc_gt_bad != 0 and
+          "did not keep its text" in (out_gt_bad + err_gt_bad),
+          (cpp_ok, rc_gs, rc_gt_ok, out_gt_ok[-200:], rc_gt_bad, (out_gt_bad + err_gt_bad)[-300:]))
+
+    # 5) uak backup PermissionError retry, clean EXIT_ENV error, empty stamp cleanup, mode preservation, atomic restore
+    bk_proj, bk_env = new_project("p1049_backup", vcs="git")
+    rc_bs, _ = setup(bk_proj, bk_env, ["--yes", "--agents", "claude", "--no-overlay"])
+    sample = os.path.join(bk_proj, "Source", "BkTest.sh")
+    write(sample, "#!/bin/sh\necho original-1049\n")
+    os.chmod(sample, 0o755)
+    attempts = [0]
+    def _flaky():
+        attempts[0] += 1
+        if attempts[0] < 3:
+            raise PermissionError(13, "transient lock")
+        return "ok"
+    retry_ok = uak_mod._backup_io_retry(_flaky, retries=4, delay=0.001) == "ok" and attempts[0] == 3
+    # Snapshot cleanly first, modify, restore, and verify executable mode 0o755 is preserved
+    rc_bk1, _, _ = uak_run(bk_proj, ["backup", sample], env=bk_env)
+    write(sample, "#!/bin/sh\necho modified-1049\n")
+    rc_rst_ok, _, _ = uak_run(bk_proj, ["backup", "--restore", sample], env=bk_env)
+    mode_preserved = (os.stat(sample).st_mode & 0o777) == 0o755 and "original-1049" in open(sample, encoding="utf-8").read()
+    # Now simulate permanent PermissionError during snapshot and during atomic restore
+    bk_root = os.path.join(bk_proj, "AgentKit", ".local", "backups")
+    stamps_before = sorted(d for d in os.listdir(bk_root) if os.path.isdir(os.path.join(bk_root, d)))
+    orig_copyfile = shutil.copyfile
+    orig_replace = os.replace
+    uak_copy_err = None
+    uak_rst_err = None
+    try:
+        ctx_bk = uak_mod.Context(None)
+        ctx_bk._project = uak_mod.Project(bk_proj)
+        uak_mod.shutil.copyfile = lambda s, d: (_ for _ in ()).throw(PermissionError(13, "locked by editor"))
+        a_snap = type("A", (), {"list": False, "restore": False, "files": [sample], "keep": None, "json": False})()
+        try:
+            uak_mod.cmd_backup(ctx_bk, a_snap)
+        except uak_mod.UakError as exc:
+            uak_copy_err = (exc.code, exc.message)
+    finally:
+        uak_mod.shutil.copyfile = orig_copyfile
+    stamps_after_fail = sorted(d for d in os.listdir(bk_root) if os.path.isdir(os.path.join(bk_root, d)))
+    write(sample, "#!/bin/sh\necho locked-1049\n")
+    try:
+        ctx_bk = uak_mod.Context(None)
+        ctx_bk._project = uak_mod.Project(bk_proj)
+        uak_mod.os.replace = lambda s, d: (_ for _ in ()).throw(PermissionError(13, "target locked"))
+        a_rst = type("A", (), {"list": False, "restore": True, "task": False, "files": [sample],
+                               "stamp": None, "force": False, "json": False})()
+        try:
+            uak_mod.cmd_backup(ctx_bk, a_rst)
+        except uak_mod.UakError as exc:
+            uak_rst_err = (exc.code, exc.message)
+    finally:
+        uak_mod.os.replace = orig_replace
+    leftover_tmps = [n for n in os.listdir(os.path.dirname(sample)) if n.startswith(".uak-rst-")]
+    sample_intact = "locked-1049" in open(sample, encoding="utf-8").read()
+    check("K1049-5 uak backup retries transient PermissionError, preserves POSIX +x mode on restore, raises EXIT_ENV "
+          "cleanly without orphan stamp, and atomic restore leaves locked target intact with no leftover temp file",
+          rc_bs == 0 and retry_ok and rc_bk1 == 0 and rc_rst_ok == 0 and mode_preserved and
+          uak_copy_err is not None and uak_copy_err[0] == uak_mod.EXIT_ENV and "cannot snapshot" in uak_copy_err[1] and
+          stamps_after_fail == stamps_before and
+          uak_rst_err is not None and uak_rst_err[0] == uak_mod.EXIT_ENV and "cannot restore" in uak_rst_err[1] and
+          sample_intact and not leftover_tmps,
+          (retry_ok, rc_bk1, rc_rst_ok, mode_preserved, uak_copy_err, stamps_before, stamps_after_fail,
+           uak_rst_err, sample_intact, leftover_tmps))
+
+    # 6) uak start warns when AgentKitGraph C++ source is newer than its compiled DLL
+    old_t = time.time() - 7200
+    os.utime(dll_path, (old_t, old_t))
+    cpp_in_proj = os.path.join(gp_proj, "Plugins", "AgentKitGraph", "Source", "AgentKitGraph", "Private",
+                               "AgentKitGraphLibrary.cpp")
+    now_t = time.time()
+    os.utime(cpp_in_proj, (now_t, now_t))
+    rc_st_dll, out_st_dll, err_st_dll = uak_run(gp_proj, ["start", "check stale dll"], env=gp_env)
+    check("K1049-6 uak start warns when AgentKitGraph C++ source is newer than compiled DLL",
+          rc_st_dll == 0 and "AgentKitGraph plugin: compiled from older sources." in out_st_dll,
+          (rc_st_dll, out_st_dll[-300:], err_st_dll[-200:]))
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -20238,7 +20667,7 @@ def main():
                t_99_more_hooks, t_99_hook_review, t_99_test_file, t_99_checks, t_991_revised_plan,
                t_101_patch_audit, t_102_project_rules, t_103_review_fixes, t_104_audit_fixes,
                t_1043_overlay_and_antigravity, t_1044_sweep_bar, t_1045_multisession,
-               t_1046_antigravity_and_ephemeral, t_1047_antigravity_hardening):
+               t_1046_antigravity_and_ephemeral, t_1047_antigravity_hardening, t_1049_kit_problems):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

@@ -206,6 +206,49 @@ namespace
 		OutHeight = 48 + 24 * FMath::Max(Inputs, Outputs);
 	}
 
+	bool ParseUnitFloat(const FString& Raw, float& OutValue)
+	{
+		const FString Trimmed = Raw.TrimStartAndEnd();
+		if (Trimmed.IsEmpty())
+		{
+			return false;
+		}
+		int32 Start = 0;
+		if (Trimmed[0] == TEXT('+'))
+		{
+			Start = 1;
+		}
+		bool HasDigit = false;
+		bool HasDot = false;
+		for (int32 Index = Start; Index < Trimmed.Len(); ++Index)
+		{
+			const TCHAR Ch = Trimmed[Index];
+			if (Ch >= TEXT('0') && Ch <= TEXT('9'))
+			{
+				HasDigit = true;
+			}
+			else if (Ch == TEXT('.') && !HasDot)
+			{
+				HasDot = true;
+			}
+			else
+			{
+				return false;
+			}
+		}
+		if (!HasDigit)
+		{
+			return false;
+		}
+		const float Value = FCString::Atof(*Trimmed);
+		if (!FMath::IsFinite(Value) || Value < 0.0f || Value > 1.0f)
+		{
+			return false;
+		}
+		OutValue = Value;
+		return true;
+	}
+
 	bool ParseColor(const FString& Text, const FString& Seed, FLinearColor& OutColor)
 	{
 		static const TMap<FString, FLinearColor> Named = {
@@ -230,13 +273,18 @@ namespace
 			return true;
 		}
 		TArray<FString> Parts;
-		Trimmed.ParseIntoArray(Parts, TEXT(","), true);
+		Trimmed.ParseIntoArray(Parts, TEXT(","), false);
 		if (Parts.Num() == 3 || Parts.Num() == 4)
 		{
-			const float R = FCString::Atof(*Parts[0]);
-			const float G = FCString::Atof(*Parts[1]);
-			const float B = FCString::Atof(*Parts[2]);
-			const float A = Parts.Num() == 4 ? FCString::Atof(*Parts[3]) : 1.0f;
+			float R = 0.0f;
+			float G = 0.0f;
+			float B = 0.0f;
+			float A = 1.0f;
+			if (!ParseUnitFloat(Parts[0], R) || !ParseUnitFloat(Parts[1], G) || !ParseUnitFloat(Parts[2], B) ||
+				(Parts.Num() == 4 && !ParseUnitFloat(Parts[3], A)))
+			{
+				return false;
+			}
 			OutColor = FLinearColor(R, G, B, A);
 			return true;
 		}
@@ -247,13 +295,19 @@ namespace
 	{
 		FGraphNodeCreator<UEdGraphNode_Comment> Creator(*Graph);
 		UEdGraphNode_Comment* Comment = Creator.CreateNode(false);
-		Comment->NodePosX = X;
-		Comment->NodePosY = Y;
-		Comment->NodeWidth = FMath::Max(Width, 100);
-		Comment->NodeHeight = FMath::Max(Height, 60);
-		Comment->NodeComment = Text;
-		Comment->CommentColor = Color;
 		Creator.Finalize();
+		if (Comment)
+		{
+			// Apply properties AFTER Finalize(): PostPlacedNewNode() resets NodeComment and CommentColor to defaults.
+			Comment->Modify();
+			Comment->NodePosX = X;
+			Comment->NodePosY = Y;
+			Comment->NodeWidth = FMath::Max(Width, 100);
+			Comment->NodeHeight = FMath::Max(Height, 60);
+			Comment->OnRenameNode(Text);
+			Comment->CommentColor = Color;
+			Graph->NotifyGraphChanged();
+		}
 		return Comment;
 	}
 
@@ -531,6 +585,10 @@ FString UAgentKitGraphLibrary::AddComment(UBlueprint* Blueprint, FName GraphName
 	}
 	Graph->Modify();
 	UEdGraphNode_Comment* Comment = CreateComment(Graph, Text, X, Y, Width, Height, Parsed);
+	if (!Comment)
+	{
+		return Fail(TEXT("could not create comment node"));
+	}
 	FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
 	TSharedRef<FJsonObject> Result = Ok();
 	Result->SetObjectField(TEXT("node"), NodeToJson(Comment));
@@ -577,6 +635,10 @@ FString UAgentKitGraphLibrary::AddCommentAroundNodes(UBlueprint* Blueprint, FNam
 	const int32 HeaderHeight = 36;
 	Graph->Modify();
 	UEdGraphNode_Comment* Comment = CreateComment(Graph, Text, MinX - Pad, MinY - Pad - HeaderHeight, (MaxX - MinX) + 2 * Pad, (MaxY - MinY) + 2 * Pad + HeaderHeight, Parsed);
+	if (!Comment)
+	{
+		return Fail(TEXT("could not create comment node"));
+	}
 	FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
 	TSharedRef<FJsonObject> Result = Ok();
 	Result->SetObjectField(TEXT("node"), NodeToJson(Comment));
