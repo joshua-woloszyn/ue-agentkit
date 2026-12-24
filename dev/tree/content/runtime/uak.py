@@ -93,7 +93,7 @@ except ImportError:  # pragma: no cover
     def _html_unescape(s):
         return s
 
-UAK_VERSION = "10.48"
+UAK_VERSION = "10.49"
 # The newest Unreal Engine this kit was checked against (the same value as CHECKED_ENGINE in setup's
 # agentkit/__init__.py). On a newer engine everything still runs, but what the kit says about the editor link (how its
 # MCP server starts, tool names, Python) describes this version: `uak doctor` and setup say so.
@@ -446,11 +446,11 @@ def _quiet(kw):
     return kw
 
 
-def capture(cmd, timeout=20):
+def capture(cmd, timeout=20, cwd=None, env=None):
     """Run quietly; return (exit code, decoded stdout) or (None, '') if it could not start."""
     try:
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           stdin=subprocess.DEVNULL, timeout=timeout, **_quiet({}))
+                           stdin=subprocess.DEVNULL, timeout=timeout, cwd=cwd, env=env, **_quiet({}))
     except (OSError, subprocess.SubprocessError):
         return None, ""
     return p.returncode, p.stdout.decode("utf-8", "replace")
@@ -4592,7 +4592,9 @@ def _py_headless_run(ctx, a, code_text, log_name="py", echo=None, command="py --
     if not plugins.is_enabled("PythonScriptPlugin"):
         OUT.warn("PythonScriptPlugin %s; -run=pythonscript will fail"
                  % _python_plugin_gap(plugins, os.path.basename(p.uproject)))
-    cmd = [editor_cmd, p.uproject, "-run=pythonscript", "-script=" + script, "-unattended", "-nopause",
+    # Forward slashes: UE's ExecutePythonScript commandlet treats \t/\r/\n in -script= as escape sequences on Windows
+    script_arg = script.replace("\\", "/")
+    cmd = [editor_cmd, p.uproject, "-run=pythonscript", "-script=" + script_arg, "-unattended", "-nopause",
            "-nosplash", "-nullrhi", "-nosound"]
     if TEST_USERDIR_ISOLATION and not getattr(a, "shared_saved", False):
         userdir = _isolated_userdir(p)
@@ -4766,6 +4768,7 @@ GRAPH_SELFTEST_PY = r"""
 # AgentKitGraphLibrary calls that need no editor window (FocusGraph and ScreenshotGraph are only checked to exist),
 # compiles, then deletes the asset (unless KEEP). Prints one JSON report line.
 import json
+import re
 import traceback
 import unreal
 
@@ -4802,6 +4805,13 @@ def call(result_text):
 
 def guids_of(data):
     return [n.get("guid") for n in data.get("nodes", []) if n.get("guid")]
+
+
+def _parse_ue_color(text):
+    m = re.match(r"^\(R=([-\d.]+),G=([-\d.]+),B=([-\d.]+)(?:,A=([-\d.]+))?\)$", str(text or "").strip())
+    if not m:
+        return None
+    return (float(m.group(1)), float(m.group(2)), float(m.group(3)))
 
 
 REBUILD = ("save and close the editor, run `uak build` (a full build: Live Coding cannot add the plugin's new "
@@ -4861,12 +4871,22 @@ def list_nodes():
 
 
 def add_comment():
-    call(state["lib"].add_comment(state["bp"], GRAPH, "AgentKit self-test comment", -600, -400, 400, 120, "teal"))
-    new = [g for g in guids_of(call(state["lib"].list_nodes(state["bp"], GRAPH))) if g not in state["guids0"]]
-    if len(new) != 1:
-        raise RuntimeError("expected 1 new node after add_comment, found %d" % len(new))
-    state["comment"] = new[0]
-    return "comment node %s" % new[0]
+    want_text = "AgentKit self-test comment"
+    res = call(state["lib"].add_comment(state["bp"], GRAPH, want_text, -600, -400, 400, 120, "teal"))
+    nodes = call(state["lib"].list_nodes(state["bp"], GRAPH)).get("nodes", [])
+    new_nodes = [n for n in nodes if n.get("guid") and n.get("guid") not in state["guids0"]]
+    if len(new_nodes) != 1:
+        raise RuntimeError("expected 1 new node after add_comment, found %d" % len(new_nodes))
+    node = new_nodes[0]
+    got_text = node.get("comment") if "comment" in node else (res.get("node") or {}).get("comment")
+    if got_text != want_text:
+        raise RuntimeError("add_comment did not keep its text: expected %r, got %r" % (want_text, got_text))
+    got_color = node.get("color") if "color" in node else (res.get("node") or {}).get("color")
+    rgb = _parse_ue_color(got_color)
+    if not rgb or not (rgb[0] < 0.30 and rgb[1] > 0.45 and rgb[2] > 0.40):
+        raise RuntimeError("add_comment did not keep teal colour: got %r" % (got_color,))
+    state["comment"] = node["guid"]
+    return "comment node %s" % node["guid"]
 
 
 def export():
@@ -4898,9 +4918,21 @@ def delete_nodes():
 def comment_around():
     if not state["guids0"]:
         return "skipped: the new Blueprint has no nodes to surround"
-    call(state["lib"].add_comment_around_nodes(state["bp"], GRAPH, state["guids0"],
-                                              "Self-test: placeholder events. What: nothing yet. Why: engine default",
-                                              "orange", 40))
+    want_text = "Self-test: placeholder events. What: nothing yet. Why: engine default"
+    before = set(guids_of(call(state["lib"].list_nodes(state["bp"], GRAPH))))
+    res = call(state["lib"].add_comment_around_nodes(state["bp"], GRAPH, state["guids0"],
+                                                     want_text, "orange", 40))
+    nodes = call(state["lib"].list_nodes(state["bp"], GRAPH)).get("nodes", [])
+    added = [n for n in nodes if n.get("guid") and n.get("guid") not in before]
+    node = added[0] if added else (res.get("node") or {})
+    got_text = node.get("comment")
+    if got_text != want_text:
+        raise RuntimeError("add_comment_around_nodes did not keep its text: expected %r, got %r"
+                           % (want_text, got_text))
+    got_color = node.get("color")
+    rgb = _parse_ue_color(got_color)
+    if not rgb or not (rgb[0] > 0.70 and rgb[1] > 0.35 and rgb[2] < 0.35):
+        raise RuntimeError("add_comment_around_nodes did not keep orange colour: got %r" % (got_color,))
     return "comment box around %d nodes" % len(state["guids0"])
 
 
@@ -7451,7 +7483,7 @@ def _snapshot_problem(project, snap):
     want = snap.get("sha256")
     if want:
         try:
-            if _file_sha256(dest) != want:
+            if _backup_io_retry(lambda: _file_sha256(dest)) != want:
                 return ("its snapshot changed after `uak backup` took it, so it is not that version any more; "
                         "nothing was restored")
         except (OSError, IOError):
@@ -7518,12 +7550,54 @@ def _backup_index(project):
     return os.path.join(backups_root(project), "index.jsonl")
 
 
+_BACKUP_TRANSIENT_WINERRORS = (5, 32, 33)    # ACCESS_DENIED, SHARING_VIOLATION, LOCK_VIOLATION
+
+
+def _backup_io_retry(fn, retries=4, delay=0.15):
+    """Run a backup file I/O step, retrying briefly on transient permission or Windows sharing locks."""
+    for attempt in range(retries):
+        try:
+            return fn()
+        except OSError as exc:
+            transient = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in _BACKUP_TRANSIENT_WINERRORS
+            if not transient or attempt + 1 >= retries:
+                raise
+            time.sleep(delay * (attempt + 1))
+
+
+def _backup_atomic_copy(src, dst):
+    """Copy `src` onto `dst` via a short temp file in dst's folder so a locked target is never half-written."""
+    folder = os.path.dirname(dst) or "."
+    _backup_io_retry(lambda: ensure_dir(folder))
+    tmp = os.path.join(folder, ".uak-rst-%s.tmp" % uuid.uuid4().hex[:8])
+    try:
+        _backup_io_retry(lambda: shutil.copyfile(src, tmp))
+        if os.path.exists(dst):
+            try:
+                shutil.copymode(dst, tmp)
+            except OSError:
+                pass
+        _backup_io_retry(lambda: os.replace(tmp, dst))
+    except OSError:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _read_backup_index(project):
     out = []
     path = _backup_index(project)
     if not os.path.isfile(path):
         return out
-    for line in read_text(path).splitlines():
+    try:
+        text = _backup_io_retry(lambda: read_text(path))
+    except (OSError, IOError) as exc:
+        raise UakError("cannot read snapshot index %s: %s" % (path, exc), EXIT_ENV,
+                       hint="Close any program locking the snapshots folder or check folder permissions, then retry.")
+    for line in text.splitlines():
         try:
             obj = json.loads(line)
         except ValueError:
@@ -7547,7 +7621,10 @@ def _prune_backups(project, keep=BACKUPS_KEEP):
     """Keep the newest `keep` snapshot folders, and every folder of the current task when it started in the last two
     weeks (`uak backup --restore --task` needs each file's first snapshot of the task, however many came after)."""
     root = backups_root(project)
-    stamps = sorted(d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d))) if os.path.isdir(root) else []
+    try:
+        stamps = sorted(d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d))) if os.path.isdir(root) else []
+    except OSError:
+        return
     since = str(load_session(project).get("task_started") or "")
     started = _parse_iso(since)
     # a task older than two weeks (nobody ran `uak start` since) protects nothing: the folder must not grow forever
@@ -7589,18 +7666,44 @@ def cmd_backup(ctx, a):
         rel, full = _backup_rel(p, f)
         if not os.path.isfile(full):
             raise UakError("not a file: %s" % f, EXIT_USAGE)
-        size = os.path.getsize(full)
+        try:
+            size = _backup_io_retry(lambda: os.path.getsize(full))
+        except (OSError, IOError) as exc:
+            if not done:
+                shutil.rmtree(os.path.join(root, stamp), ignore_errors=True)
+            raise UakError("cannot snapshot %s: %s" % (rel, exc), EXIT_ENV,
+                           hint="Close any program holding the file open (such as Unreal Editor) or check folder "
+                                "permissions, then retry.")
         if size > BACKUP_WARN_MB * 1024 * 1024:
             OUT.warn("%s is %d MB; the snapshot takes as much disk" % (rel, size // (1024 * 1024)))
         dest = os.path.join(root, stamp, *rel.split("/"))
         announce(["copy", full, dest])
         if not OUT.dry_run:
-            ensure_dir(os.path.dirname(dest))
-            shutil.copyfile(full, dest)          # copyfile: a read-only (checked-in) source gives a writable copy
-            with open(_backup_index(p), "a", encoding="utf-8") as idx:
-                idx.write(json.dumps({"t": iso_now(), "ts": round(time.time(), 3), "stamp": stamp, "rel": rel,
-                                      "source": full, "dest": dest,
-                                      "size": size, "sha256": _file_sha256(dest)}, sort_keys=True) + "\n")
+            copied = False
+            try:
+                _backup_io_retry(lambda: ensure_dir(os.path.dirname(dest)))
+                # copyfile: a read-only (checked-in) source gives a writable copy
+                _backup_io_retry(lambda: shutil.copyfile(full, dest))
+                copied = True
+                digest = _backup_io_retry(lambda: _file_sha256(dest))
+                line = json.dumps({"t": iso_now(), "ts": round(time.time(), 3), "stamp": stamp, "rel": rel,
+                                   "source": full, "dest": dest, "size": size, "sha256": digest},
+                                  sort_keys=True) + "\n"
+                def _append_idx():
+                    with open(_backup_index(p), "a", encoding="utf-8") as idx:
+                        idx.write(line)
+                _backup_io_retry(_append_idx)
+            except (OSError, IOError) as exc:
+                if copied:
+                    try:
+                        os.remove(dest)
+                    except OSError:
+                        pass
+                if not done:
+                    shutil.rmtree(os.path.join(root, stamp), ignore_errors=True)
+                raise UakError("cannot snapshot %s: %s" % (rel, exc), EXIT_ENV,
+                               hint="Close any program holding the file open (such as Unreal Editor) or check folder "
+                                    "permissions, then retry.")
         done.append({"file": rel, "snapshot": dest, "size": size})
     keep = _backups_keep(a)
     if not OUT.dry_run:
@@ -7621,7 +7724,12 @@ def _read_backup_index_raw(project):
     out = []
     path = _backup_index(project)
     if os.path.isfile(path):
-        for line in read_text(path).splitlines():
+        try:
+            text = _backup_io_retry(lambda: read_text(path))
+        except (OSError, IOError) as exc:
+            raise UakError("cannot read snapshot index %s: %s" % (path, exc), EXIT_ENV,
+                           hint="Close any program locking the snapshots folder or check folder permissions, then retry.")
+        for line in text.splitlines():
             try:
                 obj = json.loads(line)
             except ValueError:
@@ -7716,7 +7824,13 @@ def _backup_restore_task(ctx, a, p):
                 refused.append((rel, "a binary asset while the editor has the project open (save and close it, "
                                      "or --force)"))
                 continue
-        if os.path.exists(full) and not (os.stat(full).st_mode & stat.S_IWUSR):
+        try:
+            exists = os.path.exists(full)
+            readonly = exists and not (os.stat(full).st_mode & stat.S_IWUSR)
+        except OSError as exc:
+            refused.append((rel, "cannot be checked (%s)" % exc))
+            continue
+        if readonly:
             refused.append((rel, "read-only, not opened in version control (Perforce: `p4 edit` it first)"))
             continue
         plan.append((rel, full, snap))
@@ -7751,24 +7865,36 @@ def _backup_restore_task(ctx, a, p):
         while os.path.exists(os.path.join(root, safety)):        # a second undo in the same second keeps the first
             safety = "%s-before-undo-%d" % (timestamp(), n)
             n += 1
-        with open(_backup_index(p), "a", encoding="utf-8") as idx:
+        safety_written = 0
+        try:
             for rel, full, _snap in plan:
                 if not os.path.isfile(full):
                     continue
                 dest = os.path.join(root, safety, *rel.split("/"))
-                ensure_dir(os.path.dirname(dest))
-                shutil.copyfile(full, dest)
-                idx.write(json.dumps({"t": iso_now(), "ts": round(time.time(), 3), "stamp": safety, "rel": rel,
-                                      "source": full, "dest": dest,
-                                      "size": os.path.getsize(full), "sha256": _file_sha256(dest),
-                                      "note": "before task undo"}, sort_keys=True) + "\n")
+                _backup_io_retry(lambda d=dest: ensure_dir(os.path.dirname(d)))
+                _backup_io_retry(lambda f_src=full, d=dest: shutil.copyfile(f_src, d))
+                fsize = _backup_io_retry(lambda f_src=full: os.path.getsize(f_src))
+                digest = _backup_io_retry(lambda d=dest: _file_sha256(d))
+                line = json.dumps({"t": iso_now(), "ts": round(time.time(), 3), "stamp": safety, "rel": rel,
+                                   "source": full, "dest": dest, "size": fsize, "sha256": digest,
+                                   "note": "before task undo"}, sort_keys=True) + "\n"
+                def _append_safety(ln=line):
+                    with open(_backup_index(p), "a", encoding="utf-8") as idx:
+                        idx.write(ln)
+                _backup_io_retry(_append_safety)
+                safety_written += 1
+        except (OSError, IOError) as exc:
+            if not safety_written:
+                shutil.rmtree(os.path.join(root, safety), ignore_errors=True)
+            raise UakError("cannot write safety snapshot before task undo: %s" % exc, EXIT_ENV,
+                           hint="Close any program holding the file open (such as Unreal Editor) or check folder "
+                                "permissions, then retry.")
     restored = []
     for rel, full, snap in plan:
         announce(["copy", snap["dest"], full])
         if not OUT.dry_run:
             try:
-                ensure_dir(os.path.dirname(full))
-                shutil.copyfile(snap["dest"], full)
+                _backup_atomic_copy(snap["dest"], full)
             except (OSError, IOError) as exc:
                 refused.append((rel, "could not be written (%s); the current version is in %s" % (exc, safety)))
                 continue
@@ -7831,13 +7957,24 @@ def _backup_restore(ctx, a, p):
                                     "editor), then restore; --force overrides.")
         # the mode bits, not os.access: Perforce marks unopened files read-only, and an administrator account could
         # write through that bit, which is exactly what must not happen
-        if os.path.exists(full) and not (os.stat(full).st_mode & stat.S_IWUSR):
+        try:
+            exists = os.path.exists(full)
+            readonly = exists and not (os.stat(full).st_mode & stat.S_IWUSR)
+        except OSError as exc:
+            raise UakError("cannot restore %s: %s" % (rel, exc), EXIT_ENV,
+                           hint="Close any program holding the file open (such as Unreal Editor) or check folder "
+                                "permissions, then retry.")
+        if readonly:
             raise UakError("%s is read-only (not opened in version control); uak never clears the read-only bit"
                            % rel, EXIT_USAGE, hint="Open it first (Perforce: `p4 edit`), then restore.")
         announce(["copy", snap["dest"], full])
         if not OUT.dry_run:
-            ensure_dir(os.path.dirname(full))
-            shutil.copyfile(snap["dest"], full)
+            try:
+                _backup_atomic_copy(snap["dest"], full)
+            except (OSError, IOError) as exc:
+                raise UakError("cannot restore %s: %s" % (rel, exc), EXIT_ENV,
+                               hint="Close any program holding the file open (such as Unreal Editor) or check folder "
+                                    "permissions, then retry.")
             try:
                 append_touched(p, {"t": iso_now(), "event": "post-tool", "agent": "uak", "who": "uak backup",
                                    "tool": "backup --restore", "kind": "edit", "session": "",
@@ -14759,6 +14896,11 @@ class HookPolicy(object):
                 return "deny", ("%s cannot spawn other agents (%s): only the Director delegates work. Report back to "
                                 "the Director instead (agent-safety)." % (who, call.tool))
             tname = str(inp.get("subagent_type") or inp.get("agent_type") or "").strip()
+            resume_id = _norm_actor_id(inp.get("resume") or inp.get("agent_id") or "")
+            if resume_id:
+                rec = _find_child(_read_subagents(self.p), resume_id)
+                if rec:
+                    tname = str(rec.get("who") or "").strip()
             iso = str(inp.get("isolation") or "").strip().lower()
             decisions = []
             if iso == "worktree":
@@ -15899,6 +16041,15 @@ _P4_OFFLINE_RX = _rx(r"connect to server failed|tcp connect|connection refused|u
                             r"perforce client error", re.I)
 
 
+def _p4_env(cwd):
+    """Environment for a p4 run in `cwd`: p4 honours PWD when set (Git Bash sets it to a POSIX path),
+    so setting PWD to the real folder ensures p4 finds the project's P4CONFIG."""
+    env = dict(os.environ)
+    if cwd:
+        env["PWD"] = os.path.abspath(cwd)
+    return env
+
+
 def p4_login_state(cwd):
     """("ok"|"expired"|"unknown", text) from `p4 login -s`, never changing anything; 8 second cap."""
     if os.environ.get("UAK_OFFLINE", "").strip().lower() not in ("", "0", "false", "no", "off"):
@@ -15907,7 +16058,7 @@ def p4_login_state(cwd):
         return "unknown", "p4 not on PATH"
     try:
         proc = subprocess.run(["p4", "login", "-s"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8,
-                              cwd=cwd, **_quiet({}))
+                              cwd=cwd, env=_p4_env(cwd), **_quiet({}))
     except (OSError, subprocess.SubprocessError) as exc:
         return "unknown", "p4 login -s did not run (%s)" % exc
     full = " ".join(x.strip() for x in (proc.stderr.decode("utf-8", "replace") +
@@ -19328,6 +19479,9 @@ def _register_child_in_doc(project, doc, cid, root_id, parent_id, tname, role_lb
         else:
             readonly = True
     prev = children.get(key) if isinstance(children.get(key), dict) else {}
+    if prev.get("readonly") is True and str(prev.get("who") or "").strip().lower() == who.lower():
+        readonly = True
+        defined_write = False
     rec = {
         "session": root_id,
         "parent": _norm_actor_id(parent_id) or root_id,
@@ -19552,14 +19706,27 @@ def _record_claude_pending(project, call):
     inp = call.input if isinstance(call.input, dict) else {}
     who = str(inp.get("subagent_type") or inp.get("agent_type") or "").strip()
     desc = str(inp.get("description") or "").strip()
+    resume_id = _norm_actor_id(inp.get("resume") or inp.get("agent_id") or "")
     label = _short_subagent_label(desc, "" if _is_installed_role(project, who) else who)
+    now = round(time.time(), 2)
     def _mut(doc):
-        doc["claude_pending"].append({
+        if resume_id:
+            ch = doc["children"].get(resume_id)
+            if isinstance(ch, dict):
+                ch["active"] = True
+                ch["ts"] = now
+                return True, None
+            if not who and not label:
+                return False, None
+        entry = {
             "session": call.session,
             "who": who,
             "label": label,
-            "ts": round(time.time(), 2),
-        })
+            "ts": now,
+        }
+        if resume_id:
+            entry["resume"] = resume_id
+        doc["claude_pending"].append(entry)
         return True, None
     try:
         _update_subagents(project, _mut)
@@ -19759,8 +19926,8 @@ def _prompt_matches(child_prompt, pending_prompt):
         return False
     if child_prompt == pending_prompt:
         return True
-    if len(pending_prompt) >= 12 and (child_prompt.startswith(pending_prompt[:80]) or
-                                      pending_prompt.startswith(child_prompt[:80])):
+    if len(pending_prompt) >= 12 and len(child_prompt) >= 12 and (
+            child_prompt.startswith(pending_prompt[:80]) or pending_prompt.startswith(child_prompt[:80])):
         return True
     return False
 
@@ -19785,7 +19952,8 @@ def name_subagent(project, call):
       PostToolUse(invoke_subagent), with deterministic prompt-matched fallback from PreToolUse ag_pending so a child
       never races ahead of parent PostToolUse or fails when PostToolUse omits result), setting role (installed uak-*
       only), label, ephemeral, readonly, parent_id.
-    - Claude Code (`call.agent_id`): tracks per-instance labels and parallel-same-role promotion in subagents.json."""
+    - Claude Code & Codex (`call.agent_id`): tracks per-instance roles, labels, and parallel-same-role promotion in
+      subagents.json so resumed turns keep their specialist role even when `agent_type` is omitted."""
     try:
         if call.format == "antigravity" and call.child_id:
             doc = _read_subagents(project)
@@ -19815,20 +19983,22 @@ def name_subagent(project, call):
                             if existing is not None:
                                 return False, (existing, [], False)
                             plist = d["ag_pending"]
-                            hit_idx = None
+                            hits = []
                             for idx, item in enumerate(plist):
                                 if not isinstance(item, dict) or item.get("session") != call.session:
                                     continue
                                 pp = str(item.get("prompt") or "")
                                 if child_prompt and _prompt_matches(child_prompt, pp):
-                                    hit_idx = idx
-                                    break
-                                if t_head and len(pp) >= 12 and pp in t_head:
-                                    hit_idx = idx
-                                    break
-                            if hit_idx is None:
+                                    hits.append(idx)
+                                elif t_head and len(pp) >= 12 and pp in t_head:
+                                    hits.append(idx)
+                            if not hits:
                                 return False, (None, [], False)
-                            item = plist.pop(hit_idx)
+                            # Refuse to guess if two pending spawns with different roles match the same prompt
+                            matched_whos = set(str(plist[i].get("who") or "").strip().lower() for i in hits)
+                            if len(matched_whos) > 1:
+                                return False, (None, [], False)
+                            item = plist.pop(hits[0])
                             crec, prom = _register_child_in_doc(
                                 project, d, call.child_id, call.session,
                                 item.get("parent") or call.root_conversation_id or call.session,
@@ -19854,53 +20024,139 @@ def name_subagent(project, call):
                 call.subagent_readonly = bool(rec.get("readonly"))
                 call.subagent_defined_write = bool(rec.get("defined_write"))
                 call.parent_id = str(rec.get("parent") or call.root_conversation_id or "")
+                now_ts = time.time()
+                if call.event in ("pre-tool", "post-tool") and (
+                        not rec.get("active") or now_ts - float(rec.get("ts") or 0) > 60.0):
+                    aid = call.actor_id
+                    def _touch_ag(d):
+                        ch = d["children"].get(aid)
+                        if isinstance(ch, dict):
+                            ch["active"] = True
+                            ch["ts"] = round(now_ts, 2)
+                            return True, None
+                        return False, None
+                    _update_subagents(project, _touch_ag)
             else:
                 call.who = ""
                 call.actor_ephemeral = True
                 call.parent_id = call.root_conversation_id
             return
 
-        if call.format == "claude" and call.agent_id:
+        if call.format in ("claude", "codex") and call.agent_id:
             aid = _norm_actor_id(call.agent_id)
             call.actor_id = aid
+            raw_type = str(call.payload.get(call.spec.get("role_key") or "agent_type") or "").strip()
             if call.event == "subagent-start":
-                who = str(call.who or "").strip()
+                fallback_who = str(call.who or "").strip()
                 now = round(time.time(), 2)
                 def _mut(doc):
-                    pend = doc["claude_pending"]
+                    existing = doc["children"].get(aid) if isinstance(doc["children"].get(aid), dict) else None
+                    pend = doc["claude_pending"] if call.format == "claude" else []
                     matched_label = ""
+                    matched_who = ""
                     matched_any = False
+                    # Match an explicit resume pending entry first
                     for idx, item in enumerate(pend):
-                        if item.get("session") == call.session and (
-                                (who and item.get("who") == who) or (not who and not item.get("who"))):
+                        if item.get("session") == call.session and item.get("resume") == aid:
                             matched_label = str(item.get("label") or "")
+                            matched_who = str(item.get("who") or "").strip()
                             matched_any = True
                             pend.pop(idx)
                             break
-                    if not who and not matched_any:
+                    if existing and not raw_type:
+                        # Resumed subagent whose SubagentStart omitted agent_type (even with a display agent_name):
+                        # keep its recorded role without popping an unrelated new spawn's pending entry.
+                        existing["active"] = True
+                        existing["started_logged"] = True
+                        existing["ts"] = now
+                        return True, (dict(existing, id=aid), [])
+                    who_match = raw_type or fallback_who
+                    if not matched_any and not existing:
+                        for idx, item in enumerate(pend):
+                            if item.get("session") == call.session and not item.get("resume") and (
+                                    (who_match and item.get("who") == who_match) or (not who_match and not item.get("who"))):
+                                matched_label = str(item.get("label") or "")
+                                matched_any = True
+                                pend.pop(idx)
+                                break
+                    who_use = raw_type or matched_who or fallback_who
+                    if not who_use and not matched_any:
                         return False, (None, [])
+                    who_use = who_use or "subagent"
+                    prev_lbl = existing.get("label", "") if (existing and str(existing.get("who") or "").lower() == who_use.lower()) else ""
                     rec, prom = _register_child_in_doc(project, doc, aid, call.session, call.session,
-                                                       who or "subagent", matched_label, now)
+                                                       who_use, matched_label or prev_lbl, now)
                     if rec:
                         doc["children"][rec["id"]]["started_logged"] = True
                     return bool(rec or prom), (rec, prom)
                 rec, prom = _update_subagents(project, _mut)
                 if rec:
                     call.who = rec["who"]
-                    if _is_installed_role(project, call.who):
-                        call.role = call.who.lower()
+                    who_low = call.who.strip().lower()
+                    call.role = who_low if re.match(r"^uak-[a-z0-9][a-z0-9-]*$", who_low) else ""
                     call.actor_label = rec["label"]
                     call.actor_ephemeral = bool(rec["ephemeral"])
+                    call.subagent_readonly = bool(rec.get("readonly"))
                 call._promoted = prom
                 return
             doc = _read_subagents(project)
             rec = _find_child(doc, aid)
-            if rec:
-                if not call.who:
-                    call.who = str(rec.get("who") or "")
+            if raw_type:
+                # Host explicitly supplied agent_type: trust it and keep subagents.json in sync for future resumed turns
+                raw_low = raw_type.lower()
+                is_uak_name = bool(re.match(r"^uak-[a-z0-9][a-z0-9-]*$", raw_low))
+                call.who = raw_low if is_uak_name else raw_type
+                call.role = raw_low if is_uak_name else ""
+                same_rec = isinstance(rec, dict) and str(rec.get("who") or "").strip().lower() == raw_low
+                if same_rec:
+                    call.actor_label = str(rec.get("label") or "")
+                    call.actor_ephemeral = bool(rec.get("ephemeral"))
+                    call.parent_id = str(rec.get("parent") or call.session or "")
+                    if rec.get("readonly"):
+                        call.subagent_readonly = True
+                if call.event in ("pre-tool", "post-tool") and (
+                        not same_rec or not rec.get("active") or time.time() - float(rec.get("ts") or 0) > 60.0):
+                    now = round(time.time(), 2)
+                    def _sync(d):
+                        prev_ch = d["children"].get(aid) if isinstance(d["children"].get(aid), dict) else None
+                        if prev_ch and str(prev_ch.get("who") or "").strip().lower() == raw_low:
+                            prev_ch["active"] = True
+                            prev_ch["ts"] = now
+                            return True, dict(prev_ch, id=aid)
+                        crec, _prom = _register_child_in_doc(project, d, aid, call.session, call.session,
+                                                             raw_type, "", now)
+                        return bool(crec), crec
+                    synced = _update_subagents(project, _sync)
+                    if synced and not same_rec:
+                        call.actor_label = str(synced.get("label") or "")
+                        call.actor_ephemeral = bool(synced.get("ephemeral"))
+                        call.parent_id = str(synced.get("parent") or call.session or "")
+                        if synced.get("readonly"):
+                            call.subagent_readonly = True
+            elif rec:
+                # Host omitted agent_type (resumed turn or SubagentStop): restore the recorded role from subagents.json
+                rec_who = str(rec.get("who") or "").strip()
+                rec_low = rec_who.lower()
+                if rec_who:
+                    call.who = rec_who
+                if rec_who and not call.role and re.match(r"^uak-[a-z0-9][a-z0-9-]*$", rec_low):
+                    call.role = rec_low
+                if rec.get("readonly"):
+                    call.subagent_readonly = True
                 call.actor_label = str(rec.get("label") or "")
                 call.actor_ephemeral = bool(rec.get("ephemeral"))
                 call.parent_id = str(rec.get("parent") or call.session or "")
+                now_ts = time.time()
+                if call.event in ("pre-tool", "post-tool") and (
+                        not rec.get("active") or now_ts - float(rec.get("ts") or 0) > 60.0):
+                    def _touch_cl(d):
+                        ch = d["children"].get(aid)
+                        if isinstance(ch, dict):
+                            ch["active"] = True
+                            ch["ts"] = round(now_ts, 2)
+                            return True, None
+                        return False, None
+                    _update_subagents(project, _touch_cl)
             if call.event == "subagent-stop" and rec:
                 def _stop(d):
                     ch = d["children"].get(aid)
@@ -19938,13 +20194,19 @@ def name_subagent(project, call):
                         f.write(json.dumps({"t": iso_now(), "session": call.session, "id": run,
                                             "name": name.strip()[:100]}) + "\n")
             return
+        if call.event == "subagent-stop":
+            if not call.who:
+                name = _subagent_name(project, run, call.session)
+                if name:
+                    call.who = name.strip()
+            return
         if call.event not in ("pre-tool", "post-tool") or call.role:
             return
         name = _subagent_name(project, run, call.session)
         if name is None:
             call.who, call.subagent_unknown = "", True
-        elif re.match(r"^uak-[a-z0-9][a-z0-9-]*$", name.strip()):
-            call.who = call.role = name.strip()
+        elif re.match(r"^uak-[a-z0-9][a-z0-9-]*$", name.strip().lower()):
+            call.who = call.role = name.strip().lower()
         else:
             call.who = name.strip()
     except Exception as exc:  # noqa: BLE001 - a name is never worth a failed hook
@@ -20409,10 +20671,38 @@ def _p4(project, args, stdin=None, timeout=30):
     try:
         proc = subprocess.run(["p4"] + list(args), input=(stdin.encode("utf-8") if stdin is not None else None),
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, cwd=project.dir,
-                              **_quiet({}))
+                              env=_p4_env(project.dir), **_quiet({}))
     except (OSError, subprocess.SubprocessError) as exc:
         raise UakError("p4 %s did not run: %s" % (" ".join(args[:2]), exc), EXIT_ENV)
     return (proc.returncode, proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace"))
+
+
+def _p4_workspace_context(project, template=""):
+    """Short suffix naming the Perforce workspace (P4CLIENT) and config tried, for changelist error messages."""
+    client, config = "", ""
+    try:
+        rc, out, _err = _p4(project, ["set"], timeout=5)
+        if rc == 0:
+            for line in out.splitlines():
+                line = line.strip()
+                if line.upper().startswith("P4CLIENT=") and not client:
+                    client = line.split("=", 1)[1].strip()
+                elif line.upper().startswith("P4CONFIG=") and not config:
+                    config = line.split("=", 1)[1].strip()
+    except UakError:
+        pass
+    if not client and template:
+        m = re.search(r"^Client:\s*(\S+)", template, re.M)
+        if m:
+            client = m.group(1)
+    if not client:
+        client = os.environ.get("P4CLIENT") or ""
+    parts = []
+    if client:
+        parts.append("workspace: %s" % client)
+    if config and "config '" not in client:
+        parts.append("P4CONFIG: %s" % config)
+    return (" (%s)" % "; ".join(parts)) if parts else ""
 
 
 def _require_p4_login(project):
@@ -20453,12 +20743,14 @@ def create_task_changelist(project, description):
     _require_p4_login(project)
     rc, template, err = _p4(project, ["change", "-o"])
     if rc != 0 or "Change:" not in template:
-        raise UakError("p4 change -o failed: %s" % (err.strip() or template.strip())[:300], EXIT_ENV)
+        raise UakError("p4 change -o failed: %s%s"
+                       % ((err.strip() or template.strip())[:300], _p4_workspace_context(project)), EXIT_ENV)
     text = description.strip() or "Pending changes"
     rc, out, err = _p4(project, ["change", "-i"], stdin=_changelist_spec(template, text))
     m = re.search(r"Change (\d+) created", out + err)
     if rc != 0 or not m:
-        raise UakError("p4 change -i failed: %s" % (err.strip() or out.strip())[:300], EXIT_ENV)
+        raise UakError("p4 change -i failed: %s%s"
+                       % ((err.strip() or out.strip())[:300], _p4_workspace_context(project, template)), EXIT_ENV)
     session = load_session(project)
     session["task_cl"] = {"number": m.group(1), "description": description.strip(), "created": iso_now()}
     save_session(project, session)
@@ -20919,10 +21211,12 @@ def cmd_start(ctx, a):
     if cfg_get(p.config, "graph_plugin") and p.uproject:
         built = graph_plugin_binaries(p)
         modules = [b for b in built if os.path.splitext(b)[1].lower() in (".dll", ".so", ".dylib")] or built
-        stale = graph_plugin_stale(p, max(modules, key=os.path.getmtime)) if modules else []
+        newest_mod = max(modules, key=os.path.getmtime) if modules else None
+        stale = graph_plugin_stale(p, newest_mod) if newest_mod else []
+        newer = graph_plugin_source_newer(p, newest_mod) if newest_mod and not stale else None
         if not built:
             out.append("AgentKitGraph plugin: not compiled. " + GRAPH_REBUILD_HINT)
-        elif stale:
+        elif stale or newer:
             out.append("AgentKitGraph plugin: compiled from older sources. " + GRAPH_REBUILD_HINT)
     reminder = report_reminder(p)
     if reminder:
@@ -24113,7 +24407,7 @@ def _redactor(project):
     if (project.name or "").lower() not in _UE_ROOT_WORDS:      # a project called Game would hide every /Game path
         names.append((project.name, "<project-name>"))
     if which("p4") and os.environ.get("UAK_OFFLINE", "").strip().lower() in ("", "0", "false", "no", "off"):
-        rc, out = capture(["p4", "set", "-q"], timeout=5)
+        rc, out = capture(["p4", "set", "-q"], timeout=5, cwd=project.dir, env=_p4_env(project.dir))
         for line in (out or "").splitlines() if rc == 0 else []:
             m = re.match(r"^(P4USER|P4CLIENT|P4PORT)=(.+?)(?:\s+\(.*\))?$", line.strip())
             if m:

@@ -778,7 +778,8 @@ def vcs(start_dir):
     if util.which("p4") and not OFFLINE:
         try:
             kw = {"creationflags": 0x08000000} if util.IS_WINDOWS else {}
-            out = subprocess.run(["p4", "-ztag", "-F", "%clientRoot%", "info"], cwd=start_dir, timeout=4,
+            out = subprocess.run(["p4", "-ztag", "-F", "%clientRoot%", "info"], cwd=start_dir,
+                                 env=vcs_mod._p4_env(start_dir), timeout=4,
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **kw).stdout
             out = vcs_mod.decode_output(out).strip()
             if out and os.path.abspath(start_dir).lower().startswith(os.path.abspath(out).lower()):

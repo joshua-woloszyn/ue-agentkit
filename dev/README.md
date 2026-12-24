@@ -1,15 +1,15 @@
-# UE AgentKit 10.48
+# UE AgentKit 10.49
 
 One file, `ue_agentkit_setup.cmd`, that you drop next to your `.uproject` and run. It sets up a hierarchical team of AI coding agents for that Unreal project: a **Director** (your main chat) that plans and delegates to **specialists** (gameplay, Blueprints, networking, UI, QA, code review, build tools, a read-only **Kit Doctor** for the setup itself, and a **Housekeeper** that tidies notes and memory when you ask), with shared rules, skills, a command line (`uak`) for build/test/editor, live editor access over MCP, tool hooks that check each action against the safety rules (in nine agents, see the next paragraph), and a reporting format that lists every touched file.
 
 It works for Claude Code, Codex, Copilot, Cursor, Google Antigravity (the App, the IDE and the `agy` command), Gemini CLI and about fourteen other agents. What an agent cannot do natively (subagents, skills) is covered by the shared `AGENTS.md` and role playbooks. Tool hooks exist for nine of them: Claude Code, Codex, Copilot, Cursor, Gemini CLI, Antigravity, Qwen Code, Factory Droid and Goose (the last four since 9.9, see "New in 9.9"). Every other agent has no hooks: nothing blocks a wrong call there, and the rule text is the only wall. Setup and `uak doctor` name those agents. Hooks can also be off without a word, for example when an agent is started in another folder or its shell cannot run the hook line. To be sure, look at the start of a session: with working hooks it begins with the line "UE AgentKit ... hooks are active". See "Hooks" under "The hierarchy and its walls".
 
-**The number 10.48 is the kit's own version, not an Unreal Engine version.** Kit 10.48 does not mean Unreal Engine 10. The kit works with the same engines as before: Unreal Engine 4.26 to 5.8, where it was checked, and the Unreal 5.9 preview as far as the section "Unreal 5.9 preview and the Unreal Assistant panel" below says. That section also says what "checked" means.
+**The number 10.49 is the kit's own version, not an Unreal Engine version.** Kit 10.49 does not mean Unreal Engine 10. The kit works with the same engines as before: Unreal Engine 4.26 to 5.8, where it was checked, and the Unreal 5.9 preview as far as the section "Unreal 5.9 preview and the Unreal Assistant panel" below says. That section also says what "checked" means.
 
 **Google users:** since 18 June 2026, Gemini CLI is only for Gemini Code Assist (enterprise) and paid API keys. Free, Google AI Pro and Ultra users were moved to Antigravity: choose "Google Antigravity" in setup, not "Gemini CLI".
 
 ## Install (first time)
-On Windows the easiest way is the app: double-click `UE_AgentKit_Setup_10.48.exe`, then pick your project in it (see "New in 9.0" and the sections after it). Without the app:
+On Windows the easiest way is the app: double-click `UE_AgentKit_Setup_10.49.exe`, then pick your project in it (see "New in 9.0" and the sections after it). Without the app:
 1. Copy `ue_agentkit_setup.cmd` into the project folder, next to `YourGame.uproject`.
 2. Run it: Windows, double-click (a setup window opens with the questions); macOS/Linux, `python3 ue_agentkit_setup.cmd` (add `--gui` for the window). It finds a Python by itself (Unreal ships one).
 3. Answer the questions: which agents, what kind of game, where AgentKit's files live (with Perforce, git or Plastic), whether agents may talk to the editor. "Customize more" has autonomy, delegation (strict, the default, or flexible), spawning extra agents (`ask` by default), hooks, the overlay window, workspace and ports.
@@ -21,13 +21,24 @@ Non-interactive: `ue_agentkit_setup.cmd --yes --agents claude,cursor --editor-li
 
 One more option, kept for later runs: `--readonly-mcp NAME[,NAME]` lets the code reviewer and the Kit Doctor use other MCP servers of yours to read (a docs or ticket server; never the editor's), and `--no-readonly-mcp` takes that back. See "New in 6.1".
 
+## New in 10.49
+**Windows + Perforce + UE 5.8 bug-fix release: resumed subagent roles in hooks, Git Bash Perforce config handling, headless Python script paths, `AgentKitGraph` comment boxes, and `uak backup` lock handling.**
+
+- **Resumed specialists keep their role in hooks:** when a finished specialist subagent is resumed with a follow-up message, the pre-tool hook now restores its specialist role from `subagents.json` instead of dropping it to an unnamed subagent (while keeping read-only, Explore, uninstalled, and unknown subagents blocked).
+- **Perforce commands work from Git Bash on Windows:** every `p4` call now sets `PWD` to the real project folder so `p4` finds the project's `.p4config` even when launched from Git Bash, and changelist creation errors now name the workspace and config file that were tried.
+- **Headless Python script paths on Windows:** `uak py` and `uak graph-selftest` now pass forward-slashed `-script=` paths to Unreal's `ExecutePythonScript` commandlet so folders like `\tmp` or files like `\run` are never misread as `\t` or `\r` escape sequences.
+- **`AgentKitGraph` comment text & colour fixed:** `CreateComment` now applies bounds, comment text, and colour after finalizing the node, validates finite `0..1` colour inputs, and `uak graph-selftest` checks the created comment's text and colour. `uak start` also warns when `AgentKitGraph` C++ files are newer than its compiled DLL.
+- **Cleaner `uak backup` file-lock handling:** brief `PermissionError` file locks are retried, restores write atomically while preserving file permissions, and persistent locks stop with a clear message instead of a Python traceback.
+
+How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10.49.exe`), then click **Update AgentKit to 10.49** on each project. Projects with the opt-in `AgentKitGraph` plugin should close the editor and run `uak build` then `uak graph-selftest` once after updating; other projects need no rebuild.
+
 ## New in 10.48
 **Better Blueprint inspection and auditing in Google Antigravity.**
 
 - **Blueprint Engineer now covers inspecting & auditing:** the Blueprint Engineer's description, playbook, and the Director's instructions now clearly cover read-only Blueprint inspecting and auditing (stopping after Step 3 without editing, compiling, or saving) so Antigravity uses `uak-blueprint-engineer` instead of creating an ad-hoc inspector subagent.
 - **Explicit editor link inheritance (with Housekeeper locked out):** Antigravity writing specialists now explicitly set `inheritMcp: true` to share the workspace Unreal Editor link, while `uak-housekeeper` and read-only roles keep `inheritMcp: false`.
 
-How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10.48.exe`), then click **Update AgentKit to 10.48** on each project. Neither plugin's code changed: no rebuild is needed after this update.
+How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10.49.exe`), then click **Update AgentKit to 10.49** on each project. Neither plugin's code changed: no rebuild is needed after this update.
 
 ## New in 10.47
 **Google Antigravity hardening (real hook subagent attribution, command/move/trigger/skill walls, global config & non-git subfolder hooks, overlay plan/report/wait polish, Phone Companion labels, and hook speed), auto-opening the overlay on new chat messages when closed, plus consolidated maintainer rules.**
@@ -38,7 +49,7 @@ How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10
 - **Overlay, Phone Companion & hook speed:** Antigravity `implementation_plan.md` and `notify_user` now populate the overlay's Plan checklist and deduplicated Planned report while keeping internal `brain/` artifacts out of Files; parallel subagent work no longer stops the Director's finished questions from clearing the waiting banner; Phone Companion action rows now show custom parallel/ephemeral subagent labels; bounded hook caches keep worst-case multi-wildcard checks fast (`H-7`).
 - **Maintainer workflow:** standing rules, plan-first default, Branch + PR squash-merge workflow, publish-only `+0.01` versioning, and UI screenshot proof rules are consolidated in `AGENTS.md`.
 
-How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10.48.exe`), then click **Update AgentKit to 10.48** on each project. Neither plugin's code changed: no rebuild is needed after this update.
+How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10.49.exe`), then click **Update AgentKit to 10.49** on each project. Neither plugin's code changed: no rebuild is needed after this update.
 
 ## New in 10.46
 **Full Google Antigravity support (strict delegation, subagent attribution, active tool names), ad-hoc & parallel subagents in the overlay, independent "Spawning extra agents" control, git worktree rule remapping, and upward `▲` why-arrows with hover tooltips.**
@@ -48,7 +59,7 @@ How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10
 - **Ad-hoc & parallel subagents in the overlay:** dynamically created helpers (such as parallel adversarial reviewers via `define_subagent` / `invoke_subagent` / `research`) and 2+ parallel instances of the same specialist now appear in a compact double-ringed row below Director in TEAM (without polluting the static roster or leaking raw UUIDs), carry readable labels across Actions, Files, headline, bar, and Phone Companion, and follow the same safety walls (read-only walls on `research` / `enable_write_tools=false`, no nested spawning or peer messaging, and `define_subagent(name="uak-*")` always refused).
 - **Spawning extra agents (`--spawn-agents` & Project rules page):** a new setting separate from delegation (**Not allowed**, **At user's request** [default], **Always**) controls whether the Director may create or spawn extra ad-hoc agents, swarms, or scheduled triggers outside the installed `uak-*` specialists. Spawning in a separate branch or worktree always asks first, and linked git worktree paths automatically remap back to the main repo's rules, seal, and `.local/` state.
 
-How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10.48.exe`), then click **Update AgentKit to 10.48** on each project. Neither plugin's code changed: no rebuild is needed after this update.
+How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10.49.exe`), then click **Update AgentKit to 10.49** on each project. Neither plugin's code changed: no rebuild is needed after this update.
 
 ## New in 10.45
 **Reliable multi-agent tabs across window close/reopen, running-first priority, task-named tabs, and Antigravity question detection.**
@@ -58,14 +69,14 @@ How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10
 - **Clearer multi-tab UI:** multiple tabs for the same project now show short task names (`MyGame · Fix doors`, or `MyGame #2` if unnamed), each tab's dot strictly reflects its own session, and waiting banners/amber borders stay hidden on a running tab when the waiting session already has its own open tab (clicking an unshown waiting banner opens or switches straight to that session's tab).
 - **Antigravity questions & session-aware hooks:** Antigravity's `ask_question` and blocking `notify_user` now register as waiting for your answer, `session-start` passes the exact session ID to the app, and standalone overlays also include the **Agent session** menu.
 
-How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10.48.exe`), then click **Update AgentKit to 10.48** on each project. Neither plugin's code changed: no rebuild is needed after this update.
+How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10.49.exe`), then click **Update AgentKit to 10.49** on each project. Neither plugin's code changed: no rebuild is needed after this update.
 
 ## New in 10.44
 **Single smooth top loading bar in the overlay.**
 
 - Fixed a bug introduced in 10.43 where the animated loading bar flashed at the top and drew a second glitchy bar between docked sections. There is now one smooth loading bar at the top under the headline.
 
-How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10.48.exe`), then click **Update AgentKit to 10.48** on each project. Neither plugin's code changed: no rebuild is needed after this update.
+How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10.49.exe`), then click **Update AgentKit to 10.49** on each project. Neither plugin's code changed: no rebuild is needed after this update.
 
 ## New in 10.43
 **Dockable overlay layouts with moveable borders and presets, themed Plan/File Inspect popups, multiple tabs per project, Home filter and project reordering, and Antigravity file diff fix.**
@@ -76,7 +87,7 @@ How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10
 - **Home screen filter and drag-to-reorder:** click **Hide not set up** to hide projects without AgentKit, and drag project cards into your own order. Both choices are remembered next time the app opens.
 - **Antigravity file diffs fixed:** inspecting edited files (such as `AgentKit/.local/scratch/planned_report.txt`) in Antigravity now shows the actual added and removed lines instead of "No kept changes for this file in this task".
 
-How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10.48.exe`), then click **Update AgentKit to 10.48** on each project. Neither plugin's code changed: no rebuild is needed after this update.
+How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10.49.exe`), then click **Update AgentKit to 10.49** on each project. Neither plugin's code changed: no rebuild is needed after this update.
 
 ## New in 10.42
 **Standardized formats for git commits/PRs, Plastic SCM checkins, and approval plans.**
@@ -85,7 +96,7 @@ How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10
 - **Plastic SCM / Unity Version Control checkins (`AgentKit/rules/vcs-plastic.md`):** checkin comments and merge requests use the same summary, `What:`, and `How verified:` layout with plain `- ` dashes (saved via `AgentKit/.local/checkin.txt` for `-commentsfile=`) and the same team-facing voice rule.
 - **Approval plans (`AgentKit/roles/director.md`, `AgentKit/rules/reporting.md`):** plans presented in chat or plan mode use exact overlay-compatible headings (`# Plan:`, `## Goal`, `## Steps`, `## Affected (not changed)`, `## Verification`, optional `## Risks and decisions`, and `## Revision notes` for revisions), with each step naming its specialist and concrete project or `/Game/...` paths.
 
-How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10.48.exe`), then click **Update AgentKit to 10.48** on each project. Neither plugin's code changed: no rebuild is needed after this update.
+How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10.49.exe`), then click **Update AgentKit to 10.49** on each project. Neither plugin's code changed: no rebuild is needed after this update.
 
 ## New in 10.41
 **Security & setup fixes, Perforce submission format, and `+0.01` release numbering.**
@@ -96,7 +107,7 @@ How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10
 - **Accuracy & plugin fixes:** `uak backup --restore` shows the right status label, the session-start line reflects switched-off project rules, agent texts accurately cover `AgentKitGraph` and Live Coding without an editor link, `/report` writes to `AgentKit/.local/`, and `AgentKitBridge` and `AgentKitGraph` fix parsing and pre-mutation validation bugs.
 - **Maintainer rules & tests:** every merge to `main` now bumps the version by `+0.01` with two decimal places (`10.41`, `10.50`, `11.01`), tests stay outside `.git`, and old maintainer history moved to `dev/HISTORY.md`.
 
-How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10.48.exe`), then click **Update AgentKit to 10.48** on each project. Projects with the opt-in `AgentKitGraph` plugin should close the editor and run `uak build` then `uak graph-selftest` once after updating.
+How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10.49.exe`), then click **Update AgentKit to 10.49** on each project. Projects with the opt-in `AgentKitGraph` plugin should close the editor and run `uak build` then `uak graph-selftest` once after updating.
 
 ## New in 10.4
 **The kit's home on GitHub has a new address.**
@@ -106,9 +117,9 @@ How to get it: click **Update now** in the app (or install `UE_AgentKit_Setup_10
 - **What changed in the app:** only the address it asks for updates. Nothing else is different from 10.3.
 
 What you have to do, once:
-1. Download `UE_AgentKit_Setup_10.48.exe` from https://github.com/joshua-woloszyn/ue-agentkit/tree/main/releases (click the file, then the download button).
+1. Download `UE_AgentKit_Setup_10.49.exe` from https://github.com/joshua-woloszyn/ue-agentkit/tree/main/releases (click the file, then the download button).
 2. Run it. If Windows says "Windows protected your PC", click **More info**, then **Run anyway**.
-3. In the app, click **Update AgentKit to 10.48** on each project.
+3. In the app, click **Update AgentKit to 10.49** on each project.
 
 Why by hand: an app of 10.3 or older still asks the old address. It finds nothing there and stays silent, so it cannot offer this update. From 10.4 on, **Update now** works again.
 
@@ -240,7 +251,7 @@ The single file is a bundle of `src/agentkit/*.py` and `content/**`. `ue_agentki
 
 ## Files in this archive
 Unzip the archive outside your project. Only `ue_agentkit_setup.cmd` goes into a project, next to its `.uproject`.
-- `UE_AgentKit_Setup_10.48.exe`: the Windows installer for the UE AgentKit desktop app (bundles Python).
+- `UE_AgentKit_Setup_10.49.exe`: the Windows installer for the UE AgentKit desktop app (bundles Python).
 - `ue_agentkit_setup.cmd`: the setup file (also a Python program).
 - `QUICKSTART.md`: the two-minute version of this page.
 - `README.md`, `CHANGELOG.md`, `MAINTAINING.md`: this page, what changed, and the rules for changing the kit (with the 1-5 bug severity rule and the handoff note).
@@ -251,7 +262,7 @@ Unzip the archive outside your project. Only `ue_agentkit_setup.cmd` goes into a
 - `tools/run_tests.sh` and the other scripts in `tools/`, with the fake engines, project and Perforce in `tools/fixtures/`: the kit's tests (see `MAINTAINING.md`, "Testing"). The fake project's file is `MyGame.uproject.fixture`, so setup never mistakes it for a project.
 
 ## Unreal 5.9 preview and the Unreal Assistant panel
-The kit's version (10.48) is its own number, not an Unreal Engine version: kit 10.48 does not mean Unreal Engine 10. The kit was checked on Unreal Engine 4.26 to 5.8. Checked means: what the kit says and does was compared with Epic's documentation for those engines, and the kit's own tests run against stand-in engines. The tests never started a real Unreal Editor. Unreal 5.9 is a preview, and what the kit says about it comes from Epic's preview documentation (read in November 2026). Nothing was tried in a 5.9 editor. Setup and `uak doctor` print a "newer engine" note on 5.9.
+The kit's version (10.49) is its own number, not an Unreal Engine version: kit 10.49 does not mean Unreal Engine 10. The kit was checked on Unreal Engine 4.26 to 5.8. Checked means: what the kit says and does was compared with Epic's documentation for those engines, and the kit's own tests run against stand-in engines. The tests never started a real Unreal Editor. Unreal 5.9 is a preview, and what the kit says about it comes from Epic's preview documentation (read in November 2026). Nothing was tried in a 5.9 editor. Setup and `uak doctor` print a "newer engine" note on 5.9.
 
 Confirmed by Epic's documentation, and now in the text a 5.9 project gets:
 - The Unreal MCP plugin is on by default and its server starts with the editor (on 5.8 only when asked to). It has no login. Setup still writes this project's own port, with your consent. This also holds in a project that uses AgentKit's own plugin or no editor link: setup then says so, and where to turn the server off.
@@ -325,7 +336,7 @@ The setup file no longer contains your PC name. (In 10.4 the repository was recr
 - Agents without hooks (OpenCode, Kilo Code, Amp, Cline and others).
 - Not tried on a real Windows PC, with a real agent program, a real Unreal editor or a real Perforce server: tested with stand-ins on Linux.
 
-How to get it: install `UE_AgentKit_Setup_10.48.exe` (or click **Update now** in the app). Then click **Update AgentKit to 10.48** on each project: the hooks live in the project's own AgentKit files.
+How to get it: install `UE_AgentKit_Setup_10.49.exe` (or click **Update now** in the app). Then click **Update AgentKit to 10.49** on each project: the hooks live in the project's own AgentKit files.
 
 ## New in 10.2
 **Your own rules for agents, and a switch for every check.**
@@ -392,7 +403,7 @@ Before, "Check for updates at start" asked the release page once a day at most, 
 - A project must be on 10.2 for any of this: the hooks live in the project's own AgentKit files. The "never open by itself" switch also needs the project on 10.2.
 - Not tried on a real Windows PC or with a real agent program: it was tested with stand-ins on Linux.
 
-How to get it: install `UE_AgentKit_Setup_10.48.exe`. Then click **Update AgentKit to 10.48** on each project.
+How to get it: install `UE_AgentKit_Setup_10.49.exe`. Then click **Update AgentKit to 10.49** on each project.
 
 ## New in 10.1
 **A patch is checked before anyone is asked.**
@@ -406,7 +417,7 @@ What the hooks do now, in this order:
 
 What stays the same: a patch that touches a protected file (a `.uasset`, build output, `Saved/`) is refused; a patch that deletes a source file is put to you, as any delete is; strict delegation applies to patches as to other edits.
 
-How to get it: it is part of 10.2 too. Install `UE_AgentKit_Setup_10.48.exe`, then click **Update AgentKit to 10.48** on each project: the hooks live in the project's own AgentKit files.
+How to get it: it is part of 10.2 too. Install `UE_AgentKit_Setup_10.49.exe`, then click **Update AgentKit to 10.49** on each project: the hooks live in the project's own AgentKit files.
 
 Not tested: inside the real agent programs. The hook was run with made-up calls in each agent's form and with real patch files.
 
@@ -418,7 +429,7 @@ It shows, for every project tab that is open in the app on your PC: who is worki
 What it is: a page the UE AgentKit app serves on your home network. You open it in Safari and put it on the Home Screen; from then on it opens like an app, full screen with its own icon. It is not an App Store app: that needs a Mac with Xcode and an Apple developer account, which can come later if this proves useful.
 
 ### Set it up (once)
-1. Install `UE_AgentKit_Setup_10.48.exe` on the PC and open UE AgentKit.
+1. Install `UE_AgentKit_Setup_10.49.exe` on the PC and open UE AgentKit.
 2. Click the three lines in the window's top right corner, then **Phone companion (experimental)**.
 3. Click **Switch on**. If Windows asks whether to allow access, allow it for **private networks**.
 4. Make sure the iPhone is on the same Wi-Fi as the PC.
@@ -466,14 +477,14 @@ What it does now:
 - Sections that are about the plan are not steps: what changed since the last plan, feedback, decisions, requirements, constraints, instructions, directions, rules. Sub-sections below such a heading are not steps either.
 - The planned report (the file list you see before you approve) no longer lists a file as "will edit" when the plan's line says to leave it alone ("Do not touch Camera.cpp", "Leave DefaultInput.ini alone"). Such a file is listed as checked, not changed.
 
-How to get it: it is part of 10.1 and later (9.91 was built and never put online). Install `UE_AgentKit_Setup_10.48.exe`, then click **Update AgentKit to 10.48** on each project. The fix is in the project's own AgentKit files, so a project that is not updated keeps the old behaviour. A plan that is already on screen is not re-read; the next plan (or the next revision) is.
+How to get it: it is part of 10.1 and later (9.91 was built and never put online). Install `UE_AgentKit_Setup_10.49.exe`, then click **Update AgentKit to 10.49** on each project. The fix is in the project's own AgentKit files, so a project that is not updated keeps the old behaviour. A plan that is already on screen is not re-read; the next plan (or the next revision) is.
 
 If you still see lines in the PLAN box that are not steps, send me that plan's text (Claude Code keeps it in your user folder under `.claude\plans\`) and I will add its shape.
 
 ## New in 9.9
 **Safety hooks for four more agents, checks an agent can run without the editor window, and the last test run kept as a file.**
 
-How to get it: it is part of 10.1 and later (9.9 was built and never put online). Install `UE_AgentKit_Setup_10.48.exe`, then click **Update AgentKit to 10.48** on each project.
+How to get it: it is part of 10.1 and later (9.9 was built and never put online). Install `UE_AgentKit_Setup_10.49.exe`, then click **Update AgentKit to 10.49** on each project.
 
 Important: none of this could be tried with a real Unreal Engine or inside the real agent programs where the kit is built. Everything was run against stand-ins (see "Not tested" at the end of this section). Please try each part once on your project.
 
@@ -688,7 +699,7 @@ How to check it:
 **UE AgentKit is now an app: it finds your Unreal projects, sets up AgentKit in them, and shows each project's overlay as a tab of one window, as you asked. On Windows it comes with a real installer.**
 
 ### Install the app (Windows)
-1. Double-click `UE_AgentKit_Setup_10.48.exe` (in this folder; 9.0's was `UE_AgentKit_Setup_9.0.exe`).
+1. Double-click `UE_AgentKit_Setup_10.49.exe` (in this folder; 9.0's was `UE_AgentKit_Setup_9.0.exe`).
 2. If Windows shows "Windows protected your PC": click **More info**, then **Run anyway**. (The installer is not signed with a paid certificate; Windows says this for every program like that.)
 3. Click **Next**, then **Install**. It installs for you only, so no administrator question. It brings its own Python, so nothing else has to be installed.
 4. Leave **Start UE AgentKit now** ticked and click **Finish**.

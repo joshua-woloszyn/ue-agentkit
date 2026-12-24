@@ -199,8 +199,10 @@ def make_writable(path, project_dir=None, run=None):
     if project_dir and vcs_kind(project_dir) == "perforce":
         said = ""
         try:
+            env = dict(os.environ)
+            env["PWD"] = os.path.abspath(project_dir)
             kw = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "stdin": subprocess.DEVNULL,
-                  "cwd": project_dir, "timeout": 30}
+                  "cwd": project_dir, "env": env, "timeout": 30}
             if os.name == "nt":
                 kw["creationflags"] = NO_WINDOW
             p = (run or subprocess.run)(["p4", "edit", path], **kw)

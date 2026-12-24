@@ -955,7 +955,7 @@ questions waiting for the owner, what is not tested, and ideas not done. Replace
 the history.
 
 ## Current state
-- **Work:** finished: 10.48 is released (`UE_AgentKit_v10.48`). The public repository is
+- **Work:** finished: 10.49 is released (`UE_AgentKit_v10.49`). The public repository is
   https://github.com/joshua-woloszyn/ue-agentkit (no dash at the end since 10.4): its `AGENTS.md` holds the
   authoritative standing maintainer rules, its `releases/` folder holds the published version (`latest.json` says
   which), and its `dev/` folder holds this tree (`dev/tree/`), the tools and fixtures (`dev/tools/`) and the docs.
@@ -963,25 +963,33 @@ the history.
   (two decimal places, or more when the owner asks) on push/ship/publish. Use Branch + PR with squash merge (one clean
   commit per release), the owner's GitHub no-reply email, no AI attribution lines, and placeholder names (`devuser`,
   `DevPC`, `Dev_Main`).
-- **Version:** 10.48 (after 10.47; the next one is 10.49). Only bump `+0.01` with two decimal places on push / ship /
-  publish (`10.41` -> `10.42` -> ... -> `10.48` -> ... -> `10.49` -> `10.50`; `11.00` -> `11.01`). Larger minor bumps
+- **Version:** 10.49 (after 10.48; the next one is 10.50). Only bump `+0.01` with two decimal places on push / ship /
+  publish (`10.41` -> `10.42` -> ... -> `10.49` -> `10.50`; `11.00` -> `11.01`). Larger minor bumps
   require `--owner-approved-bump`, and major bumps (`X.00`) are always the owner's decision
   (`BUNDLE_FLAGS=--owner-approved-major`) with no breaking change to project updates. The kit's version is its own
   number, not an engine version: `CHECKED_ENGINE` is still 5.8.
-- **What changed in 10.48:**
-  - **Antigravity MCP inheritance & Housekeeper lock (`adapters.py`, `test_60.py` `F-03`):**
-    - Added `"inheritMcp": True` to Antigravity's writing specialists (`agents.fields`) and `"housekeeper_fields": {"inheritMcp": False}` so `uak-housekeeper.md` stays locked out of workspace MCP servers alongside read-only roles.
-    - Added `"housekeeper_fields"` to `AGENTS_KEYS`, validated it as a dict in `validate_spec()`, watched it in `replaced_builtins()` (`--accept-overrides` gate), and merged it before `readonly_fields` in `adapter_outputs()` so read-only roles always win last.
-  - **Blueprint Engineer inspect/audit wording & Director routing (`blueprint-engineer.md`, `director.md`, `test_60.py` `F-03`):**
-    - Updated `blueprint-engineer.md` `description` (109 chars stripped, zero `AGENTS.md` truncation), `Mission`, Step 3 (read-only stop rule + `ue_graph_list`/`ue_graph_nodes`/`ue_graph_export` when `graph_plugin` is on), and `Hand back to the Director` to cover read-only Blueprint inspecting and auditing.
-    - Updated `director.md` routing table and `Always:` section (covering both strict and flexible delegation) to route delegated Blueprint inspection/auditing to `blueprint-engineer` rather than defining a new ad-hoc inspector subagent.
-  - Earlier maintainer handoff notes (releases 6.1 through 10.3) are archived in `dev/HISTORY.md`; 10.41–10.47 details are in `dev/CHANGELOG.md`.
+- **What changed in 10.49:**
+  - **Resumed subagent role tracking (`uak.py`, `test_60.py` `t_1049_kit_problems`):**
+    - Preserves recorded specialist and read-only roles in `subagents.json` across resumed Claude Code, Codex, and Antigravity turns (even when `agent_type` is omitted or display `agent_name` is present), resolves `Agent(resume=...)` roles in `_decide_orchestration` under `spawn_agents=ask`/`never`, keeps custom read-only `.claude/agents/uak-*.md` roles enforced, and guards `_prompt_matches` against short or ambiguous pending spawns.
+  - **Windows headless Python & Perforce Git Bash fixes (`uak.py`, `vcs.py`, `detect.py`, `hookrules.py`):**
+    - Normalizes backslashes to forward slashes in `_py_headless_run`'s `-script=` argument so UE's `ExecutePythonScript` commandlet does not treat `\t`/`\r` as escapes.
+    - Overrides `PWD` to the real project/target folder in every `p4` subprocess call (`_p4_env`) and appends the tried `P4CLIENT`/`P4CONFIG` context when `create_task_changelist` fails.
+  - **`AgentKitGraph` comment fix & `uak start` stale DLL check (`AgentKitGraphLibrary.cpp`, `uak.py`, `fake_unreal/unreal.py`):**
+    - `CreateComment` applies bounds, `Comment->OnRenameNode(Text)`, `CommentColor`, `Modify()`, and `NotifyGraphChanged()` after `Creator.Finalize()`, `ParseColor` validates finite `0..1` RGB(A) floats (`ParseUnitFloat`, `bCullEmpty=false`), `GRAPH_SELFTEST_PY` verifies real text and colour, and `cmd_start` checks `graph_plugin_source_newer`.
+  - **`uak backup` lock & permission hardening (`uak.py`):**
+    - Retries brief file locks (`_backup_io_retry`), cleans up empty stamp folders on failure, restores atomically while preserving POSIX modes (`_backup_atomic_copy`), guards `os.stat` in task undo, and raises clean `UakError(EXIT_ENV)` messages.
+  - Earlier maintainer handoff notes (releases 6.1 through 10.3) are archived in `dev/HISTORY.md`; 10.41–10.48 details are in `dev/CHANGELOG.md`.
 - **Fixed:**
-  - [4] Antigravity skipped `uak-blueprint-engineer` for Blueprint inspections/audits and defined ad-hoc subagents instead - `adapters.py`, `blueprint-engineer.md`, `director.md` - explicitly sets `inheritMcp: true` on Antigravity writing specialists, locks `uak-housekeeper` to `inheritMcp: false` via `housekeeper_fields` (schema-validated and `--accept-overrides`-guarded), expands `blueprint-engineer` to cover read-only inspecting/auditing without truncating `AGENTS.md`, and instructs `director.md` (`Always:` + routing table) to brief `blueprint-engineer` instead of defining an ad-hoc inspector (`test_60.py` `F-03`, `t_796_housekeeper`, `test56_local.py` `t_walls`).
+  - [5] Resumed specialist subagent lost its role tag in the pre-tool hook - `uak.py` (`name_subagent`, `_decide_orchestration`, `_record_claude_pending`, `_register_child_in_doc`, `_prompt_matches`) - preserves recorded roles across resumed turns and `Agent(resume=...)` while keeping read-only, Explore, uninstalled, and unknown walls tight (`test_60.py` `t_1049_kit_problems`, `test_hooks58.py`).
+  - [4] Headless Python `-script=` paths with Windows backslashes broke the commandlet - `uak.py` (`_py_headless_run`) - normalizes backslashes to forward slashes (`test_60.py` `K1049-2`).
+  - [4] Perforce commands failed from Git Bash on Windows (`PWD` ignored `.p4config`) and changelist errors hid the workspace tried - `uak.py`, `vcs.py`, `detect.py`, `hookrules.py` - overrides `PWD` in all `p4` calls and reports `P4CLIENT`/`P4CONFIG` on changelist failure (`test_60.py` `K1049-3`).
+  - [4] `AgentKitGraph` `CreateComment` ignored text and colour - `AgentKitGraphLibrary.cpp` (`CreateComment`, `ParseColor`), `uak.py` (`GRAPH_SELFTEST_PY`) - sets properties via `OnRenameNode` after `Creator.Finalize()`, validates floats, and verifies comment text/colour in self-test (`test_60.py` `K1049-4`).
+  - [3] Unhandled `PermissionError` in `uak backup` - `uak.py` (`cmd_backup`, `_backup_restore`, `_backup_restore_task`, `_snapshot_problem`) - retries transient locks, preserves modes on atomic restore, removes empty stamps, and raises clean `UakError(EXIT_ENV)` (`test_60.py` `K1049-5`).
+  - [2] `uak start` missed stale `AgentKitGraph` DLLs after source-only edits - `uak.py` (`cmd_start`) - checks `graph_plugin_source_newer` matching `uak doctor` (`test_60.py` `K1049-6`).
 - **Open bugs:** kept in their own file, `OPEN_BUGS.md` next to this one (in the tree:
   `tree/content/kit/OPEN_BUGS.md`), as a severity list. A bug that is fixed moves from there to "Fixed" above.
 - **Questions for the owner:** none open (the 6.0 report answers are archived in `dev/HISTORY.md`).
-- **Not tested:** for 10.48 specifically, the owner explicitly requested skipping the full 22-suite `run_tests.sh` pass (targeted `validate_content.py`, `test57_handoff.py`, `test_60.py` `t_antigravity_hooks`/`t_antigravity_tools_and_rules`/`t_796_housekeeper`/`t_1047_antigravity_hardening`, and `test56_local.py` `t_walls`/`t_shared_same_as_prev`/`t_update_from_prev` all passed with 0 failures; run a full `run_tests.sh` pass on the next release). Plus everything under "Known limits": real Windows 10/11 PC (installer, desktop app, frameless main/Plan/File Inspect windows, live mouse drag-and-dock / border resize / Home drag-to-reorder visually on Windows DPI scaling, taskbar preview/button, `PassThrough`, `Get-CimInstance`, `uak.cmd`, PowerShell hooks), real macOS, real Perforce server, real Unreal Editor (4.26–5.9, `AgentKitGraph` C++ compilation, Unreal Assistant panel), and real Antigravity, Claude Code, Codex, Qwen Code, Factory Droid, and Goose sessions (tested with stand-ins and Xvfb on Linux; per-release details in `dev/HISTORY.md`).
+- **Not tested:** full 22-suite `run_tests.sh` pass ran and passed via `package.sh` for 10.49. Still untested are everything under "Known limits": real Windows 10/11 PC (installer, desktop app, frameless main/Plan/File Inspect windows, live mouse drag-and-dock / border resize / Home drag-to-reorder visually on Windows DPI scaling, taskbar preview/button, `PassThrough`, `Get-CimInstance`, `uak.cmd`, PowerShell hooks, real Git Bash + Perforce), real macOS, real Perforce server, real Unreal Editor (4.26–5.9, `AgentKitGraph` C++ compilation, Unreal Assistant panel), and real Antigravity, Claude Code, Codex, Qwen Code, Factory Droid, and Goose sessions (tested with stand-ins and Xvfb on Linux; per-release details in `dev/HISTORY.md`).
 - **Ideas not done:** try the tests on a Mac, in WSL and in Git Bash; a check that every Python file in the tree
   compiles on the oldest supported Python (3.8); one shared hook line that both `sh` and cmd.exe can run for
   Antigravity, and one for Gemini CLI that bash and PowerShell can both run (each needs a Windows PC to try);
