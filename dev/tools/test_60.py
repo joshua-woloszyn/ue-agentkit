@@ -4424,7 +4424,9 @@ def t_antigravity_tools_and_rules():
           "inspect, audit" in (bp_fm.get("description") or "").lower() and
           "stop after step 3" in bp_text.lower() and
           "via the live editor link and design the bp/c++ boundary" in root_guide.lower() and
-          "blueprint inspection or auditing" in dir_text.lower(),
+          ("blueprint inspection or audits" in dir_text.lower() or
+           "blueprint inspection or auditing" in dir_text.lower()) and
+          "blueprint-engineer" in dir_text.lower(),
           (bp_fm.get("description"), [l for l in root_guide.splitlines() if "blueprint-engineer" in l]))
     # ---- F-17: the folder rules as .agents/rules files with a glob trigger
     rules = os.path.join(proj, ".agents", "rules")
@@ -11638,7 +11640,8 @@ def t_71_setup_overrides():
           "that an agent reports a refusal instead of writing there; the Kit Doctor's text no longer sends an agent "
           "to add a file to custom/roles/ or an override",
           "yours alone" in readme and "An AI agent does not create or change a file there" in readme and
-          "--accept-overrides" in readme and "the human adds it, never an agent" in kd and
+          "--accept-overrides" in readme and "custom/roles/" in kd and "custom/overrides/" in kd and
+          "custom/adapters/" in kd and "human's alone" in kd and "never edit" in kd and
           "The fix goes into `custom/` (an override" not in kd, (readme[:900],))
 
 
@@ -14766,9 +14769,9 @@ def t_796_housekeeper():
           "skill",
           rc == 0 and "name: uak-housekeeper" in agent and "Agent, Task" in agent and "Do not delegate" in agent and
           "name: uak-cleanup" in skill and "uak tidy --json" in skill and "AskUserQuestion" in skill and
-          "multiSelect" in skill and "| `housekeeper` |" in director and "follow the `uak-cleanup` skill" in director
+          "multiSelect" in skill and "| `housekeeper` |" in director and "`uak-cleanup`" in director
           and "`uak-housekeeper`" in root and "/uak-cleanup" in doctor and "readonly: true" not in agent and
-          "Read-only." in doctor and os.path.isfile(os.path.join(proj, ".codex", "agents", "uak-housekeeper.toml")),
+          "Read-only:" in doctor and os.path.isfile(os.path.join(proj, ".codex", "agents", "uak-housekeeper.toml")),
           (rc, out[-600:], agent[:300], skill[:200]))
 
     # what there is to clean
@@ -14943,8 +14946,8 @@ def t_797_cleanup_reminders():
     task = read(os.path.join(proj, ".claude", "skills", "uak-task", "SKILL.md"))
     check("H797-3 the Director and the uak-task skill know the `Cleanup:` line: tell the human once about "
           "/uak-cleanup and clean nothing unasked",
-          "a `Cleanup:` line" in director and "clean nothing unasked" in director and "`Cleanup:` line" in task and
-          "/uak-cleanup" in task, (director[:200], task[:200]))
+          "`Cleanup:`" in director and "/uak-cleanup" in director and "clean nothing unasked" in director and
+          "`Cleanup:` line" in task and "/uak-cleanup" in task, (director[:200], task[:200]))
     # the overlay's menu entry
     ov = load("overlay_797", os.path.join(SRC, "content", "runtime", "overlay.py"))
     sample = {"groups": [
