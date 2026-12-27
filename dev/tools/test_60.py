@@ -4707,8 +4707,8 @@ def t_claude_variable_spelling():
 
 # ------------------------------------------------------------------------------------------------ texts, second build
 def kd_step(text, n):
-    """Step n of the Kit Doctor's "How you work" list (one line of the file)."""
-    m = re.search(r"^%d\. .*$" % n, text, re.M)
+    """Step n of the Kit Doctor's "How you work" list (the numbered line plus any indented sub-bullets)."""
+    m = re.search(r"^%d\. .*?(?=\n\d+\. |\n## |\Z)" % n, text, re.M | re.S)
     return m.group(0) if m else ""
 
 

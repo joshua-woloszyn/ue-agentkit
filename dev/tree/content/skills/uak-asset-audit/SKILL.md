@@ -15,49 +15,13 @@ Commands below use the POSIX launcher; cmd/PowerShell users run `{{ paths.uak_cm
 - Quick look first: {% if bridge %}`ue_find_assets` (`path`, `class_name`, `name_contains`, `limit`) and `ue_asset_info` (`asset_path`){% else %}`AssetTools` `find_assets` (`folder_path`, `name`, `asset_type`), `get_asset_class` and `get_referencers` (check names with `{{ mcp_describe }}`){% endif %}.
 
 ## 2. Run the audit script
+Copy the ready-to-run read-only Asset Registry script from `references/audit-script.md` into `{{ paths.agentkit }}.local/scratch/uak_asset_audit.py` (machine-local, never in version control{% if hooks %}; hooks{{ hooks_scope }} keep agents out of `Saved/`{% endif %}):
 {% if bridge %}
-Save it as `{{ paths.agentkit }}.local/scratch/uak_asset_audit.py` (machine-local, never in version control{% if hooks %}; the hooks{{ hooks_scope }} keep agents out of `Saved/`{% endif %}), then run `{{ paths.uak }} py {{ paths.agentkit }}.local/scratch/uak_asset_audit.py --live --json` with the editor open, or with `--headless` when it is closed.
+- Run `{{ paths.uak }} py {{ paths.agentkit }}.local/scratch/uak_asset_audit.py --live --json` with the editor open, or `--headless` when it is closed.
 {% else %}
-{% if engine>=5.9 %}On UE 5.9 the script can run in the open editor through `execute_python` (when the editor lists `PythonScriptingTools`); otherwise it runs headless{% else %}This kit knows no editor Python tool on the 5.8 native link, so the script runs headless{% endif %}: ask the human to save and close the editor, save it as `{{ paths.agentkit }}.local/scratch/uak_asset_audit.py` (machine-local, never in version control{% if hooks %}; the hooks{{ hooks_scope }} keep agents out of `Saved/`{% endif %}), then run `{{ paths.uak }} py {{ paths.agentkit }}.local/scratch/uak_asset_audit.py --headless --json`. If the editor must stay open, audit through the toolsets instead: `AssetTools` `find_assets` on one folder at a time, then `get_asset_class` and `get_referencers` per asset (the same checks as the script; redirectors are class `ObjectRedirector`).
+- {% if engine>=5.9 %}On UE 5.9, run it live via `execute_python` (when `PythonScriptingTools` is listed); otherwise run headless:{% else %}Stock 5.8 native MCP has no editor Python tool, so run headless:{% endif %} ask the human to save and close the editor, then run `{{ paths.uak }} py {{ paths.agentkit }}.local/scratch/uak_asset_audit.py --headless --json`.
+- If the editor must stay open, audit folder by folder via `AssetTools` `find_assets`, `get_asset_class`, and `get_referencers` (redirectors have class `ObjectRedirector`).
 {% endif %}
-```python
-import json
-import unreal
-
-ROOT = "/Game"
-PREFIX = {
-    "Blueprint": "BP_", "WidgetBlueprint": "WBP_", "AnimBlueprint": "ABP_",
-    "StaticMesh": "SM_", "SkeletalMesh": "SK_", "Skeleton": "SKEL_", "PhysicsAsset": "PHYS_",
-    "Material": "M_", "MaterialInstanceConstant": "MI_", "MaterialFunction": "MF_",
-    "Texture2D": "T_", "TextureCube": "T_", "NiagaraSystem": "NS_", "NiagaraEmitter": "NE_",
-    "SoundWave": "S_", "SoundCue": "SC_", "AnimSequence": "AS_", "AnimMontage": "AM_",
-    "BlendSpace": "BS_", "DataTable": "DT_", "CurveFloat": "Curve_",
-    "UserDefinedEnum": "E_", "UserDefinedStruct": "F_",
-    "InputAction": "IA_", "InputMappingContext": "IMC_",
-}
-ENTRY_POINTS = ("World",)  # maps are loaded by name, never "unreferenced"
-
-def class_name(a):
-    path = getattr(a, "asset_class_path", None)  # UE 5.1+
-    return str(path.asset_name) if path is not None else str(a.asset_class)
-
-ar = unreal.AssetRegistryHelpers.get_asset_registry()
-ar.search_all_assets(True)  # complete scan; matters for headless runs
-rows = []
-for a in ar.get_assets_by_path(ROOT, recursive=True):
-    cls, name, pkg = class_name(a), str(a.asset_name), str(a.package_name)
-    if cls == "ObjectRedirector":
-        rows.append([pkg, cls, "redirector", "fix up redirectors"])
-        continue
-    want = PREFIX.get(cls)
-    if want and not name.startswith(want):
-        rows.append([pkg, cls, "naming", "rename to " + want + name])
-    if cls not in ENTRY_POINTS:
-        refs = unreal.EditorAssetLibrary.find_package_referencers_for_asset(pkg, False)
-        if not refs:
-            rows.append([pkg, cls, "unreferenced", "verify (section 3)"])
-print(json.dumps(rows))
-```
 Adjust `ROOT` and `PREFIX` to the project. The script never loads or modifies assets. On big projects run it per top-level folder so each call stays under the link timeout.
 
 {% if !plugin_project %}

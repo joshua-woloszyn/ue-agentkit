@@ -37,7 +37,9 @@ Commands below use the POSIX launcher; cmd/PowerShell users run `{{ paths.uak_cm
 {% if bridge %}
 - Editor open: MCP tool `ue_run_tests` (`filter`) on `unreal-mcp`; read results with `ue_log_tail`.
 {% elif native_mcp %}
-- Editor open: `{{ paths.uak }} test` runs the filter through Epic's automation toolset for you. To drive it yourself: `list_toolsets`, then `{{ mcp_describe }}` to verify the exact toolset and parameter names{% if engine>=5.9 %} (UE 5.9 preview names and schemas may differ from 5.8){% endif %}, then `call_tool` on the toolset whose name ends in `AutomationTestToolset` (on 5.8: `DiscoverTests {}` once per session, `ListTests {"nameFilter": "", "tagFilter": "", "limit": 0}`, `RunTests {"testNames": [...]}` or `RunTestsByFilter {"filterExpression": "StartsWith:{{ project.name }}."}`, then `GetTestResults {}` and `GetTestStatus {}`). The results JSON is Epic's and may change between engine versions: read it, do not parse it blindly.
+- Editor open: `{{ paths.uak }} test` runs the filter through Epic's automation toolset for you.
+  - To drive it yourself: `list_toolsets`, then `{{ mcp_describe }}` to verify the exact toolset and parameter names{% if engine>=5.9 %} (UE 5.9 preview names and schemas may differ from 5.8){% endif %}, then `call_tool` on the toolset whose name ends in `AutomationTestToolset`.
+  - On 5.8: `DiscoverTests {}` once per session, `ListTests {"nameFilter": "", "tagFilter": "", "limit": 0}`, `RunTests {"testNames": [...]}` or `RunTestsByFilter {"filterExpression": "StartsWith:{{ project.name }}."}`, then `GetTestResults {}` and `GetTestStatus {}`. The results JSON is Epic's and may change between engine versions: read it, do not parse it blindly.
 {% endif %}
 - Headless runs use their own Saved/ folder (`-UserDir=` into `{{ paths.agentkit }}.local/headless`), so the editor log of a headless run is there, not in the project's `Saved/Logs`; `--shared-saved` uses the project's Saved/ instead.
 

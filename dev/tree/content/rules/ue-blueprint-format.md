@@ -1,7 +1,7 @@
 ---
 id: ue-blueprint-format
 title: Blueprint graph formatting (graphs a human can read later)
-description: "Always on where Blueprints exist. How every Blueprint graph you create or change must look when you hand it back: execution left to right, no avoidable wire crossings, a comment box on every significant group saying what it does and why, a fitting colour per box, no dead nodes."
+description: "Always on where Blueprints exist. Formatting for created or changed graphs: left-to-right flow, minimal wire crossings, clear comment boxes with fitting colours, and no dead nodes."
 requires: [blueprints]
 placement: root
 always: true

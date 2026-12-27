@@ -17,8 +17,10 @@ Preferred command (isolated `Saved/`, parses counts and failures, stores `{{ pat
 {{ paths.uak }} check --last assets         # re-read last result without re-running
 {{ paths.uak }} check refs                  # broken redirectors and missing package references
 ```
-{% endif %}
 - **Editor closed (headless):** `uak check assets` wraps `<EditorCmd> {{ paths.project }}{{ project.uproject }} -run=DataValidation -unattended -nopause -nosplash -nullrhi` (never start a headless editor while the interactive editor has this project open). Requires the `DataValidation` plugin enabled in `{{ project.uproject }}`.
+{% else %}
+- **Plugin projects:** standalone `.uplugin` folders cannot run `UnrealEditor-Cmd -run=DataValidation` directly. Enable the plugin and `DataValidation` in a host game `.uproject`, then run `<EditorCmd> <Host>.uproject -run=DataValidation -unattended -nopause -nosplash -nullrhi` with the interactive editor closed.
+{% endif %}
 - **Important coverage note:** by default, headless `-run=DataValidation` runs C++ `UEditorValidatorBase` subclasses; Blueprint/Python validators only run headless if the project configured them to load for the commandlet. Say so in your report if only C++ validators ran.
 {% if editor_link %}
 - **Editor open (live):** ask the human to run **Tools > Validate Data** (or right-click a Content Browser folder > **Asset Actions > Validate Assets in Folder**){% if bridge %}, or invoke `unreal.get_editor_subsystem(unreal.EditorValidatorSubsystem).validate_assets_with_settings(assets, settings)` on one folder at a time via `uak py --live`{% endif %}.

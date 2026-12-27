@@ -12,7 +12,6 @@ This project is UE4: keep raw `T*` UPROPERTY members as below (`TObjectPtr` is U
 ```cpp
 // Public/Doors/MyDoor.h
 #pragma once
-
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
 #include "MyDoor.generated.h"
@@ -23,10 +22,8 @@ UCLASS()
 class MYMODULE_API AMyDoor : public AActor
 {
 	GENERATED_BODY()
-
 public:
 	AMyDoor();
-
 protected:
 	virtual void BeginPlay() override;
 
@@ -59,7 +56,6 @@ void AMyDoor::BeginPlay()
 ```cpp
 // Public/MyHealthComponent.h
 #pragma once
-
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
 #include "MyHealthComponent.generated.h"
@@ -70,7 +66,6 @@ UCLASS(ClassGroup = (Custom), meta = (BlueprintSpawnableComponent))
 class MYMODULE_API UMyHealthComponent : public UActorComponent
 {
 	GENERATED_BODY()
-
 public:
 	UMyHealthComponent();
 
@@ -79,7 +74,6 @@ public:
 
 	UPROPERTY(BlueprintAssignable, Category = "Health")
 	FOnHealthChanged OnHealthChanged;
-
 protected:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Health")
 	float Health = 100.f;
@@ -105,7 +99,6 @@ void UMyHealthComponent::ApplyDelta(float Delta)
 ```cpp
 // Public/MyItem.h
 #pragma once
-
 #include "CoreMinimal.h"
 #include "UObject/Object.h"
 #include "MyItem.generated.h"
@@ -114,12 +107,10 @@ UCLASS(BlueprintType)
 class MYMODULE_API UMyItem : public UObject
 {
 	GENERATED_BODY()
-
 public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Item")
 	FName ItemId;
 };
-
 // Create with NewObject<UMyItem>(Outer); keep it alive through a UPROPERTY reference.
 ```
 
@@ -127,7 +118,6 @@ public:
 ```cpp
 // Public/MySaveSubsystem.h
 #pragma once
-
 #include "CoreMinimal.h"
 #include "Subsystems/GameInstanceSubsystem.h"
 #include "MySaveSubsystem.generated.h"
@@ -136,12 +126,10 @@ UCLASS()
 class MYMODULE_API UMySaveSubsystem : public UGameInstanceSubsystem
 {
 	GENERATED_BODY()
-
 public:
 	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
 	virtual void Deinitialize() override;
 };
-
 // Access: GetGameInstance()->GetSubsystem<UMySaveSubsystem>()
 ```
 ```cpp
@@ -163,7 +151,6 @@ void UMySaveSubsystem::Deinitialize()
 ```cpp
 // Public/DoorTypes.h
 #pragma once
-
 #include "CoreMinimal.h"
 #include "DoorTypes.generated.h"
 
@@ -192,7 +179,6 @@ struct MYMODULE_API FDoorConfig
 ```cpp
 // Public/Interactable.h
 #pragma once
-
 #include "CoreMinimal.h"
 #include "UObject/Interface.h"
 #include "Interactable.generated.h"
@@ -206,7 +192,6 @@ class UInteractable : public UInterface
 class MYMODULE_API IInteractable
 {
 	GENERATED_BODY()
-
 public:
 	UFUNCTION(BlueprintNativeEvent, BlueprintCallable, Category = "Interaction")
 	void Interact(AActor* InstigatorActor);

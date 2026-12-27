@@ -184,6 +184,7 @@ run build build_check
 
 # ---- content, unit and fixture tests (one at a time: test54_final can flake under heavy load)
 run validate_content "$PY" -I -B "$HERE/validate_content.py" "$TREE"
+run lint_agent_files "$PY" -I -B "$HERE/lint_agent_files.py" "$TREE"
 for t in test_graph_screenshot test_impact test54_w1 test54_w2 test54_w3 test54_w4 test54_r2a test54_r2b test54_r2c \
          test54_final test54_r3rt test54_r3tx test54_r4 test55_fill test56_local test57_handoff test_hooks58 \
          test_60 test_90_app; do
