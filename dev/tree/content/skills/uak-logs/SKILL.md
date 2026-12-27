@@ -91,7 +91,12 @@ LogMyGame=Verbose
 {% endif %}
 Turn it back down when done; Verbose and VeryVerbose logging cost time.
 
-## 6. Triage flow
+## 6. Visual Logger and Gameplay Debugger (spatial, AI and movement bugs)
+When text logs alone cannot show positions, sightlines, nav paths, or AI/GAS state frame by frame:
+- **Visual Logger (`vislog`):** open with console command `vislog` (or Tools > Debug > Visual Logger) to record timeline snapshots to `.bvlog` files.{% if cpp %} Emit entries from C++ with `#include "VisualLogger/VisualLogger.h"`: `UE_VLOG(this, LogMyGame, Verbose, TEXT("..."))`, `UE_VLOG_LOCATION(...)`, `UE_VLOG_SEGMENT(...)`, and `UE_VLOG_BOX(...)` (compiled out in Shipping; always gate expensive debug geometry with `#if ENABLE_VISUAL_LOG`).{% endif %}
+- **Gameplay Debugger (`'`):** press `'` (apostrophe) in PIE or run console `EnableGDT` to inspect live runtime state on the actor under the crosshair. Toggle categories with number keys (`NavMesh`, `BehaviorTree`, `StateTree`, `Perception`, `EQS`, `Abilities`, `Network`, `Input`).{% if cpp %} Add project-specific overlays by subclassing `FGameplayDebuggerCategory` inside `#if WITH_GAMEPLAY_DEBUGGER`.{% endif %}
+
+## 7. Triage flow
 1. Did the process die? `{{ paths.uak }} logs --crash`. Otherwise `{{ paths.uak }} logs --errors`.
 2. Take the FIRST error or ensure by time; later ones often follow from it.
 3. Map it to code (file:line in the message or the first project frame), reproduce, fix, re-run, and confirm the line is gone.

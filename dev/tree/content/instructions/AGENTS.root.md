@@ -91,7 +91,11 @@ Essentials of each rule follow; full text: `{{ rules_ak }}rules/<rule>.md`. Conv
 {% endif %}
 ## Skills
 {% if skills_index %}
+{% if skills_short %}
+Step-by-step procedures ({{ skills_count }} installed). List `.agents/skills/` (or your tool's skills folder) and read the matching `.agents/skills/<name>/SKILL.md` first (e.g. `uak-build`, `uak-test`, `uak-logs`, `uak-editor`, `uak-api-check`, `report`).
+{% else %}
 Step-by-step procedures. When a task matches one, read its `SKILL.md` first (`.agents/skills/<name>/SKILL.md`, or your tool's skills folder): {{ skills }}.
+{% endif %}
 {% else %}
 Skills named `uak-*` (build, test, logs, packaging{% if multiplayer %}, multiplayer testing{% endif %}, ...) load automatically when relevant.
 {% endif %}

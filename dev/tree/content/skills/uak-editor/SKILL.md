@@ -91,6 +91,12 @@ print("after:", asset.get_editor_property("damage"), "saved:", saved)
 - Perforce: files must be checked out before saving (`unreal.EditorAssetLibrary.checkout_asset(path)` when the editor's source control is connected, otherwise `p4 edit -c <N>` into the task changelist). An editor checkout lands in the default changelist (`{{ paths.uak }} cl` lists it there): move it with `{{ paths.uak }} cl --reopen <file>`.
 {% endif %}
 
+### Live-editor crash guards
+- **Stop PIE before asset edits:** never edit Blueprints, materials, levels, Niagara systems or MetaSounds while Play In Editor is running; stop PIE first and confirm it ended.
+- **Check referencers before deleting:** always inspect referencers (`{% if native_mcp %}AssetTools get_referencers{% else %}find_package_referencers_for_asset{% endif %}` and `{{ paths.uak }} impact`) before deleting meshes, materials or Blueprints, and get explicit human approval.
+- **Save Niagara and MetaSound assets before PIE:** newly created or modified Niagara systems and MetaSound graphs should be explicitly saved before launching PIE to avoid live-compile crashes.
+- **Change notifications & `_C` class paths:** mutate asset properties through `set_editor_property` (or C++ `Modify()` + `PostEditChangeProperty`) rather than raw memory/attribute edits, and remember a Blueprint asset path is `/Game/Path/BP_Foo` while its generated class path is `/Game/Path/BP_Foo.BP_Foo_C` (`load_blueprint_class`).
+
 ## 5. Triage
 | Symptom | Fix |
 |---|---|

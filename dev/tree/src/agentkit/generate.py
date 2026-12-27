@@ -373,20 +373,27 @@ def build(det, answers, facts, enabled, custom_dir, setup_source=None, strict=Fa
         ("director_notes_section", _render("instructions/role_notes.md", facts, OrderedDict([
             ("director_notes_all", _notes_label(director_notes))])).strip() if director_notes else ""),
         ("roster_names", ""),
+        ("skills_short", False),
+        ("skills_count", len(roster.skills)),
         ("commands_short", False),
         ("rules_relative", False),
         ("rules_ak", ak),                  # the AgentKit folder as the root block's Rules section writes it
     ])
-    # when the fixed text and the always-on rules alone are over the budget, in this order: the specialists by name
-    # only (their descriptions are in the Director's playbook); the Director's notes files as a count; the Commands
-    # section as one line (`uak --help` and the uak-build skill have the rest); with agents opened above the project,
-    # the Rules section's paths relative to the project folder (said once there); then _fit links the always-on rules
-    # other than NEVER_LINKED, lowest priority first
-    shorter = [OrderedDict([("roster_names", ", ".join("`uak-%s`" % r.id for r in roster.specialists))]),
-               OrderedDict([("director_notes", _director_notes_label(director_notes, ak, 0))]),
-               OrderedDict([("commands_short", True)])]
+    # when the fixed text and the always-on rules alone are over the budget, in this order: compact the inline skill
+    # list when present (keeping .agents/skills/<name>/SKILL.md); the specialists by name only (their descriptions are
+    # in the Director's playbook); the Director's notes files as a count; the Commands section as one line (`uak --help`
+    # and the uak-build skill have the rest); with agents opened above the project, the Rules section's paths relative
+    # to the project folder (said once there); then _fit links the always-on rules other than NEVER_LINKED, lowest
+    # priority first
+    root_tpl = _content.read("instructions/AGENTS.root.md")
+    shorter = []
+    if extra["skills_index"] and "skills_short" in root_tpl:
+        shorter.append(OrderedDict([("skills_short", True)]))
+    shorter.extend([OrderedDict([("roster_names", ", ".join("`uak-%s`" % r.id for r in roster.specialists))]),
+                    OrderedDict([("director_notes", _director_notes_label(director_notes, ak, 0))]),
+                    OrderedDict([("commands_short", True)])])
     # an override of the root template written for an older kit has no rules_relative sentence: keep its paths
-    if p and "rules_relative" in _content.read("instructions/AGENTS.root.md"):
+    if p and "rules_relative" in root_tpl:
         shorter.append(OrderedDict([
             ("rules_relative", True), ("rules_ak", ak[len(p):]),
             ("folder_files", [OrderedDict([("folder", f["folder"][len(p):]), ("file", f["file"][len(p):]),

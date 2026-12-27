@@ -65,7 +65,12 @@ FEATURES = OrderedDict([
     ("ui", "UI (UMG, CommonUI, MVVM)"), ("tech_art", "Tech art (materials, Niagara, animation, rendering)"),
     ("world", "World building (World Partition, PCG, levels, audio)"), ("enhanced_input", "Enhanced Input"),
     ("commonui", "CommonUI"), ("mass", "Mass Entity"), ("pcg", "PCG"), ("niagara", "Niagara"),
-    ("metasounds", "MetaSounds"), ("statetree", "StateTree"), ("xr", "XR / VR"), ("mobile", "Mobile"),
+    ("metasounds", "MetaSounds"), ("statetree", "StateTree"),
+    ("animation", "Animation (AnimBP, Motion Matching, Control Rig)"),
+    ("game_features", "Game Features & Modular Gameplay"),
+    ("localization", "Localization & String Tables"),
+    ("sequencer", "Sequencer & Movie Render Graph"),
+    ("xr", "XR / VR"), ("mobile", "Mobile"),
 ])
 
 
