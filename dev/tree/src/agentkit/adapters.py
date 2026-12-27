@@ -193,49 +193,54 @@ BUILTIN = [
         "mcp": [{"path": ".mcp.json", "key": ["mcpServers"], "entry": {"type": "http", "url": "{url}"}}],
     },
     {
-        "id": "codex", "name": "OpenAI Codex", "tier": "A", "verified_against": "Codex CLI (2026-10)",
+        "id": "codex", "name": "OpenAI Codex", "tier": "A",
+        "verified_against": "Codex CLI 0.179+ / GPT-6.3 Astra (2026-12)",
         "detect": {"commands": ["codex"], "paths": [".codex"], "home": [".codex"]},
         "nested_agents_md": True,
-        # No per-agent read-only control: custom agents inherit the parent's sandbox_mode and approval policy (a
-        # sandbox_mode in the agent file is ignored), so the role prompt is the only read-only guard. Nesting is off
-        # by default (agents.max_depth = 1: only the root session spawns), with no per-agent field.
+        # Custom agents inherit the parent's sandbox_mode, approval_policy and mcp_servers (those keys in the agent
+        # TOML are ignored). Read-only roles set features.request_permissions_tool = false so they cannot ask to
+        # widen permissions mid-turn, while the role prompt and hooks guard edits. Nesting is off by default
+        # (agents.max_depth = 1: only the root session spawns), with no per-agent field.
         "agents": {"dir": ".codex/agents", "ext": ".toml", "format": "toml", "body_field": "developer_instructions",
-                   "fields": {"name": "uak-{id}", "description": "{description}"}},
+                   "fields": {"name": "uak-{id}", "description": "{description}"},
+                   "readonly_fields": {"features": {"request_permissions_tool": False}}},
         "skills": _SKILLS_STD,
         "mcp": [{"path": ".codex/config.toml", "format": "toml", "table": "mcp_servers", "entry": {"url": "{url}"}}],
-        # 9.9, hooks (openai/codex, read in its source 2026-12: codex-rs/hooks/src/engine/discovery.rs,
-        # command_runner.rs, events/pre_tool_use.rs, schema/generated/*.json, core/config.schema.json). Each config
-        # folder may hold a hooks.json: {"hooks": {<Event>: [{"matcher", "hooks": [{"type": "command", "command",
-        # "commandWindows", "timeout" in seconds}]}]}}, Claude Code's file form and event names. Codex runs a
-        # project's hook only once the human has trusted it (it keeps a hash per hook; a new or changed line is
-        # "untrusted" and does not run), and .codex/ itself only loads in a trusted project.
-        # The line runs through the user's own shell (`$SHELL -lc`, cmd.exe /C on Windows) in the session's folder;
-        # no variable names the project. So the `sh` line is one single-quoted word ("inner_quote": the user's
-        # shell may be fish or another non-POSIX one) that walks up from the working folder to the launcher, and
-        # "command_windows" starts uak.cmd by its path from the session's folder (Codex started in a subfolder on
-        # Windows has no hooks: a failed hook lets the call through there).
-        # PreToolUse has no matcher: every tool comes ("Bash", "apply_patch", mcp__server__tool ...), so the overlay
-        # sees reads and searches too. Only a deny counts in the answer ("ask" is unsupported: `uak hook` denies
-        # with how to get the human's yes).
+        # 9.9 / 10.50, hooks (openai/codex, Codex CLI 0.179+ / GPT-6.3 Astra). Each config folder may hold a
+        # hooks.json: {"hooks": {<Event>: [{"matcher", "hooks": [{"type": "command", "command", "commandWindows",
+        # "timeout" in seconds}]}]}}, Claude Code's file form and event names. Codex runs a project's hook only once
+        # the human has trusted it (it keeps a hash per hook; a new or changed line is "untrusted" and does not run),
+        # and .codex/ itself only loads in a trusted project.
+        # On POSIX the line runs through the user's shell (`$SHELL -lc`) in the session's folder; on Windows Codex
+        # runs commandWindows through PowerShell (pwsh / Windows PowerShell). Both walk up from the working folder
+        # to the launcher so hooks work from subfolders too. commandWindows uses zero embedded double quotes, the
+        # call operator (&) so PowerShell runs uak.cmd instead of printing its path, and direct invocation so raw
+        # UTF-8 stdin is inherited without PowerShell $input encoding changes.
+        # PreToolUse has no matcher: every tool comes ("Bash", "exec_command", "code_mode_exec", "apply_patch",
+        # mcp__server__tool ...), so the overlay sees reads and searches too. Only a deny counts in the answer
+        # ("ask" is unsupported: `uak hook` denies with how to get the human's yes).
         "hooks": {"path": ".codex/hooks.json", "key": ["hooks"], "format": "claude", "inner_quote": True,
                   "attribution": True,
                   "command": "sh -c 'd=\"$PWD\"; while [ ! -f \"$d/{uak}\" ] && [ \"$d\" != \"${{d%/*}}\" ]; "
                              "do d=\"${{d%/*}}\"; done; [ -f \"$d/{uak}\" ] || exit 0; "
                              "exec sh \"$d/{uak}\" hook {event} --agent codex'",
-                  "command_windows": "\"{uak_cmd}\" hook {event} --agent codex",
+                  "command_windows": "$d=(Get-Location).ProviderPath; while($d -and !(Test-Path -LiteralPath (Join-Path $d {uak_cmd_ps}))){{$p=Split-Path -Parent $d; if($p -eq $d){{$d=''}}else{{$d=$p}}}}; if($d){{& (Join-Path $d {uak_cmd_ps}) hook {event} --agent codex; exit $LASTEXITCODE}}",
                   "events": [{"name": "PreToolUse", "event": "pre-tool", "timeout": 20},
-                             {"name": "PostToolUse", "event": "post-tool", "matcher": "Bash|apply_patch",
+                             {"name": "PostToolUse", "event": "post-tool", "matcher": "Bash|exec_command|code_mode_exec|apply_patch|mcp__.*",
                               "timeout": 20},
                              {"name": "SessionStart", "event": "session-start", "timeout": 30},
                              {"name": "SubagentStart", "event": "subagent-start", "timeout": 10},
                              {"name": "SubagentStop", "event": "subagent-stop", "timeout": 10},
-                             # Stop, SessionEnd and PreCompact only rewrite the handoff note; uak answers nothing
+                             # Stop, SessionEnd, PreCompact and Interrupt rewrite the handoff note; uak answers nothing
                              {"name": "Stop", "event": "stop", "timeout": 10},
-                             # (Codex cuts a SessionEnd hook off after 3 seconds and warns about a longer one)
+                             # Codex cuts SessionEnd and Interrupt off after 3 seconds (1s default, 3s max)
                              {"name": "SessionEnd", "event": "session-end", "timeout": 3},
                              {"name": "PreCompact", "event": "pre-compact", "timeout": 10},
-                             # the overlay (only when it is on): the human's request
-                             {"name": "UserPromptSubmit", "event": "prompt", "timeout": 10, "needs": "overlay"}]},
+                             # the overlay (only when it is on): the human's request and native approval prompts
+                             {"name": "UserPromptSubmit", "event": "prompt", "timeout": 10, "needs": "overlay"},
+                             {"name": "Interrupt", "event": "interrupt", "timeout": 3},
+                             {"name": "PermissionRequest", "event": "activity", "async": True, "timeout": 10,
+                              "needs": "overlay"}]},
         # (what the human must do for the hooks is in generate.hooks_notes: it is said only when they are written)
         "notes": ["Codex only loads .codex/config.toml, .codex/agents/ and .codex/hooks.json for trusted projects. "
                   "Open the folder with `codex` once and trust it (`uak doctor` checks this)."],
@@ -1011,7 +1016,10 @@ def _toml_value(value):
     if isinstance(value, list):
         return "[%s]" % ", ".join(_toml_value(x) for x in value)
     if isinstance(value, dict):
-        return "{ %s }" % ", ".join("%s = %s" % (_toml_str(k), _toml_value(v)) for k, v in value.items())
+        def _tkey(k):
+            ks = str(k)
+            return ks if re.fullmatch(r"[A-Za-z0-9_-]+", ks) else _toml_str(ks)
+        return "{ %s }" % ", ".join("%s = %s" % (_tkey(k), _toml_value(v)) for k, v in value.items())
     return _toml_str(value)
 
 
@@ -1500,7 +1508,9 @@ def hook_outputs(adapter, hooks, facts, project_copy=False):
             in_sh = in_sh.replace("'", "'\\''")       # 9.9: the line is one single-quoted word of an outer shell
         return (template or hooks["command"]).format(
             uak=in_sh,
-            uak_cmd=_ps_double(uak_cmd) if shell == "powershell" else uak_cmd, event=ev["event"], name=ev["name"],
+            uak_cmd=_ps_double(uak_cmd) if shell == "powershell" else uak_cmd,
+            uak_cmd_ps=_ps_single(uak_cmd),
+            event=ev["event"], name=ev["name"],
             python_ps=_ps_single(own_python), uak_ps=_ps_double(uak))
 
     if fmt == "claude":
@@ -1632,8 +1642,12 @@ def _sh_double(text):
 
 
 def _ps_single(text):
-    """Text as a PowerShell single-quoted string (nothing is expanded inside; a quote is doubled)."""
-    return "'%s'" % str(text or "").replace("'", "''")
+    """Text as a PowerShell single-quoted string (nothing is expanded inside; quotes are doubled)."""
+    s = str(text or "")
+    for q in ("'", "\u2018", "\u2019", "\u201a", "\u201b"):
+        if q in s:
+            s = s.replace(q, q + q)
+    return "'%s'" % s
 
 
 def _ps_double(text):

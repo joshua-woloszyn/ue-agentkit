@@ -80,6 +80,19 @@ URGENCY = {"wait": 4, "blocked": 3, "work": 2, "done": 1, "idle": 0}
 # 9.4, the owner: "remove bar only view and make it only be full window view and small window view, collapsed window
 # view of just the bar can be removed since the taskbar app displays that information" (9.1 to 9.3: full and collapsed)
 VIEW_LABELS = (("full", "Full view: everything"), ("small", "Small view: only the headline"))
+AUTO_OPEN_MODES = (
+    ("on", "Open normally"),
+    ("minimized", "Open minimized"),
+    ("off", "Never open by itself"),
+)
+
+
+def _normalize_auto_open(value):
+    if value is False or (isinstance(value, str) and value.strip().lower() in ("off", "never", "false")):
+        return "off"
+    if isinstance(value, str) and value.strip().lower() == "minimized":
+        return "minimized"
+    return "on"
 FADE_MS = 100               # how often the pointer is looked for while "Fade when the mouse is near" is on
 SIZES = (75, 100, 125, 150, 200)        # the text sizes the menu offers, in percent (the overlay's SCALES)
 # 9.2, the owner: "add back in the "new user hints mode"": what each part of the app's own window shows and why it is
@@ -488,9 +501,15 @@ class Tab(object):
         self.app.minimize()
 
     def focus_tab(self, ov=None):
+        self.app._manual_shown = True
+        if self.app.view != "full":
+            self.app.set_view("full")
         self.app.show_tab(self, raise_window=True)
 
     def focus_best_tab(self):
+        self.app._manual_shown = True
+        if self.app.view != "full":
+            self.app.set_view("full")
         best = self.app._best_tab(self.app.tabs_of(self.project)) or self
         self.app.show_tab(best, raise_window=True)
 
@@ -673,7 +692,7 @@ class Tab(object):
 # -- the app ------------------------------------------------------------------------------------------------------------
 class App(object):
     def __init__(self, root, tk, tkfont, ovmod, home, settings, command, script_path, open_first=None,
-                 installed=False):
+                 installed=False, start_minimized=False):
         self.root, self.tk, self.tkfont, self.ovmod, self.home = root, tk, tkfont, ovmod, home
         self.installed = installed      # started by the installed UE AgentKit.exe
         self.settings, self.command, self.script_path = settings, command, script_path
@@ -688,8 +707,11 @@ class App(object):
         self.auto_check = settings.get("update_check") is not False
         self.update_news = ""       # 10.2: the newer version the start's check found (a dot on the menu button)
         self.update_state, self.update_closed = None, False     # 10.3: what the update's line says (_update_say)
-        # 10.2, the owner: "an option to set it to never auto open": one switch for every project (the menu)
-        self.auto_open = settings.get("auto_open") is not False
+        # 10.2, the owner: "an option to set it to never auto open": 3-way mode for every project (the menu)
+        self.auto_open_mode = _normalize_auto_open(settings.get("auto_open"))
+        self.auto_open = (self.auto_open_mode != "off")
+        self.start_minimized = bool(start_minimized)
+        self._manual_shown = False
         self.rules_page = None      # 10.2: the Project rules page while it is open
         self.projects, self.shown_projects, self.scanning, self.scan_id = [], [], False, 0
         self.hide_no_agent = settings.get("hide_no_agent") is True
@@ -702,8 +724,8 @@ class App(object):
             self.alpha = min(1.0, max(0.5, float(settings.get("alpha") or 1.0)))
         except (TypeError, ValueError):
             self.alpha = 1.0
-        # 9.4: full or small (9.1 to 9.3's collapsed bar reads as the small view)
-        self.view = "small" if settings.get("view") in ("small", "bar") else "full"
+        # 9.4: full or small (9.1 to 9.3's collapsed bar reads as the small view). Manual open always uses full view.
+        self.view = "small" if (self.start_minimized and settings.get("view") in ("small", "bar")) else "full"
         # 9.4, the owner: "the option to make the app opaque when the mouse gets near (except for the top bar and
         # then everything reappears when clicking on the top bar and it resets when the mouse leaves the window
         # area)": the overlay's "Fade under the cursor" for the app (set_fade, _fade_poll)
@@ -752,9 +774,12 @@ class App(object):
         else:
             root.geometry("%dx%d" % (min(int(980 * self.k), int(sw * 0.9)), min(int(680 * self.k), int(sh * 0.85))))
         root.minsize(int(320 * self.k), int(20 * self.k))
+        self._pending_max = bool(self.maximized and self.start_minimized)
+        self._was_minimized = False
         if self.maximized:          # 9.3: maximized when it was closed: its size before kept for the way back
             self.normal_geo = geo and tuple(geo[:4])
-            self.root.after(50, lambda: self._maximize(True))
+            if not self.start_minimized:
+                self.root.after(50, lambda: self._maximize(True))
         root.protocol("WM_DELETE_WINDOW", self.quit)
         self._style()
         self.hints = Hints(self)
@@ -819,9 +844,14 @@ class App(object):
                 self.pending.append({"open": folder, "focus": False, "quiet": True, "new_tab": True, "restore": True})
                 self._startup_restore = True
         if open_first:
-            self.pending.append({"open": open_first, "focus": True})
+            if self.start_minimized:
+                self.pending.append({"open": open_first, "focus": False, "auto": True, "minimized": True})
+            else:
+                self.pending.append({"open": open_first, "focus": True})
         if os.name == "nt":
             self._button_start()
+        if self.start_minimized:
+            self.root.after(40, self._apply_start_minimized)
         # 10.0 (experimental): the phone companion, when the owner switched it on
         self.hub, self.hub_error, self.hub_win, self.hub_sent = None, "", None, 0.0
         self.ts = {"state": "unknown", "info": None, "new": False}     # this computer in Tailscale, once asked
@@ -832,6 +862,16 @@ class App(object):
         root.after(TICK_MS, self.tick)
         root.after(FADE_MS, self._fade_poll)
         root.after(5000, self._auto_check)
+
+    def _apply_start_minimized(self):
+        if self.closing or self._manual_shown:
+            return
+        if self.button is not None and not getattr(self.button, "hwnd", 0):
+            try:
+                self.button.round("UE AgentKit", {"kind": "idle"}, False, [])
+            except Exception:  # noqa: BLE001
+                pass
+        self.minimize()
 
     # -- look -----------------------------------------------------------------------------------------------------
     def _style(self):
@@ -1139,9 +1179,11 @@ class App(object):
                         "this project. Nothing is changed before you answer.",
                 "older": "This project was set up by AgentKit %s. Update keeps your answers and brings in %s."
                          % (p.kit_version, VERSION),
-                "current": "Open overlay shows what the agents do in this project, as a tab of this window. " + (
-                    "It also opens by itself when an agent starts working here." if self.auto_open else
-                    "It does not open by itself (you switched that off in the ... menu)."),
+                "current": "Open overlay shows what the agents do in this project, as a tab of this window. " + {
+                    "on": "It also opens by itself when an agent starts working here.",
+                    "minimized": "When an agent starts working here, it opens minimized to the taskbar (stays open if already open).",
+                    "off": "It does not open by itself (you switched that off in the ... menu).",
+                }[self.auto_open_mode],
                 "newer": "A newer AgentKit set this project up. Setting it up with this one goes back to %s."
                          % VERSION}.get(kind, "")
         self.d_hint.configure(text=hint)
@@ -1360,13 +1402,24 @@ class App(object):
 
     def raise_window(self):
         """Back from the taskbar and in front of the other windows (never taking the keyboard from them)."""
+        self._manual_shown = True
         try:
+            if self.frameless and self.button is not None:
+                iconic = getattr(self.button, "iconic", None)
+                restore = getattr(self.button, "restore", None)
+                if iconic is not None and restore is not None and iconic():
+                    restore()
             if self.root.state() in ("iconic", "withdrawn"):
                 self.root.deiconify()
+            if self.framed_min:
+                self._unframe()
             self.root.lift()
             if not self.on_top:
                 self.root.attributes("-topmost", True)
                 self.root.after(150, lambda: self.root.attributes("-topmost", self.on_top))
+            if getattr(self, "_pending_max", False):
+                self._pending_max = False
+                self.root.after(50, lambda: self._maximize(True))
         except self.tk.TclError:
             pass
 
@@ -1474,7 +1527,8 @@ class App(object):
         return self._best_tab(same) or same[0]
 
     def _tab_rank(self, tab):
-        """10.45: rank a tab so actively running beats waiting-for-input, which beats finished/idle."""
+        """10.45 / 10.50: rank a tab so fresh running beats waiting-for-input, which beats long-silent persistent
+        running tabs (> QUIET_AFTER_LONG), which beat finished/idle."""
         state, _v = tab.status()
         prio = {"work": 4, "wait": 3, "blocked": 2, "done": 1, "idle": 0}.get(state, 0)
         last_ts, started_ts = 0.0, 0.0
@@ -1483,6 +1537,9 @@ class App(object):
                 f = tab.ov.feed.front()
                 last_ts = float(getattr(f, "last", 0.0) or 0.0)
                 started_ts = float(getattr(f, "task_started", 0.0) or 0.0)
+                if state == "work" and hasattr(f, "news") and hasattr(tab.ov, "now"):
+                    if tab.ov.now() - f.news() > self.ovmod.QUIET_AFTER_LONG:
+                        prio = 2.5
             except Exception:  # noqa: BLE001
                 pass
         return (prio, last_ts, started_ts, 1 if tab is self.current else 0)
@@ -1522,7 +1579,7 @@ class App(object):
         return True
 
     def open_tab(self, project, focus=True, tries=0, new_tab=False, session=None, restore=False,
-                 clear_dismissed=False):
+                 clear_dismissed=False, raise_window=None):
         """Open a project's overlay as a tab. With new_tab=True, opens another tab for the same project so multiple
         agents can be watched side by side on separate tasks."""
         session = str(session).strip() if session else None
@@ -1589,7 +1646,8 @@ class App(object):
                 if tries < 8:       # the project's own window was asked to close: again in a moment
                     self.root.after(500, lambda: self.open_tab(project, focus, tries + 1, new_tab=new_tab,
                                                                session=session, restore=restore,
-                                                               clear_dismissed=clear_dismissed))
+                                                               clear_dismissed=clear_dismissed,
+                                                               raise_window=raise_window))
                 else:
                     self.scan_label.configure(text="The overlay of %s cannot open: %s." % (project.name, tab.why))
                 return None
@@ -1608,12 +1666,15 @@ class App(object):
             if session is None:
                 tab = self._best_tab(self.tabs_of(project)) or tab
         if focus:
-            self.show_tab(tab, raise_window=True)
+            self.show_tab(tab, raise_window=focus if raise_window is None else bool(raise_window))
         self._layout()
         return tab
 
     def do_open_overlay(self):
         if self.selected is not None:
+            self._manual_shown = True
+            if self.view != "full":
+                self.set_view("full")
             self.open_tab(self.selected, focus=True, clear_dismissed=True)
 
     def close_project_tabs(self, project):
@@ -1969,7 +2030,8 @@ class App(object):
 
                 def _sk(k):
                     f = feeds[k]
-                    if f.working(now_s) and not f.asks(now_s) and now_s - f.news() <= self.ovmod.QUIET_AFTER_LONG:
+                    lim = f.running_limit() if hasattr(f, "running_limit") else self.ovmod.QUIET_AFTER_LONG
+                    if f.working(now_s) and not f.asks(now_s) and now_s - f.news() <= lim:
                         g = 0
                     elif f.asks(now_s):
                         g = 1
@@ -1979,8 +2041,9 @@ class App(object):
 
                 for sid in sorted(real_sids, key=_sk):
                     f = feeds[sid]
+                    lim = f.running_limit() if hasattr(f, "running_limit") else self.ovmod.QUIET_AFTER_LONG
                     st = "waiting" if f.asks(now_s) else (
-                        "running" if f.working(now_s) and now_s - f.news() <= self.ovmod.QUIET_AFTER_LONG else
+                        "running" if f.working(now_s) and now_s - f.news() <= lim else
                         ("stopped" if f.finished else "idle"))
                     title = self.ovmod.short(f.task or (f.current or {}).get("what") or sid, 36)
                     smenu.add_command(label=("\u2713 " if pinned == sid else "     ") + "%s (%s)" % (title, st),
@@ -2029,9 +2092,13 @@ class App(object):
         # 9.2, the owner: "add back in the "new user hints mode""
         m.add_command(label="New user help (explains what you point at): %s" % ("on" if self.help_on else "off"),
                       command=lambda: self.set_help(not self.help_on))
-        # 10.2, the owner: "an option to set it to never auto open" (one switch, every project)
-        m.add_command(label="Open a project's overlay by itself when an agent starts: %s" % (
-            "on" if self.auto_open else "off"), command=self.toggle_auto_open)
+        # 10.2 / 3-way: open normally, open minimized, or never open by itself (one setting, every project)
+        ao = tk.Menu(m, tearoff=0)
+        for key, label in AUTO_OPEN_MODES:
+            ao.add_command(label=("\u2713 " if self.auto_open_mode == key else "     ") + label,
+                           command=lambda mode=key: self.set_auto_open_mode(mode))
+        m.add_cascade(label="Open a project's overlay by itself: %s" % dict(AUTO_OPEN_MODES)[self.auto_open_mode],
+                      menu=ao)
         # 10.0 (experimental): what the tabs show, on a phone
         m.add_command(label="Phone companion (experimental): %s..." % ("on" if self.hub is not None else "off"),
                       command=self.companion_window)
@@ -2823,17 +2890,21 @@ class App(object):
         self.settings["update_check"] = self.auto_check
         projects.save_settings(self.home, self.settings)
 
-    def toggle_auto_open(self):
-        """10.2: "Open a project's overlay by itself when an agent starts", for every project. The hooks of a project
-        read it from the app's settings file (uak.py app_auto_open); a request from a session's start that still
-        arrives is dropped (_request)."""
-        self.auto_open = not self.auto_open
-        self.settings["auto_open"] = self.auto_open
+    def set_auto_open_mode(self, mode):
+        """Set the 3-way auto-open mode ('on', 'minimized', or 'off') for every project."""
+        mode = _normalize_auto_open(mode)
+        self.auto_open_mode = mode
+        self.auto_open = (mode != "off")
+        self.settings["auto_open"] = True if mode == "on" else ("minimized" if mode == "minimized" else False)
         projects.save_settings(self.home, self.settings)
         try:
             self._details()
         except self.tk.TclError:
             pass
+
+    def toggle_auto_open(self):
+        """10.2: toggle "Open a project's overlay by itself" between on and off."""
+        self.set_auto_open_mode("off" if self.auto_open else "on")
 
     def _auto_check(self, tries=0):
         """A while after every start: is there a newer version? Said only when there is. 10.2, the owner: "the check
@@ -3016,6 +3087,12 @@ class App(object):
         self._apply_window()
         self.titles_dirty = True
         self._layout()
+        if getattr(self, "_pending_max", False):
+            self._pending_max = False
+            try:
+                self.root.after(50, lambda: self._maximize(True))
+            except self.tk.TclError:
+                pass
 
     def is_minimized(self):
         try:
@@ -3075,6 +3152,14 @@ class App(object):
             self._companion()
             if self.framed_min:         # 9.3: shown again where the system did not say so (<Map>)
                 self._unframe_if_shown()
+            now_min = self.is_minimized()
+            if getattr(self, "_was_minimized", False) and not now_min and getattr(self, "_pending_max", False):
+                self._pending_max = False
+                try:
+                    self.root.after(50, lambda: self._maximize(True))
+                except self.tk.TclError:
+                    pass
+            self._was_minimized = now_min
         except Exception:  # noqa: BLE001 - never worth the window
             log_exception("app: a round went wrong")
         finally:
@@ -3135,9 +3220,12 @@ class App(object):
 
     def _request(self, req):
         if req.get("show"):
+            self._manual_shown = True
             self.raise_window()
+            if self.view != "full":
+                self.set_view("full")
         folder = req.get("open")
-        if folder and req.get("auto") and not self.auto_open:
+        if folder and req.get("auto") and self.auto_open_mode == "off":
             return                  # 10.2: the owner opens the overlay by hand
         if folder:
             p = self.find_project(folder)
@@ -3148,9 +3236,19 @@ class App(object):
             if not any(q.key() == p.key() for q in self.projects):
                 self.projects.append(p)
                 self._fill()
-            focus = bool(req.get("focus"))
+            is_auto = bool(req.get("auto"))
+            is_restore = bool(req.get("restore"))
+            quiet_min = is_auto and (self.auto_open_mode == "minimized" or bool(req.get("minimized")))
+            if not is_auto and not is_restore:
+                self._manual_shown = True
+                if req.get("focus") and self.view != "full":
+                    self.set_view("full")
+            focus = bool(req.get("focus")) and not quiet_min
+            raise_win = focus
+            select_only = quiet_min and (self.is_minimized() or
+                                         (self.start_minimized and not self._manual_shown and self.current is None))
             req_session = req.get("session")
-            if req.get("auto") and self.tabs_of(p):
+            if is_auto and self.tabs_of(p):
                 # 10.43 / 10.45: a session-start auto request while this project already has a tab open — poll the log
                 # once, switch an idle/finished tab or open a second tab for the new session, and focus it.
                 for t in self.tabs_of(p):
@@ -3160,14 +3258,14 @@ class App(object):
                         except Exception:  # noqa: BLE001
                             pass
                 if req_session:
-                    self.open_tab(p, focus=focus, session=req_session)
+                    self.open_tab(p, focus=(focus or select_only), session=req_session, raise_window=raise_win)
                     return
                 opened = self._check_concurrent_sessions(focus_new=focus, only_project=p, include_fresh=True)
                 if opened:
                     return
-            is_restore = bool(req.get("restore"))
-            self.open_tab(p, focus=focus, new_tab=bool(req.get("new_tab")), session=req_session,
-                          restore=is_restore, clear_dismissed=(not is_restore and not req.get("auto")))
+            self.open_tab(p, focus=(focus or select_only), new_tab=bool(req.get("new_tab")), session=req_session,
+                          restore=is_restore, clear_dismissed=(not is_restore and not is_auto),
+                          raise_window=raise_win)
 
     def _reconcile_project_sessions(self, project, focus_new=False, include_fresh=False, open_live=False):
         """10.45: reconcile open tabs of `project` against its live (running + waiting) sessions:
@@ -3328,7 +3426,7 @@ class App(object):
         try:
             if self.maximized and self.normal_geo:      # 9.3: its size before maximizing, and that it was
                 self.settings["geometry"] = "%dx%d+%d+%d" % self.normal_geo
-            elif self.root.state() == "normal":
+            elif self.root.state() == "normal" and not self.is_minimized():
                 self.settings["geometry"] = "%dx%d+%d+%d" % (self.root.winfo_width(), self.full_h if (
                     self.shrunk and self.full_h) else self.root.winfo_height(), self.root.winfo_x(),
                     self.root.winfo_y())
@@ -4267,8 +4365,16 @@ def main(args, script_path):
     _STARTED[0] = time.time()
     lock = projects.Lock(os.path.join(home, projects.LOCK))
     folder = getattr(args, "open_project", None)
+    start_min = bool(getattr(args, "minimized", False))
     if not lock.held:
-        projects.write_request(home, {"open": os.path.abspath(folder), "focus": True} if folder else {"show": True})
+        if folder:
+            req = {"open": os.path.abspath(folder), "focus": not start_min}
+            if start_min:
+                req["auto"] = True
+                req["minimized"] = True
+            projects.write_request(home, req)
+        elif not start_min:
+            projects.write_request(home, {"show": True})
         return 0
     start_log(home)             # 9.4: what happens from here on is written in app.log
     installed = bool(getattr(args, "launcher", None))
@@ -4308,7 +4414,8 @@ def main(args, script_path):
         command = app_command(args, script_path)
         projects.register(home, command)
         App(root, tk, tkfont, ovmod, home, settings, command, script_path,
-            open_first=os.path.abspath(folder) if folder else None, installed=installed)
+            open_first=os.path.abspath(folder) if folder else None, installed=installed,
+            start_minimized=start_min)
     except Exception as exc:  # noqa: BLE001
         log_exception("start: the app")
         try:

@@ -622,9 +622,6 @@ def _new_host_hook_notes(ids):
         out += (" %s cannot put a question to you from a hook: there a call that needs your yes is refused, and the "
                 "agent is told to ask you in chat and to run it again with UAK_HUMAN_OK=1 in front."
                 % " and ".join(no_ask))
-    if "codex" in ids:
-        out += (" Codex on Windows: start it in the folder setup names below; started in a subfolder it does not "
-                "find the hook line and works without hooks.")
     if "factory" in ids:
         out += (" Factory Droid reads .factory/hooks.json and, once that file is there, no longer the hooks in "
                 ".factory/settings.json: if you keep hooks of your own in settings.json, move them into hooks.json "

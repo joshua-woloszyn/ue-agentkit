@@ -1375,10 +1375,10 @@ def t_window():
               (r.get("rules_close"), r.get("rules_older"), err))
         ao = r.get("auto_open") or [None] * 8
         check("P102-5 the owner: \"an option to set it to never auto open\": the corner's menu has \"Open a "
-              "project's overlay by itself when an agent starts\", on at first. Off: a request that comes from a "
+              "project's overlay by itself\", on at first. Off: a request that comes from a "
               "session's start is dropped (no tab), one the owner made still opens the tab, the home page's hint "
               "says so, and the setting is kept; on again, a session's start opens the tab as before",
-              ao[0] == ["Open a project's overlay by itself when an agent starts: on"] and ao[1] and ao[2] and
+              ao[0] == ["Open a project's overlay by itself: Open normally"] and ao[1] and ao[2] and
               ao[3] is True and ao[4] == ["Alpha", "Beta"] and ao[5] is False and ao[6] is True and
               ao[7] == ["Alpha", "Beta"], (ao, err))
         ac = r.get("auto_check") or [None] * 4
@@ -2701,11 +2701,325 @@ def t_1047_chat_auto_open():
         xproc.kill()
 
 
+PROBE_1050 = r'''
+import json, os, sys, time, subprocess, importlib.util
+src, apphome, docs = sys.argv[1:4]
+sys.path.insert(0, os.path.join(src, "src"))
+import tkinter as tk, tkinter.font as tkfont
+from agentkit import app as appmod, projects
+
+def pump(root, secs=0.4):
+    end = time.time() + secs
+    while time.time() < end:
+        root.update()
+        time.sleep(0.02)
+
+def load_mod(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+ovmod = appmod.load_overlay(apphome)
+uak = load_mod("uak_1050", os.path.join(src, "content", "runtime", "uak.py"))
+os.environ["UAK_APP_HOME"] = apphome
+alpha_dir = os.path.join(docs, "Alpha")
+beta_dir = os.path.join(docs, "Beta")
+
+out = {}
+
+# Helper to capture RecMenu cascades + items
+class RecMenu(object):
+    all = []
+    def __init__(self, *a, **k):
+        self.items = []
+        RecMenu.all.append(self)
+    def add_command(self, label="", command=None, **k):
+        self.items.append(("cmd", label, command))
+    def add_cascade(self, label="", menu=None, **k):
+        self.items.append(("cas", label, menu))
+    def add_separator(self):
+        pass
+    def tk_popup(self, *a):
+        pass
+    def grab_release(self):
+        pass
+
+def pname(p):
+    return os.path.basename(p.dir)
+
+def tname(t):
+    return pname(t.project)
+
+class FakeButton(object):
+    def __init__(self):
+        self.is_iconic = False
+        self.min_calls = 0
+        self.restore_calls = 0
+        self.hwnd = 0
+        self.events = []
+    def minimize(self):
+        self.min_calls += 1
+        self.events.append("minimize")
+        self.is_iconic = True
+        return True
+    def restore(self):
+        self.restore_calls += 1
+        self.events.append("restore")
+        self.is_iconic = False
+        return True
+    def iconic(self):
+        return self.is_iconic
+    def round(self, *a, **k):
+        self.events.append("round")
+        self.hwnd = 12345
+    def destroy(self):
+        pass
+    def forget_window(self):
+        pass
+
+# 1) Fresh launch with start_minimized=True calls button.round() before minimize(), starts minimized with Alpha tab
+# active (keeps saved small view), and preserves _pending_max until restore transition.
+projects.save_settings(apphome, {"auto_open": "minimized", "view": "small", "maximized": True, "open": [], "folders": [docs]})
+root1 = tk.Tk()
+A1 = appmod.App(root1, tk, tkfont, ovmod, apphome, projects.load_settings(apphome),
+                [sys.executable], os.path.join(src, "src", "agentkit", "app.py"),
+                open_first=alpha_dir, start_minimized=True)
+fake_btn = FakeButton()
+A1.button = fake_btn
+max_calls_1 = []
+orig_max1 = A1._maximize
+def spy_max1(val):
+    max_calls_1.append(val)
+    return orig_max1(val)
+A1._maximize = spy_max1
+min_calls_1 = []
+orig_min1 = A1.minimize
+def spy_min1():
+    min_calls_1.append(1)
+    return orig_min1()
+A1.minimize = spy_min1
+pump(root1, 0.9)
+round_before_min = (fake_btn.events[:2] == ["round", "minimize"])
+out["fresh_min"] = [
+    len(min_calls_1) >= 1,
+    A1.is_minimized(),
+    [tname(t) for t in A1.tabs],
+    tname(A1.current) if A1.current else None,
+    A1.view,
+    round_before_min,
+]
+
+# 2) While already minimized, incoming auto request under "minimized" keeps it minimized and opens Beta tab
+projects.write_request(apphome, {"open": beta_dir, "focus": False, "auto": True, "minimized": True})
+pump(root1, 0.9)
+out["stay_min"] = [A1.is_minimized(), [tname(t) for t in A1.tabs]]
+
+# 3) Manual {"show": True} restores from minimized, triggers _pending_max on iconic True->False transition, AND switches to full view
+projects.write_request(apphome, {"show": True})
+pump(root1, 0.9)
+out["manual_show"] = [A1.is_minimized(), A1.view, True in max_calls_1]
+A1._maximize(False)
+
+# 4) While already open and visible, incoming auto request under "minimized" NEVER force-minimizes or hijacks Home
+min_calls_1.clear()
+A1.close_tab(next(t for t in A1.tabs if tname(t) == "Beta"))
+pump(root1, 0.3)
+projects.write_request(apphome, {"open": beta_dir, "focus": True, "auto": True})
+pump(root1, 0.9)
+no_force_min_base = [len(min_calls_1), A1.is_minimized(), [tname(t) for t in A1.tabs],
+                     tname(A1.current) if A1.current else None]
+A1.close_tab(next(t for t in A1.tabs if tname(t) == "Beta"))
+A1.show_home()
+pump(root1, 0.3)
+projects.write_request(apphome, {"open": beta_dir, "focus": True, "auto": True})
+pump(root1, 0.8)
+no_hijack_home = (A1.current is None and "Beta" in [tname(t) for t in A1.tabs])
+out["no_force_min"] = no_force_min_base + [no_hijack_home]
+
+# 5) 3-way menu cascade + persistence + Home hint
+RecMenu.all = []
+real_menu = A1.tk.Menu
+A1.tk.Menu = RecMenu
+A1.window_menu(0, 0)
+A1.tk.Menu = real_menu
+top_menu = RecMenu.all[0]
+ao_entry = [it for it in top_menu.items if it[0] == "cas" and it[1].startswith("Open a project's overlay by itself")]
+sub_items = [x[1] for x in ao_entry[0][2].items] if ao_entry else []
+A1.selected = next(p for p in A1.projects if pname(p) == "Alpha")
+A1._details()
+hint_min = A1.d_hint.cget("text")
+A1.set_auto_open_mode("off")
+saved_off = projects.load_settings(apphome).get("auto_open")
+hint_off = A1.d_hint.cget("text")
+A1.close_tab(next(t for t in A1.tabs if tname(t) == "Beta"))
+pump(root1, 0.3)
+projects.write_request(apphome, {"open": beta_dir, "focus": True, "auto": True})
+pump(root1, 0.8)
+dropped_off = [tname(t) for t in A1.tabs]
+# Manual open in "off" mode still opens in full view
+A1.set_view("small")
+pump(root1, 0.2)
+projects.write_request(apphome, {"open": beta_dir, "focus": True})
+pump(root1, 0.8)
+manual_off = [[tname(t) for t in A1.tabs], A1.view]
+# do_open_overlay() switches to full view too
+A1.set_view("small")
+A1.selected = next(p for p in A1.projects if pname(p) == "Alpha")
+A1.do_open_overlay()
+pump(root1, 0.3)
+do_open_full = [A1.view, tname(A1.current) if A1.current else None]
+# overlay.show (focus_best_tab) switches to full view too
+A1.set_view("small")
+A1.tabs[0].ov.show()
+pump(root1, 0.3)
+ov_show_full = A1.view
+A1.set_auto_open_mode("minimized")
+saved_min = projects.load_settings(apphome).get("auto_open")
+A1.set_auto_open_mode("on")
+saved_on = projects.load_settings(apphome).get("auto_open")
+hint_on = A1.d_hint.cget("text")
+out["menu_modes"] = [
+    ao_entry[0][1] if ao_entry else "",
+    sub_items,
+    "minimized to the taskbar" in hint_min,
+    "does not open by itself" in hint_off,
+    "opens by itself" in hint_on,
+    saved_off, saved_min, saved_on,
+    dropped_off, manual_off, do_open_full, ov_show_full,
+]
+A1.quit()
+
+# 6) Manual fresh start after saved view="small" opens in full view, not minimized
+projects.save_settings(apphome, {"auto_open": "minimized", "view": "small", "open": [], "folders": [docs]})
+root2 = tk.Tk()
+A2 = appmod.App(root2, tk, tkfont, ovmod, apphome, projects.load_settings(apphome),
+                [sys.executable], os.path.join(src, "src", "agentkit", "app.py"),
+                start_minimized=False)
+pump(root2, 0.5)
+out["manual_fresh"] = [A2.view, A2.is_minimized()]
+A2.quit()
+
+# 7) uak helpers (app_auto_open_mode, app_open minimized, overlay_launch minimized)
+spawned = []
+uak.app_command = lambda: [sys.executable, "-c", "pass"]
+uak.app_running = lambda: False
+uak.spawn_detached = lambda cmd, **kw: spawned.append(list(cmd))
+req_dir = os.path.join(apphome, "requests")
+if os.path.isdir(req_dir):
+    for n in os.listdir(req_dir):
+        os.remove(os.path.join(req_dir, n))
+p_alpha = uak.Project(alpha_dir)
+uak.app_open(p_alpha, focus=True, auto=True, minimized=True)
+reqs = [json.load(open(os.path.join(req_dir, n), encoding="utf-8")) for n in sorted(os.listdir(req_dir))]
+mode_min = uak.app_auto_open_mode()
+projects.save_settings(apphome, {"auto_open": False})
+mode_off = uak.app_auto_open_mode()
+projects.save_settings(apphome, {"auto_open": True})
+mode_on = uak.app_auto_open_mode()
+# Standalone overlay_launch minimized
+uak.app_command = lambda: None
+uak.has_screen = lambda: True
+uak.overlay_python = lambda proj, fresh=False: sys.executable
+uak.overlay_script = lambda: os.path.join(src, "content", "runtime", "overlay.py")
+spawned_sa = []
+uak.spawn_detached = lambda cmd, **kw: spawned_sa.append(list(cmd))
+uak.overlay_launch(p_alpha, auto=True, minimized=True)
+out["uak_helpers"] = [mode_min, mode_off, mode_on, reqs, "--minimized" in (spawned[0] if spawned else []),
+                      "--minimized" in (spawned_sa[0] if spawned_sa else [])]
+
+# 8) Standalone overlay.py --minimized calls minimize() and restores via button.restore() to full view
+root3 = tk.Tk()
+feed3 = ovmod.Board([])
+ov3 = ovmod.Overlay(root3, tk, tkfont, feed3, "Alpha", "", demo=ovmod.demo_events(), framed=False)
+ov3_btn = FakeButton()
+ov3.button = ov3_btn
+ov3.set_view("small")
+root3.after(40, ov3.minimize)
+pump(root3, 0.5)
+ov3_min = bool(ov3.minimized and ov3_btn.iconic())
+ov3.show()
+pump(root3, 0.3)
+out["standalone_ov"] = [ov3_min, bool(ov3.minimized or ov3_btn.iconic()), ov3.view]
+ov3.close()
+
+print(json.dumps(out))
+'''
+
+
+def t_1050_overlay_launch_mode():
+    print("\n== 10.50: 3-way overlay launch mode (on / minimized / off) and manual full view")
+    tkpy = tk_python()
+    xvfb = shutil.which("Xvfb")
+    if os.name == "nt" or not tkpy or not xvfb:
+        testpaths.skip("test_90 P1050-1: needs a Python with tkinter and Xvfb")
+        return
+    setup = bundle()
+    home = os.path.join(WORK, "home1050")
+    docs = os.path.join(home, "Documents", "Unreal Projects")
+    engine = os.path.join(testpaths.FIXTURES, "UE_5.7")
+    for name in ("Alpha", "Beta"):
+        proj = os.path.join(docs, name)
+        testpaths.copy_fixture(os.path.join(testpaths.FIXTURES, "proj_template"), proj)
+        subprocess.run([sys.executable, "-I", "-X", "utf8", setup, "--project", proj, "--engine", engine, "--yes",
+                        "--agents", "claude", "--editor-link", "none", "--delegation", "flexible"],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       env=dict(os.environ, HOME=home, UAK_NO_APP="1"), timeout=180)
+    apphome = os.path.join(home, "apphome")
+    os.makedirs(apphome, exist_ok=True)
+    display = ":97"
+    xproc = subprocess.Popen([xvfb, display, "-screen", "0", "1280x900x24", "-nolisten", "tcp"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(1.0)
+        probe = os.path.join(WORK, "probe_1050.py")
+        write(probe, PROBE_1050)
+        env = dict(os.environ, DISPLAY=display, HOME=home, XDG_CONFIG_HOME=os.path.join(home, ".config"),
+                   UAK_NO_UPDATE_CHECK="1", XDG_DATA_HOME=os.path.join(home, ".local", "share"), UAK_NO_APP="1",
+                   UAK_APP_FRAMELESS="1")
+        p = subprocess.run([tkpy, "-I", probe, SRC, apphome, docs], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           env=env, timeout=180)
+        try:
+            r = json.loads(p.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            r = {}
+        err = p.stderr.decode("utf-8", "replace")[-1500:]
+        check("P1050-1 fresh app start with --minimized calls button.round before minimize, starts minimized with "
+              "project tab ready, and keeps saved small view",
+              r.get("fresh_min") == [True, True, ["Alpha"], "Alpha", "small", True], (r.get("fresh_min"), err))
+        check("P1050-2 auto request while already minimized stays minimized; manual show restores, triggers "
+              "_pending_max, and switches to full view; auto request while open never force-minimizes or hijacks Home",
+              r.get("stay_min") == [True, ["Alpha", "Beta"]] and
+              r.get("manual_show") == [False, "full", True] and
+              r.get("no_force_min") == [0, False, ["Alpha", "Beta"], "Alpha", True],
+              (r.get("stay_min"), r.get("manual_show"), r.get("no_force_min"), err))
+        mm = r.get("menu_modes") or []
+        check("P1050-3 3-way menu submenu persists true/minimized/false, updates Home hints, drops auto requests when "
+              "off, and manual opens always switch to full view",
+              len(mm) == 12 and
+              mm[0] == "Open a project's overlay by itself: Open minimized" and
+              mm[1] == ["     Open normally", "\u2713 Open minimized", "     Never open by itself"] and
+              mm[2] is True and mm[3] is True and mm[4] is True and
+              mm[5] is False and mm[6] == "minimized" and mm[7] is True and
+              mm[8] == ["Alpha"] and mm[9] == [["Alpha", "Beta"], "full"] and
+              mm[10] == ["full", "Alpha"] and mm[11] == "full", (mm, err))
+        check("P1050-4 manual fresh start opens in full view even when small view was saved; uak helpers pass "
+              "--minimized; standalone overlay.py --minimized starts minimized and restores to full view",
+              r.get("manual_fresh") == ["full", False] and
+              r.get("uak_helpers") == ["minimized", "off", "on",
+                                       [{"open": os.path.join(docs, "Alpha"), "focus": False, "auto": True,
+                                         "minimized": True}], True, True] and
+              r.get("standalone_ov") == [True, False, "full"],
+              (r.get("manual_fresh"), r.get("uak_helpers"), r.get("standalone_ov"), err))
+    finally:
+        xproc.kill()
+
+
 def main():
     print("tree under test: %s" % SRC)
     for fn in (t_detect, t_files, t_uak_route, t_pipe, t_window, t_replace_retry, t_updates, t_companion,
                t_installer, t_1043_multitab_home_layout, t_1045_multisession_reopen, t_1046_spawn_agents_rules_page,
-               t_1047_chat_auto_open):
+               t_1047_chat_auto_open, t_1050_overlay_launch_mode):
         try:
             fn()
         except Exception as e:  # noqa: BLE001

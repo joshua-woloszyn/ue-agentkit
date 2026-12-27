@@ -157,6 +157,8 @@ def parse_args(argv):
     p.add_argument("--app", action="store_true", help="open the UE AgentKit app (projects, setup, overlay tabs)")
     p.add_argument("--open", dest="open_project", metavar="PROJECT_FOLDER", default=None,
                    help="with --app: open this project's overlay tab")
+    p.add_argument("--minimized", action="store_true",
+                   help="with --app: start the window minimized to the taskbar")
     p.add_argument("--launcher", default=None, help=argparse.SUPPRESS)     # the installed app's UE AgentKit.exe
     p.add_argument("--pipe-ui", dest="pipe_ui", action="store_true", help=argparse.SUPPRESS)    # setup for the app
     p.add_argument("--version", action="version", version="UE AgentKit " + VERSION)

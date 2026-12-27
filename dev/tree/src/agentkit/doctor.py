@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 
 from agentkit import CHECKED_ENGINE, detect, formats, newer_engine_text, roster as roster_mod, util
 
@@ -131,15 +132,134 @@ def check_editor(facts, report, timeout=2.0):
         report.warn("editor MCP server not reachable at %s (fine if the editor is closed; start it with `uak editor`)" % url)
 
 
+def _toml_unquote_path(raw):
+    if len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
+        return raw[1:-1]
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        inner = raw[1:-1]
+        return inner.replace("\\\\", "\\").replace('\\"', '"')
+    return raw
+
+
+def _codex_norm_path(path):
+    import posixpath
+    p = str(path or "").strip().replace("\\", "/")
+    if not p:
+        return ""
+    if re.match(r"^//\?/unc/", p, re.I):
+        p = "//" + p[8:]
+    elif p.startswith("//?/"):
+        p = p[4:]
+    is_unc = p.startswith("//")
+    if is_unc:
+        p = "//" + posixpath.normpath(p[2:]).lstrip("/")
+    else:
+        p = posixpath.normpath(p)
+    if util.IS_WINDOWS or sys.platform == "darwin" or re.match(r"^[A-Za-z]:(?:/|$)", p):
+        p = p.lower()
+    if p != "/":
+        p = p.rstrip("/")
+    return p
+
+
+def _codex_strip_toml_comment(line):
+    quote = ""
+    esc = False
+    for i, ch in enumerate(line):
+        if quote:
+            if quote == '"' and esc:
+                esc = False
+            elif quote == '"' and ch == "\\":
+                esc = True
+            elif ch == quote:
+                quote = ""
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "#":
+            return line[:i].strip()
+    return line.strip()
+
+
+def _codex_projects_from_toml(text):
+    try:
+        import tomllib
+        doc = tomllib.loads(text)
+        projs = doc.get("projects")
+        if isinstance(projs, dict):
+            return [(k, v.get("trust_level", "")) for k, v in projs.items()
+                    if isinstance(k, str) and isinstance(v, dict)]
+        return []
+    except (ImportError, ValueError):
+        pass
+    out = []
+    key_rx = r'("(?:[^"\\]|\\.)*"|\'[^\']*\')'
+    section = None
+    in_projects_table = False
+    multi = ""
+    for raw in text.splitlines():
+        if multi:
+            if multi in raw:
+                idx = raw.find(multi) + 3
+                rest = raw[idx:]
+                multi = ""
+                if not rest.strip():
+                    continue
+                raw = rest
+            else:
+                continue
+        line = _codex_strip_toml_comment(raw)
+        if not line:
+            continue
+        for delim in ('"""', "'''"):
+            if line.count(delim) % 2 == 1:
+                multi = delim
+                break
+        if multi:
+            continue
+        m = re.match(r"^\[\s*projects\s*\.\s*%s\s*\]$" % key_rx, line)
+        if m:
+            section, in_projects_table = _toml_unquote_path(m.group(1)), False
+            continue
+        if re.match(r"^\[\s*projects\s*\]$", line):
+            section, in_projects_table = None, True
+            continue
+        if line.startswith("["):
+            section, in_projects_table = None, False
+            continue
+        if section is not None:
+            m = re.match(r"^trust_level\s*=\s*(?:\"([^\"]*)\"|'([^']*)')$", line)
+            if m:
+                out.append((section, m.group(1) if m.group(1) is not None else m.group(2)))
+        elif in_projects_table:
+            m = re.match(r"^%s\s*=\s*\{(.*)\}$" % key_rx, line)
+            if m:
+                body = re.sub(r'"(?:[^"\\]|\\.)*"|\'[^\']*\'', lambda mm: mm.group(0), m.group(2))
+                for part in re.split(r",(?=(?:[^\"']*[\"'][^\"']*[\"'])*[^\"']*$)", body):
+                    pm = re.match(r"^\s*trust_level\s*=\s*(?:\"([^\"]*)\"|'([^']*)')\s*$", part)
+                    if pm:
+                        val = pm.group(1) if pm.group(1) is not None else pm.group(2)
+                        out.append((_toml_unquote_path(m.group(1)), val))
+    return out
+
+
 def check_codex_trust(workspace, report):
-    cfg = os.path.join(util.home(), ".codex", "config.toml")
+    codex_home = (os.environ.get("CODEX_HOME") or "").strip() or os.path.join(util.home(), ".codex")
+    cfg = os.path.join(codex_home, "config.toml")
     text = util.read_text(cfg, "") or ""
-    norm = workspace.replace("\\", "/").lower()
+    norm = _codex_norm_path(workspace)
+    best_len = -1
     trusted = False
-    for m in re.finditer(r'\[projects\.(?:"([^"]+)"|\'([^\']+)\')\]([^\[]*)', text):
-        path = (m.group(1) or m.group(2) or "").replace("\\\\", "/").replace("\\", "/").lower()
-        if path.rstrip("/") == norm.rstrip("/") and re.search(r'trust_level\s*=\s*"trusted"', m.group(3)):
-            trusted = True
+    for raw_path, raw_level in _codex_projects_from_toml(text):
+        tn = _codex_norm_path(raw_path)
+        if not tn:
+            continue
+        if norm == tn or (tn == "/" and norm.startswith("/")) or norm.startswith(tn + "/"):
+            is_tr = str(raw_level or "").strip().lower() == "trusted"
+            if len(tn) > best_len:
+                best_len = len(tn)
+                trusted = is_tr
+            elif len(tn) == best_len and not is_tr:
+                trusted = False
     if trusted:
         report.ok("Codex trusts this project (project .codex/ config will load)")
     else:

@@ -18037,13 +18037,16 @@ def t_99_more_hooks():
     pre = (((codex.get("hooks") or {}).get("PreToolUse") or [{}])[0].get("hooks") or [{}])[0]
     post = ((codex.get("hooks") or {}).get("PostToolUse") or [{}])[0]
     check("H99-3 Codex: .codex/hooks.json in Codex's own shape; the line finds the project from any folder inside "
-          "it (Codex runs hooks in the session's folder and names no project folder), with a line of its own for "
-          "Windows; edits (apply_patch) and commands are followed afterwards",
+          "it (Codex runs hooks in the session's folder and names no project folder), with a PowerShell line for "
+          "Windows (no leading double quote); edits (apply_patch), commands and MCP calls are followed afterwards",
           pre.get("type") == "command" and "--agent codex" in pre.get("command", "") and
           'while [ ! -f "$d/AgentKit/tools/uak" ]' in pre.get("command", "") and
           "uak.cmd" in pre.get("commandWindows", "") and "hook pre-tool" in pre.get("commandWindows", "") and
-          post.get("matcher") == "Bash|apply_patch" and
-          set(("SessionStart", "Stop", "SubagentStart", "SubagentStop")) <= set(codex.get("hooks") or {}), codex)
+          not pre.get("commandWindows", "").startswith('"') and
+          "Join-Path" in pre.get("commandWindows", "") and "& " in pre.get("commandWindows", "") and
+          post.get("matcher") == "Bash|exec_command|code_mode_exec|apply_patch|mcp__.*" and
+          set(("SessionStart", "Stop", "Interrupt", "PermissionRequest", "SubagentStart", "SubagentStop")) <=
+          set(codex.get("hooks") or {}), codex)
     sub = os.path.join(proj, "Source", "MyGame")
     p = subprocess.run(["sh", "-c", pre.get("command", "false")], cwd=sub, env=dict(env), stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, timeout=60, input=json.dumps(
@@ -20174,6 +20177,17 @@ def t_1047_antigravity_hardening():
                 stdin=json.dumps({"session_id": "cl-chat-1", "cwd": proj, "hook_event_name": "UserPromptSubmit",
                                   "prompt": "Auto open disabled claude"}).encode("utf-8"))
         reqs_auto_off = drain_reqs()
+        # 7b) When app settings has auto_open="minimized", session-start and new chat send focus=False, auto=True, minimized=True
+        write(os.path.join(apphome_8, "settings.json"), json.dumps({"auto_open": "minimized"}))
+        run_line(preinv, A, {"conversationId": root_id, "rootConversationId": root_id, "cwd": proj,
+                             "workspacePaths": [proj], "invocationNum": 0,
+                             "lastUserInput": "Auto open minimized chat"}, env=env8)
+        uak_run(proj, ["hook", "activity", "--agent", "claude"], env=env8,
+                stdin=json.dumps({"session_id": "cl-chat-1", "cwd": proj, "hook_event_name": "UserPromptSubmit",
+                                  "prompt": "Auto open minimized claude"}).encode("utf-8"))
+        uak_run(proj, ["hook", "session-start", "--agent", "claude"], env=env8,
+                stdin=json.dumps({"session_id": "cl-chat-min", "cwd": proj, "source": "startup"}).encode("utf-8"))
+        reqs_auto_min = drain_reqs()
         # 8) --no-overlay omits PreInvocation from Antigravity's .agents/hooks.json
         noov_proj, noov_env = new_project("p1047_noov", vcs="git")
         noov_env["HOME"] = fake_home
@@ -20196,6 +20210,11 @@ def t_1047_antigravity_hardening():
           rc_noov == 0 and "PreInvocation" not in noov_mine,
           (bool(preinv), reqs_pi0, reqs_pi1_tool, len(prompts_after_pi), reqs_same_restart, reqs_pretool_fb,
            reqs_ignored, reqs_claude, reqs_cursor, reqs_clear, reqs_already_open, reqs_auto_off, sorted(noov_mine)))
+    check("H1050-1 auto_open=\"minimized\" causes session-start and new chat hooks to request focus=False, auto=True, "
+          "minimized=True",
+          len(reqs_auto_min) == 3 and
+          all(r.get("auto") is True and r.get("focus") is False and r.get("minimized") is True for r in reqs_auto_min),
+          reqs_auto_min)
 
 
 def t_1049_kit_problems():
@@ -20627,6 +20646,342 @@ def t_1049_kit_problems():
           (rc_st_dll, out_st_dll[-300:], err_st_dll[-200:]))
 
 
+def t_1050_codex_astra():
+    """10.50: Codex CLI 0.179+ / GPT-6.3 Astra compatibility, safety walls, diagnostics, and Persistent Mode."""
+    print("\n== 10.50: Codex CLI 0.179+ / GPT-6.3 Astra fixes")
+    uak = load("uak_1050_codex", os.path.join(SRC, "content", "runtime", "uak.py"))
+    ov = load("ov_1050_codex", os.path.join(SRC, "content", "runtime", "overlay.py"))
+    ad = load_adapters()
+    sys.path.insert(0, os.path.join(SRC, "src"))
+    try:
+        from agentkit import doctor as doc_mod, generate as gen_mod, hookrules as hr_mod, writer as wr_mod
+    finally:
+        sys.path.remove(os.path.join(SRC, "src"))
+
+    # H1050-2: Windows PowerShell walk-up commandWindows, writer detection, and removed stale note
+    proj, env = new_project("p1050_codex", vcs="git")
+    rc, out = setup(proj, env, ["--yes", "--agents", "codex", "--delegation", "strict",
+                                "--editor-link", "native", "--overlay"], engine=E57, delegation=False)
+    codex_hooks = json.loads(read(os.path.join(proj, ".codex", "hooks.json"), "{}"))
+    pre = (((codex_hooks.get("hooks") or {}).get("PreToolUse") or [{}])[0].get("hooks") or [{}])[0]
+    cw = pre.get("commandWindows", "")
+    ps_odd = ("$d=(Get-Location).Path; while($d -and !(Test-Path -LiteralPath (Join-Path $d "
+              "'Ga'' me\\AgentKit\\tools\\uak.cmd'))){$p=Split-Path -Parent $d; if($p -eq $d){$d=''}else{$d=$p}}; "
+              "if($d){& (Join-Path $d 'Ga'' me\\AgentKit\\tools\\uak.cmd') hook pre-tool --agent codex; "
+              "exit $LASTEXITCODE}")
+    legacy_cw = {"hooks": [{"commandWindows": "AgentKit\\tools\\uak.cmd hook pre-tool --agent codex"}]}
+    ps_chain = ps_odd + " ; AgentKit/tools/uak hook post-tool --agent codex"
+    notes = gen_mod._new_host_hook_notes(["codex"])
+    check("H1050-2 Codex commandWindows uses quote-free PowerShell walk-up (.ProviderPath), _ps_single doubles curly "
+          "quotes, writer detects odd paths, chained direct lines & legacy lines without double-counting, and stale "
+          "Windows subfolder note is removed",
+          rc == 0 and cw and not cw.startswith('"') and '"' not in cw and
+          ".ProviderPath" in cw and "Join-Path" in cw and "& " in cw and "'AgentKit\\tools\\uak.cmd'" in cw and
+          "exit $LASTEXITCODE" in cw and
+          ad._ps_single("a\u2019b") == "'a\u2019\u2019b'" and
+          wr_mod.hook_runs({"commandWindows": ps_odd}) == frozenset([("Ga' me/AgentKit/tools/uak.cmd", "pre-tool", "codex")]) and
+          wr_mod.hook_runs({"commandWindows": ps_chain}) == frozenset([
+              ("Ga' me/AgentKit/tools/uak.cmd", "pre-tool", "codex"),
+              ("AgentKit/tools/uak", "post-tool", "codex"),
+          ]) and
+          wr_mod.text_hook_lines(ps_odd, prefix="Ga' me/") == 1 and
+          wr_mod.text_hook_lines(ps_odd) == 0 and
+          wr_mod.text_hook_lines(cw) == 1 and
+          wr_mod.hook_runs(legacy_cw) == frozenset([("AgentKit/tools/uak.cmd", "pre-tool", "codex")]) and
+          "started in a subfolder it does not find the hook line" not in notes,
+          (rc, cw, ad._ps_single("a\u2019b"), wr_mod.hook_runs({"commandWindows": ps_chain}),
+           wr_mod.text_hook_lines(ps_odd), wr_mod.hook_runs(legacy_cw), notes))
+
+    # H1050-3: Codex multi-agent v2 tools, spawn_agents gating, resume_agent, pending label, and describe_call
+    def set_sa(mode):
+        pjson = os.path.join(proj, "AgentKit", "project.json")
+        cfg = json.loads(read(pjson, "{}"))
+        cfg["spawn_agents"] = mode
+        write(pjson, json.dumps(cfg, indent=2))
+
+    # Child/read-only/housekeeper denials
+    sub_spawn = hook(proj, {"session_id": "c-ma", "cwd": proj, "agent_id": "child-1", "tool_name": "spawn_agent",
+                            "tool_input": {"agent_type": "uak-code-reviewer", "message": "x"}}, agent="codex", env=env)
+    sub_cspawn = hook(proj, {"session_id": "c-ma", "cwd": proj, "agent_id": "child-1",
+                             "tool_name": "collaborationspawn_agent",
+                             "tool_input": {"agent_type": "helper", "message": "x"}}, agent="codex", env=env)
+    sub_res = hook(proj, {"session_id": "c-ma", "cwd": proj, "agent_id": "child-1", "tool_name": "resume_agent",
+                          "tool_input": {"id": "other-1"}}, agent="codex", env=env)
+    sub_close = hook(proj, {"session_id": "c-ma", "cwd": proj, "agent_id": "child-1", "tool_name": "close_agent",
+                            "tool_input": {"id": "other-1"}}, agent="codex", env=env)
+    sub_send = hook(proj, {"session_id": "c-ma", "cwd": proj, "agent_id": "child-1", "tool_name": "send_input",
+                           "tool_input": {"target": "peer-99", "message": "hi"}}, agent="codex", env=env)
+    ro_close = hook(proj, {"session_id": "c-ma", "cwd": proj, "agent_type": "uak-code-reviewer",
+                           "tool_name": "close_agent", "tool_input": {"id": "other-1"}}, agent="codex", env=env)
+    hk_spawn = hook(proj, {"session_id": "c-ma", "cwd": proj, "agent_type": "uak-housekeeper",
+                           "tool_name": "spawn_agent", "tool_input": {"message": "clean"}}, agent="codex", env=env)
+    # Seed a known specialist in subagents.json via SubagentStart/Stop
+    hook(proj, {"session_id": "c-ma", "cwd": proj, "agent_id": "spec-cx-1", "agent_type": "uak-blueprint-engineer"},
+         event="subagent-start", agent="codex", env=env)
+    hook(proj, {"session_id": "c-ma", "cwd": proj, "agent_id": "spec-cx-1", "agent_type": "uak-blueprint-engineer"},
+         event="subagent-stop", agent="codex", env=env)
+    # spawn_agents=never
+    set_sa("never")
+    nr_never = hook(proj, {"session_id": "c-ma", "cwd": proj, "tool_name": "spawn_agent",
+                           "tool_input": {"agent_type": "custom_helper", "nickname": "Scout", "message": "x"}},
+                    agent="codex", env=env)
+    nr_collab_never = hook(proj, {"session_id": "c-ma", "cwd": proj, "tool_name": "collaborationspawn_agent",
+                                  "tool_input": {"message": "x"}}, agent="codex", env=env)
+    sp_never = hook(proj, {"session_id": "c-ma", "cwd": proj, "tool_name": "spawn_agent",
+                           "tool_input": {"agent_type": "UAK-Code-Reviewer", "nickname": "Audit BP", "message": "x"}},
+                    agent="codex", env=env)
+    res_known_never = hook(proj, {"session_id": "c-ma", "cwd": proj, "tool_name": "resume_agent",
+                                  "tool_input": {"id": "spec-cx-1", "message": "continue"}},
+                           agent="codex", env=env)
+    res_spoof_never = hook(proj, {"session_id": "c-ma", "cwd": proj, "tool_name": "resume_agent",
+                                  "tool_input": {"id": "unknown-999", "agent_type": "uak-code-reviewer"}},
+                           agent="codex", env=env)
+    res_empty_never = hook(proj, {"session_id": "c-ma", "cwd": proj, "tool_name": "resume_agent",
+                                  "tool_input": {"agent_type": "uak-code-reviewer"}},
+                           agent="codex", env=env)
+    # spawn_agents=ask (Codex native_ask=False -> deny with Project rules / --spawn-agents always hint)
+    set_sa("ask")
+    nr_ask = hook(proj, {"session_id": "c-ma", "cwd": proj, "tool_name": "spawn_agent",
+                         "tool_input": {"agent_type": "custom_helper", "message": "x"}}, agent="codex", env=env)
+    # spawn_agents=always
+    set_sa("always")
+    nr_always = hook(proj, {"session_id": "c-ma", "cwd": proj, "tool_name": "spawn_agent",
+                            "tool_input": {"agent_type": "custom_helper", "message": "x"}}, agent="codex", env=env)
+    # Verify _record_claude_pending matched case-insensitively on Codex SubagentStart and isolates Claude vs Codex format
+    hook(proj, {"session_id": "c-ma", "cwd": proj, "agent_id": "spec-cx-cl", "agent_type": "uak-code-reviewer"},
+         event="subagent-start", agent="claude", env=env)
+    hook(proj, {"session_id": "c-ma", "cwd": proj, "agent_id": "spec-cx-2", "agent_type": "uak-code-reviewer"},
+         event="subagent-start", agent="codex", env=env)
+    sub_doc = json.loads(read(os.path.join(proj, "AgentKit", ".local", "subagents.json"), "{}"))
+    cx2_label = ((sub_doc.get("children") or {}).get("spec-cx-2") or {}).get("label", "")
+    cl_label = ((sub_doc.get("children") or {}).get("spec-cx-cl") or {}).get("label", "")
+    # describe_call headlines
+    pobj = uak.Project(proj)
+    d_sp = uak.describe_call(uak.HookCall("codex", "pre-tool", {"tool_name": "spawn_agent",
+        "tool_input": {"agent_type": "uak-code-reviewer", "nickname": "Check warnings"}}), pobj)
+    d_cs = uak.describe_call(uak.HookCall("codex", "pre-tool", {"tool_name": "collaborationspawn_agent",
+        "tool_input": {"nickname": "Helper"}}), pobj)
+    d_rs = uak.describe_call(uak.HookCall("codex", "pre-tool", {"tool_name": "resume_agent",
+        "tool_input": {"id": "spec-cx-1"}}), pobj)
+    d_cl = uak.describe_call(uak.HookCall("codex", "pre-tool", {"tool_name": "close_agent",
+        "tool_input": {"id": "spec-cx-1"}}), pobj)
+    d_si = uak.describe_call(uak.HookCall("codex", "pre-tool", {"tool_name": "send_input",
+        "tool_input": {"target": "spec-cx-1", "message": "ping"}}), pobj)
+    d_wt = uak.describe_call(uak.HookCall("codex", "pre-tool", {"tool_name": "wait_agent", "tool_input": {}}), pobj)
+    d_cwt = uak.describe_call(uak.HookCall("codex", "pre-tool", {"tool_name": "collaborationwait_agent",
+        "tool_input": {}}), pobj)
+    check("H1050-3 Codex multi-agent v2 enforces nesting/role denials, blocks resume_agent spoofing, gates non-roster "
+          "spawns via spawn_agents, allows specialists & resumed specialists, matches mixed-case pending label with "
+          "host-format isolation, and describes calls cleanly",
+          all(x[0] == "deny" for x in (sub_spawn, sub_cspawn, sub_res, sub_close, sub_send, ro_close, hk_spawn,
+                                       nr_never, nr_collab_never, res_spoof_never, res_empty_never, nr_ask)) and
+          "Project rules" in nr_ask[1] and "--spawn-agents always" in nr_ask[1] and
+          all(x[0] is None for x in (sp_never, res_known_never, nr_always)) and
+          "Audit BP" in cx2_label and "Audit BP" not in cl_label and
+          all(isinstance(d, dict) and d.get("kind") == "delegate" for d in (d_sp, d_cs, d_rs, d_cl, d_si)) and
+          d_wt is None and d_cwt is None,
+          (sub_spawn, sub_cspawn, sub_res, sub_close, sub_send, ro_close, hk_spawn, nr_never, nr_collab_never,
+           res_spoof_never, res_empty_never, nr_ask, sp_never, res_known_never, nr_always, cx2_label, cl_label,
+           d_sp, d_cs, d_rs, d_cl, d_si, d_wt, d_cwt))
+
+    # H1050-4: PostToolUse matcher, PermissionRequest async wait (dedup + fallback + overlay_on), Interrupt stop + handoff
+    post = ((codex_hooks.get("hooks") or {}).get("PostToolUse") or [{}])[0]
+    post_rx = re.compile(post.get("matcher", "^$"))
+    perm_h = (((codex_hooks.get("hooks") or {}).get("PermissionRequest") or [{}])[0].get("hooks") or [{}])[0]
+    int_h = (((codex_hooks.get("hooks") or {}).get("Interrupt") or [{}])[0].get("hooks") or [{}])[0]
+    act_path = os.path.join(proj, "AgentKit", ".local", "activity.jsonl")
+    handoff_path = os.path.join(proj, "AgentKit", ".local", "handoff.md")
+    hook(proj, {"session_id": "c-perm", "cwd": proj, "hook_event_name": "PermissionRequest",
+                "tool_name": "Bash", "tool_input": {"command": ["git", "push"]}},
+         event="activity", agent="codex", env=env)
+    # Duplicate PermissionRequest within 30s should be skipped
+    hook(proj, {"session_id": "c-perm", "cwd": proj, "hook_event_name": "PermissionRequest",
+                "tool_name": "Bash", "tool_input": {"command": ["git", "push"]}},
+         event="activity", agent="codex", env=env)
+    # Missing hook_event_name on Codex activity hook still logs async wait
+    hook(proj, {"session_id": "c-perm-noevt", "cwd": proj, "tool_name": "exec_command",
+                "tool_input": {"cmd": "git push"}},
+         event="activity", agent="codex", env=env)
+    # Disabled overlay skips activity logging
+    pjson = os.path.join(proj, "AgentKit", "project.json")
+    orig_cfg = read(pjson, "{}")
+    cfg_no_ov = json.loads(orig_cfg)
+    cfg_no_ov["overlay"] = False
+    write(pjson, json.dumps(cfg_no_ov, indent=2))
+    hook(proj, {"session_id": "c-perm-off", "cwd": proj, "hook_event_name": "PermissionRequest",
+                "tool_name": "Bash", "tool_input": {"command": "git push"}},
+         event="activity", agent="codex", env=env)
+    write(pjson, orig_cfg)
+    hook(proj, {"session_id": "c-int", "cwd": proj, "hook_event_name": "Interrupt"},
+         event="interrupt", agent="codex", env=env)
+    act_lines = [json.loads(line) for line in read(act_path, "").splitlines() if line.strip()]
+    perm_waits = [e for e in act_lines if e.get("session") == "c-perm" and e.get("kind") == "wait"]
+    perm_noevt_waits = [e for e in act_lines if e.get("session") == "c-perm-noevt" and e.get("kind") == "wait"]
+    perm_off_waits = [e for e in act_lines if e.get("session") == "c-perm-off"]
+    int_stops = [e for e in act_lines if e.get("session") == "c-int" and e.get("kind") == "stop"]
+    handoff_txt = read(handoff_path, "")
+    check("H1050-4 Codex PostToolUse matches Bash/exec_command/code_mode_exec/apply_patch/mcp__.*, PermissionRequest "
+          "dedups async waits, handles missing hook_event_name & list commands, respects overlay_on, and Interrupt "
+          "(timeout 3) records stop and updates handoff.md",
+          all(post_rx.fullmatch(t) for t in ("Bash", "exec_command", "code_mode_exec", "apply_patch",
+                                             "mcp__unreal-mcp__ue_graph_edit")) and
+          perm_h.get("async") is True and perm_h.get("timeout") == 10 and "hook activity --agent codex" in perm_h.get("command", "") and
+          int_h.get("timeout") == 3 and "hook interrupt --agent codex" in int_h.get("command", "") and
+          len(perm_waits) == 1 and perm_waits[0].get("async_wait") is True and "[" not in perm_waits[0].get("detail", "") and
+          len(perm_noevt_waits) == 1 and not perm_off_waits and
+          bool(int_stops) and "interrupt hook (codex)" in handoff_txt,
+          (post.get("matcher"), perm_h, int_h, perm_waits, perm_noevt_waits, perm_off_waits, int_stops, handoff_txt[-200:]))
+
+    # H1050-5: Read-only TOML features.request_permissions_tool = false & verified_against
+    import tomllib
+    rev_toml = tomllib.loads(read(os.path.join(proj, ".codex", "agents", "uak-code-reviewer.toml"), ""))
+    doc_toml = tomllib.loads(read(os.path.join(proj, ".codex", "agents", "uak-kit-doctor.toml"), ""))
+    cpp_toml = tomllib.loads(read(os.path.join(proj, ".codex", "agents", "uak-cpp-engineer.toml"), ""))
+    codex_spec = next(s for s in ad.BUILTIN if s.get("id") == "codex")
+    va = codex_spec.get("verified_against", "")
+    check("H1050-5 read-only Codex agents set features.request_permissions_tool = false (valid TOML), "
+          "writable roles omit it, and verified_against names GPT-6.3 Astra (2026-12)",
+          rev_toml.get("features") == {"request_permissions_tool": False} and
+          doc_toml.get("features") == {"request_permissions_tool": False} and
+          "features" not in cpp_toml and
+          "GPT-6.3 Astra" in va and "2026-12" in va,
+          (rev_toml.get("features"), doc_toml.get("features"), cpp_toml.get("features"), va))
+
+    # H1050-6: .codex/config.toml & CODEX_HOME walls, codex_hooks_off, check_codex_trust, exec_command/code_mode_exec, role case
+    hr_mod.set_switch(proj, "mcp-servers", False)
+    cfg_edit_cl = hook(proj, {"session_id": "c-wall", "cwd": proj, "tool_name": "Write",
+                              "tool_input": {"file_path": ".codex/config.toml", "content": ""}}, agent="claude", env=env)
+    fake_ch = os.path.join(WORK, "codex_home_1050")
+    os.makedirs(fake_ch, exist_ok=True)
+    ch_cfg = os.path.join(fake_ch, "config.toml")
+    ch_link = os.path.join(WORK, "codex_home_link_1050")
+    if os.path.lexists(ch_link):
+        os.unlink(ch_link)
+    os.symlink(fake_ch, ch_link)
+    write(ch_cfg, "[features]\nhooks = false\n")
+    ch_guard = _with_env("CODEX_HOME", fake_ch, lambda: uak.outside_guarded(ch_cfg))
+    ch_sym_guard = _with_env("CODEX_HOME", fake_ch, lambda: uak.outside_guarded(os.path.join(ch_link, "config.toml")))
+    off_1 = _with_env("CODEX_HOME", fake_ch, lambda: uak.codex_hooks_off(uak.Project(proj)))
+    st_off = _with_env("CODEX_HOME", fake_ch, lambda: uak.hook_host_states(uak.Project(proj)))
+    write(ch_cfg, "[features]\ncodex_hooks = false\n")
+    off_2 = _with_env("CODEX_HOME", fake_ch, lambda: uak.codex_hooks_off(uak.Project(proj)))
+    write(ch_cfg, 'features = { hooks = false }\n')
+    off_3 = _with_env("CODEX_HOME", fake_ch, lambda: uak.codex_hooks_off(uak.Project(proj)))
+    write(ch_cfg, "allow_managed_hooks_only = true\n")
+    proj_toml = os.path.join(proj, ".codex", "config.toml")
+    orig_proj_toml = read(proj_toml, "")
+    write(proj_toml, "allow_managed_hooks_only = false\n" + orig_proj_toml)
+    off_4_latched = _with_env("CODEX_HOME", fake_ch, lambda: uak.codex_hooks_off(uak.Project(proj)))
+    write(proj_toml, orig_proj_toml)
+    # TOML [[array]] and quoted inline string should not fool codex_hooks_off
+    write(ch_cfg, '[features]\nhooks = false\n[[other]]\nhooks = true\n')
+    off_arr = _with_env("CODEX_HOME", fake_ch, lambda: uak.codex_hooks_off(uak.Project(proj)))
+    write(ch_cfg, 'features = { note = "hooks = false" }\n')
+    off_quoted_noop = _with_env("CODEX_HOME", fake_ch, lambda: uak.codex_hooks_off(uak.Project(proj)))
+    # Project override turns [features] hooks back on
+    write(ch_cfg, "[features]\nhooks = false\n")
+    write(proj_toml, orig_proj_toml + "\n[features]\nhooks = true\n")
+    off_override = _with_env("CODEX_HOME", fake_ch, lambda: uak.codex_hooks_off(uak.Project(proj)))
+    write(proj_toml, orig_proj_toml)
+    # doctor.check_codex_trust variants
+    def _trust_ok(toml_body, ws_path):
+        write(ch_cfg, toml_body)
+        rep = doc_mod.Report()
+        _with_env("CODEX_HOME", fake_ch, lambda: doc_mod.check_codex_trust(ws_path, rep))
+        return any(lvl == "ok" for lvl, _ in rep.items)
+
+    tr_parent = _trust_ok("[projects.'%s']\ntrust_level = \"trusted\"\n" % os.path.dirname(proj), proj)
+    tr_untrusted_child = _trust_ok(
+        "[projects.'%s']\ntrust_level = \"trusted\"\n[projects.'%s']\ntrust_level = \"untrusted\"\n"
+        % (os.path.dirname(proj), proj), proj)
+    tr_inline = _trust_ok('[projects]\n' + r'"\\\\?\\C:\\Users\\devuser\\Projects" = { trust_level = "trusted" }' + '\n',
+                          r"C:\Users\devuser\Projects\MyGame")
+    tr_inline_lit = _trust_ok('[projects]\n' + r"'\\?\C:\Users\devuser\Projects'" + ' = { trust_level = "trusted" }\n',
+                              r"C:\Users\devuser\Projects\MyGame")
+    tr_unc = _trust_ok('[projects]\n' + r"'\\?\UNC\server\share\Projects'" + ' = { trust_level = "trusted" }\n',
+                       r"\\server\share\Projects\MyGame")
+    tr_c_root = _trust_ok('[projects.' + r'"C:\\"' + ']\ntrust_level = "trusted"\n',
+                          r"C:\MyGame")
+    tr_esc = _trust_ok('[projects.' + r'"C:\\Users\\devuser\\MyGame"' + ']\ntrust_level = "trusted"\n',
+                       r"C:\Users\devuser\MyGame")
+    # exec_command (command & cmd), code_mode_exec (code & empty), PS .Delete(), mixed-case agent_type
+    c_exec1 = uak.HookCall("codex", "pre-tool", {"tool_name": "exec_command", "tool_input": {"command": "ls"}})
+    c_exec2 = uak.HookCall("codex", "pre-tool", {"tool_name": "exec_command", "tool_input": {"cmd": "echo hi"}})
+    c_code = uak.HookCall("codex", "pre-tool", {"tool_name": "code_mode_exec", "tool_input": {"code": "print(1)"}})
+    c_role = uak.HookCall("codex", "pre-tool", {"tool_name": "apply_patch", "agent_type": "UAK-Code-Reviewer",
+                                                "tool_input": {"command": ""}})
+    ro_cm_code = hook(proj, {"session_id": "c-wall", "cwd": proj, "agent_type": "uak-code-reviewer",
+                             "tool_name": "code_mode_exec", "tool_input": {"code": "open('x','w')"}},
+                      agent="codex", env=env)
+    ro_cm_empty = hook(proj, {"session_id": "c-wall", "cwd": proj, "agent_type": "uak-code-reviewer",
+                              "tool_name": "code_mode_exec", "tool_input": {}}, agent="codex", env=env)
+    ro_ex_empty = hook(proj, {"session_id": "c-wall", "cwd": proj, "agent_type": "uak-code-reviewer",
+                              "tool_name": "exec_command", "tool_input": {}}, agent="codex", env=env)
+    dir_ex_empty = hook(proj, {"session_id": "c-wall", "cwd": proj, "tool_name": "exec_command", "tool_input": {}},
+                        agent="codex", env=env)
+    ro_ps_del = hook(proj, {"session_id": "c-wall", "cwd": proj, "agent_type": "uak-code-reviewer",
+                            "tool_name": "exec_command",
+                            "tool_input": {"cmd": "$f=[IO.FileInfo]'x.txt'; $f.Delete()"}},
+                     agent="codex", env=env)
+    check("H1050-6 .codex/config.toml & symlink CODEX_HOME remain guarded, codex_hooks_off latches "
+          "allow_managed_hooks_only and parses TOML safely, check_codex_trust handles untrusted child/UNC/C:\\ root, "
+          "and Codex code_mode_exec/empty exec_command/PS .Delete() fail closed",
+          cfg_edit_cl[0] == "ask" and "hook and permission" in cfg_edit_cl[1] and
+          bool(ch_guard) and bool(ch_sym_guard) and
+          all(bool(x) for x in (off_1, off_2, off_3, off_4_latched, off_arr)) and
+          "codex_hooks = false" in off_2 and off_quoted_noop == "" and
+          any(a == "codex" and st == "off" for a, st, _r, _w in st_off) and
+          off_override == "" and
+          tr_parent and not tr_untrusted_child and tr_inline and tr_inline_lit and tr_unc and tr_c_root and tr_esc and
+          c_exec1.kind == "shell" and c_exec2.kind == "shell" and c_exec2.command == "echo hi" and
+          c_code.kind == "shell" and c_code.command == "print(1)" and c_role.role == "uak-code-reviewer" and
+          all(x[0] == "deny" for x in (ro_cm_code, ro_cm_empty, ro_ex_empty, dir_ex_empty, ro_ps_del)) and
+          "cannot read the command" in dir_ex_empty[1] and "Delete" in ro_ps_del[1],
+          (cfg_edit_cl, ch_guard, ch_sym_guard, off_1, off_2, off_3, off_4_latched, off_arr, off_quoted_noop,
+           st_off, off_override, tr_parent, tr_untrusted_child, tr_inline, tr_inline_lit, tr_unc, tr_c_root, tr_esc,
+           c_exec1.kind, c_exec2.kind, c_code.command, c_role.role, ro_cm_code, ro_cm_empty, ro_ex_empty,
+           dir_ex_empty, ro_ps_del))
+
+    # H1050-7: Overlay Persistent Mode limits, late async_wait guard, and _best_feed priority
+    t0 = 1700000000.0
+    b_cx = ov.Board([])
+    b_cx.add({"ts": t0, "kind": "start", "agent": "codex", "session": "s-cx", "what": "Thinking hard"})
+    f_cx = b_cx.feeds["s-cx"]
+    b_cl = ov.Board([])
+    b_cl.add({"ts": t0, "kind": "start", "agent": "claude", "session": "s-cl", "what": "Thinking hard"})
+    f_cl = b_cl.feeds["s-cl"]
+    mid = t0 + 2700.0
+    cx_mid = (f_cx.working(mid), b_cx._is_running(f_cx, mid))
+    cl_mid = (f_cl.working(mid), b_cl._is_running(f_cl, mid))
+    late = t0 + ov.QUIET_AFTER_PERSISTENT + 10.0
+    cx_late = (f_cx.working(late), b_cx._is_running(f_cx, late))
+    b_cx.add({"ts": t0 + 100.0, "kind": "stop", "agent": "codex", "session": "s-cx"})
+    cx_stopped = (f_cx.working(t0 + 101.0), b_cx._is_running(f_cx, t0 + 101.0))
+    # Late async_wait after stop must NOT resurrect the stopped session
+    b_cx.add({"ts": t0 + 100.5, "kind": "wait", "agent": "codex", "session": "s-cx",
+              "tool": "Bash", "async_wait": True, "what": "Waiting for your yes"})
+    no_zombie_stop = (not f_cx.working(t0 + 102.0) and bool(f_cx.finished))
+    # Late async_wait right after kind="after" for same tool must NOT resurrect wait
+    b_cx.add({"ts": t0 + 200.0, "kind": "shell", "agent": "codex", "session": "s-cx", "tool": "Bash", "what": "Run"})
+    b_cx.add({"ts": t0 + 201.0, "kind": "after", "agent": "codex", "session": "s-cx", "tool": "Bash"})
+    b_cx.add({"ts": t0 + 201.5, "kind": "wait", "agent": "codex", "session": "s-cx",
+              "tool": "Bash", "async_wait": True, "what": "Waiting for your yes"})
+    no_zombie_after = not f_cx.asks(t0 + 202.0)
+    # >20m silent Codex session does NOT steal focus from a live waiting session in _best_feed()
+    b_mix = ov.Board([])
+    b_mix.add({"ts": t0, "kind": "start", "agent": "codex", "session": "s-silent", "what": "Long silent"})
+    b_mix.add({"ts": t0 + 2600.0, "kind": "wait", "agent": "claude", "session": "s-wait", "what": "Asking you"})
+    winner = b_mix._best_feed(t0 + 2700.0)
+    check("H1050-7 Persistent Mode keeps Codex running at 45m while Claude goes quiet, stops Codex immediately on "
+          "Interrupt stop, ignores late async_wait after stop/after, lets live waiting beat >20m silent Codex in "
+          "_best_feed, and ages out past QUIET_AFTER_PERSISTENT",
+          cx_mid == (True, True) and cl_mid == (False, False) and
+          cx_late == (False, False) and cx_stopped == (False, False) and
+          no_zombie_stop and no_zombie_after and winner is b_mix.feeds["s-wait"],
+          (cx_mid, cl_mid, cx_late, cx_stopped, no_zombie_stop, no_zombie_after,
+           winner.session if winner else None))
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -20667,7 +21022,8 @@ def main():
                t_99_more_hooks, t_99_hook_review, t_99_test_file, t_99_checks, t_991_revised_plan,
                t_101_patch_audit, t_102_project_rules, t_103_review_fixes, t_104_audit_fixes,
                t_1043_overlay_and_antigravity, t_1044_sweep_bar, t_1045_multisession,
-               t_1046_antigravity_and_ephemeral, t_1047_antigravity_hardening, t_1049_kit_problems):
+               t_1046_antigravity_and_ephemeral, t_1047_antigravity_hardening, t_1049_kit_problems,
+               t_1050_codex_astra):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:
