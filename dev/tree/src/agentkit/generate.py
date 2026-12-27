@@ -132,6 +132,7 @@ def _unprefixed(facts):
         paths[key] = value
     out = OrderedDict(facts)
     out["paths"] = paths
+    out.update(prompt_facts(out))
     return out
 
 
@@ -302,6 +303,7 @@ def build(det, answers, facts, enabled, custom_dir, setup_source=None, strict=Fa
                       short_name(enabled[aid].name))
         for aid, names in (plan or {}).get("grant", {}).items() if names)
     facts["readonly_mcp_claude"] = bool(((plan or {}).get("grant") or {}).get("claude"))
+    facts.update(prompt_facts(facts))
     roster = roster_mod.select(facts, answers, custom_dir, strict=strict)
     p = facts["paths"]["project"]          # "" or "Game/"
     ak = facts["paths"]["agentkit"]
@@ -433,6 +435,8 @@ def build(det, answers, facts, enabled, custom_dir, setup_source=None, strict=Fa
             notes = _render("instructions/role_notes.md", facts, notes_ctx).strip()
         body = role.body.rstrip("\n") + "\n\n" + notes + "\n" if notes else role.body
         outs.append(FileOut("%sroles/%s.md" % (ak, role.id), header + body, "core"))
+        for rel, ref_body in role.rendered_files.items():
+            outs.append(FileOut("%sroles/%s/%s" % (ak, role.id, rel), ref_body, "core"))
     for rule in roster.rules.values():
         text = "# %s\n\n> %s\n\n%s" % (rule.meta.get("title", rule.id), rule.meta.get("description", ""),
                                       roster_mod.rule_full(rule))
@@ -672,6 +676,211 @@ def readonly_mcp_facts(enabled, hooked=None):
     return OrderedDict([("mcp_walls_full", join_names(groups["full"])), ("mcp_walls_list", join_names(groups["list"])),
                         ("mcp_walls_none", join_names(groups[""])),
                         ("mcp_walls_hooked", bool(full) and all(a in (hooked or []) for a in full))])
+
+
+def prompt_facts(facts):
+    """Single source of truth for dynamic hook, VCS, and editor-link sentences shared across roles, rules, and skills.
+    Recomputed by generate.build() and generate._unprefixed() so every template stays consistent and path-accurate."""
+    paths = facts.get("paths") or {}
+    ak = paths.get("agentkit", "AgentKit/")
+    uak = paths.get("uak", ak + "tools/uak")
+    hooks = bool(facts.get("hooks"))
+    hooks_some = bool(facts.get("hooks_some"))
+    hooks_scope = facts.get("hooks_scope") or ""
+    hooks_hosts = facts.get("hooks_hosts") or ""
+    hooks_none = facts.get("hooks_none_label") or ""
+    hooks_announce = bool(facts.get("hooks_announce"))
+    hooks_line = bool(facts.get("hooks_line"))
+    no_line = facts.get("hooks_no_line_label") or ""
+    attr = bool(facts.get("hooks_attribution"))
+    who_partial = bool(facts.get("hooks_who_partial"))
+    who_careful = bool(facts.get("hooks_who_careful"))
+    who_label = facts.get("hooks_who_label") or "Claude Code and GitHub Copilot"
+
+    # ---- VCS commands & handover format
+    vcs = facts.get("vcs") or "none"
+    if vcs == "perforce":
+        vcs_check = "`p4 opened`"
+        vcs_diff = "`%s cl`, `p4 opened`, `p4 diff -du`" % uak
+        vcs_handover = (
+            "Before handing over the task changelist: update its description (`p4 change -o <N> > "
+            "%s.local/change.txt`, edit, `p4 change -i < %s.local/change.txt`) using the Submission description "
+            "format in `%srules/vcs-perforce.md` (summary, `What:`, `How verified:`, plain `- ` dashes; never "
+            "mention agents, AgentKit, roles, or the user)." % (ak, ak, ak)
+        )
+    elif vcs == "plastic":
+        vcs_check = "`cm status`"
+        vcs_diff = "`cm status`, `cm diff`"
+        vcs_handover = (
+            "Before handing over pending changes (or checking in when asked): write `%s.local/checkin.txt` "
+            "using the Checkin description format in `%srules/vcs-plastic.md` (summary, `What:`, `How verified:`, "
+            "plain `- ` dashes; never mention agents, AgentKit, roles, or the user)." % (ak, ak)
+        )
+    elif vcs == "git":
+        vcs_check = "`git status --short`"
+        vcs_diff = "`git status`, `git diff`"
+        vcs_handover = (
+            "Before committing (only when asked) or writing a PR: use the Commit description and Pull request "
+            "description formats in `%srules/vcs-git.md` (summary, `What:`, `How verified:`, plain `- ` dashes; "
+            "save multi-line messages to `%s.local/commit.txt`; never mention agents, AgentKit, roles, the user, "
+            "or AI attribution footers)." % (ak, ak)
+        )
+    else:
+        vcs_check = "file timestamps"
+        vcs_diff = ("`%s touched` and file timestamps" % uak) if hooks else "file timestamps"
+        vcs_handover = ""
+
+    # ---- Hook enforcement, session proof, unhooked agents, attribution, handoff
+    if hooks:
+        hook_enforce = (
+            "Tool hooks%s enforce part of this: edits to binary assets, build products, and generated files are "
+            "denied, VCS submit/push/revert ask first, and `%s rules` lists active rules. Never work around a denial."
+            % (hooks_scope, uak)
+        )
+        if hooks_announce:
+            if hooks_line:
+                hook_sign = (
+                    "Session proof: main sessions start with `UE AgentKit ... hooks are active` (subagents do not). "
+                    "Missing%s: no hooks ran — tell the human first.%s"
+                    % (" in an agent with hooks" if hooks_some else "",
+                       " Exception: %s cannot show that line — check `%s doctor` (`hooks seen`)." % (no_line, uak)
+                       if no_line else "")
+                )
+            else:
+                hook_sign = (
+                    "%s cannot show a session-start line: check `%s doctor` (`hooks seen`) for when hooks last ran."
+                    % (no_line, uak)
+                )
+        else:
+            hook_sign = ""
+        hook_unhooked = (
+            "No hooks in %s: nothing blocks or logs calls there; these rules are the only wall." % hooks_none
+        ) if hooks_some else ""
+        if attr and not who_careful:
+            hook_edit_log = "Hooks%s log every edit with who made it (`%s touched`)." % (hooks_scope, uak)
+        elif attr and who_partial:
+            hook_edit_log = (
+                "Hooks%s log every edit (`%s touched`), naming who made it only in %s; for other hooked agents the "
+                "log records what changed, not who — name the specialist in your report yourself."
+                % (hooks_scope, uak, who_label)
+            )
+        elif attr and hooks_some:
+            hook_edit_log = (
+                "Hooks%s log every edit with who made it (`%s touched`); edits from unhooked agents (%s) are not "
+                "logged, so name their specialist yourself." % (hooks_scope, uak, hooks_none)
+            )
+        else:
+            hook_edit_log = (
+                "Hooks%s log every edit (`%s touched`) without agent attribution on this host; name the specialist "
+                "for every step in your report yourself." % (hooks_scope, uak)
+            )
+        if hooks_some:
+            hook_unhooked_log = (
+                "Hooks are set up only in %s here: work in %s is not in the touched-files log (check %s and file "
+                "timestamps instead)." % (hooks_hosts, hooks_none, vcs_check)
+            )
+            hook_handoff = (
+                "Hooks%s keep the rest of `handoff.md` up to date; in unhooked agents (%s), run `%s handoff` "
+                "yourself and list changed files in open items." % (hooks_scope, hooks_none, uak)
+            )
+        else:
+            hook_unhooked_log = ""
+            hook_handoff = "Hooks%s keep the rest of `handoff.md` up to date on turn/session end." % hooks_scope
+    else:
+        hook_enforce = hook_sign = hook_unhooked = hook_edit_log = ""
+        hook_unhooked_log = (
+            "No hooks are active here, so there is no touched-files log: check %s and file timestamps yourself."
+            % vcs_check
+        )
+        hook_handoff = "Without hooks, run `%s handoff` yourself and list changed files in open items." % uak
+
+    if attr:
+        kd_parts = []
+        if hooks_some:
+            kd_parts.append("covers%s only" % hooks_scope)
+        if who_partial:
+            kd_parts.append('says who only for %s ("unknown" elsewhere — also check VCS state and timestamps)' % who_label)
+        suffix = ("; " + "; ".join(kd_parts)) if kd_parts else ""
+        kd_touched = "`%s touched` (grouped by file: who, tool, when; `--all` for full log%s) and VCS state" % (
+            uak, suffix)
+    elif hooks:
+        kd_touched = "`%s touched` (host does not attribute edits), VCS state, and file timestamps" % uak
+    else:
+        kd_touched = "VCS state and file timestamps (no hooks active here)"
+
+    # ---- Editor link summary (never mentions 5.9/Auto Start Server on bridge or none)
+    editor = facts.get("editor") or {}
+    link = editor.get("link") or "none"
+    port = editor.get("port") or 0
+    eng = facts.get("engine") or {}
+    eng_label = eng.get("label") or "Unreal Engine"
+    proj = facts.get("project") or {}
+    mcp_prefs = facts.get("mcp_prefs") or "Editor Preferences > Model Context Protocol"
+    if facts.get("native_unsupported"):
+        link_status = (
+            "This cannot work as set up: native Unreal MCP requires UE 5.8+, so %s has no such server. Ask the "
+            "human to re-run setup with `--editor-link bridge` or `--editor-link none`; until then use `%s py FILE "
+            "--headless` with the editor closed." % (eng_label, uak)
+        )
+    elif facts.get("native_pending"):
+        allow_hint = "" if facts.get("plugin_project") else " Or re-run setup with `--allow-editor-config`."
+        link_status = (
+            "Not enabled yet: setup has not enabled the editor's MCP plugins (%s). Tell the human to complete: "
+            "%s%s Never make these edits yourself."
+            % (facts.get("native_why_off") or "not allowed", facts.get("native_step") or "", allow_hint)
+        )
+    elif link == "bridge":
+        act = ("via `EnabledByDefault` in its `.uplugin` (no `.uproject` entry; report any `.agentkit-new` beside "
+               "it, never merge)" if facts.get("bridge_activation") == "uplugin"
+               else "via the editor-only entry in `%s`" % (proj.get("uproject") or ".uproject"))
+        link_status = (
+            "The bridge serves only on machines with `%s.local/machine.json` or `UAK_BRIDGE=on`; activation is %s. "
+            "Connection refused while open means AgentKitBridge is disabled or not listening on port %s (`%s doctor` "
+            "says which)." % (ak, act, port, uak)
+        )
+    elif link == "native" and facts.get("mcp_autostart"):
+        note59 = (" (note: %s is newer than UE 5.9 — verify against the editor)" % eng_label
+                  if facts.get("engine_beyond") else " (from Epic's 5.9 preview docs; not tried in a 5.9 editor)")
+        link_status = (
+            "On UE 5.9%s the MCP server starts with the editor unless Auto Start Server is off in %s; `%s editor` "
+            "starts it on port %s." % (note59, mcp_prefs, uak, port)
+        )
+    elif link == "native":
+        link_status = (
+            "The native MCP server serves on port %s when launched via `%s editor` or with Auto Start Server on in "
+            "%s." % (port, uak, mcp_prefs)
+        )
+    else:
+        link_status = (
+            "The link is off (`editor.link=none`): run editor work via `%s py FILE --headless` with the editor "
+            "closed (re-run setup to enable live access)." % uak
+        )
+
+    ro_kd = facts.get("readonly_mcp_kd") or ""
+    if ro_kd:
+        cl_note = ("; on Claude Code `disallowedTools` names the editor's MCP servers one by one instead of `mcp__*`"
+                   if facts.get("readonly_mcp_claude") else "")
+        kd_ro_mcp = (
+            "Allowed `--readonly-mcp` servers (not a finding): %s%s. Any other MCP entry, or any entry for the "
+            "editor's server, is a finding." % (ro_kd, cl_note)
+        )
+    else:
+        kd_ro_mcp = ""
+
+    return OrderedDict([
+        ("hook_enforce_line", hook_enforce),
+        ("hook_session_sign", hook_sign),
+        ("hook_unhooked_line", hook_unhooked),
+        ("hook_edit_log_line", hook_edit_log),
+        ("hook_unhooked_log_note", hook_unhooked_log),
+        ("hook_handoff_line", hook_handoff),
+        ("vcs_check_cmd", vcs_check),
+        ("vcs_diff_cmd", vcs_diff),
+        ("vcs_handover_line", vcs_handover),
+        ("editor_link_status_line", link_status),
+        ("kit_doctor_readonly_mcp_line", kd_ro_mcp),
+        ("kit_doctor_touched_line", kd_touched),
+    ])
 
 
 CLAUDE_SETTINGS = ".claude/settings.json"

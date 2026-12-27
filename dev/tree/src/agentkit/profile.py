@@ -625,6 +625,13 @@ def build_facts(det, answers, agents_meta=None):
     # host project under it): the root AGENTS.md then states whom it is for (see AGENTS.root.md)
     facts["other_projects_below"] = bool(prefix == "" and detect.projects_below(det, ws))
 
+    # Centralized dynamic prose facts (computed once by generate.prompt_facts() before rendering)
+    for key in ("hook_enforce_line", "hook_session_sign", "hook_unhooked_line", "hook_edit_log_line",
+                "hook_unhooked_log_note", "hook_handoff_line", "vcs_check_cmd", "vcs_diff_cmd",
+                "vcs_handover_line", "editor_link_status_line", "kit_doctor_readonly_mcp_line",
+                "kit_doctor_touched_line"):
+        facts[key] = ""
+
     # Filled by roster.select()
     facts["roles"] = []
     facts["skills"] = []

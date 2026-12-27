@@ -517,8 +517,7 @@ def t_text():
     director = open(os.path.join(SRC, "content", "roles", "director.md"), encoding="utf-8").read()
     kit = director.split("## Kit problems", 1)[1].split("\n## ", 1)[0]
     check("32 director Kit problems: describe commands in words, not as command lines",
-          "describe commands in words (a Perforce revert, a recursive delete), never as command lines or in backticks"
-          in kit, kit)
+          "describe commands in words" in kit and "never as command lines" in kit and "backticks" in kit, kit)
     maint = open(os.path.join(SRC, "content", "kit", "MAINTAINING.md"), encoding="utf-8").read()
     check("29 MAINTAINING step 5 reads the report's impact cache line", "'impact cache' line" in maint)
 

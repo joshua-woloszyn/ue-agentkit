@@ -371,6 +371,20 @@ def lint_sources(linter, src_tree, frontmatter, roster_mod):
             if not re.search(r"^##\s+Hand\s+back\b", body, re.I | re.M):
                 linter.warn(2, "ROLE_HANDBACK", "Specialist missing `## Hand back` section", rel,
                             "add a clear `## Hand back to the Director` section")
+        role_ref_dir = os.path.join(content_dir, "roles", stem)
+        if os.path.isdir(role_ref_dir):
+            for ref_path in sorted(glob.glob(os.path.join(role_ref_dir, "*.md"))):
+                if not os.path.isfile(ref_path):
+                    continue
+                ref_rel = os.path.relpath(ref_path, src_tree).replace(os.sep, "/")
+                ref_raw = open(ref_path, "rb").read()
+                ref_text = _check_text_hygiene(linter, ref_raw, ref_rel)
+                if ref_text is None:
+                    continue
+                ref_name = os.path.basename(ref_path)
+                if ref_name not in body and ("%s/%s" % (stem, ref_name)) not in body:
+                    linter.error(4, "ORPHAN_REF", "Unreferenced role reference file %s" % ref_name, ref_rel,
+                                 "link it from %s or remove it" % rel)
 
     # 3. Skills & References
     for path in sorted(glob.glob(os.path.join(content_dir, "skills", "*", "SKILL.md"))):
@@ -727,6 +741,22 @@ def lint_rendered(linter, src_tree, detect, profile, generate, adapters, formats
                 # Exclude standard Hand back section from cross-file dupe shingles (specialists share the same hand-back format)
                 shingle_body = re.split(r"\n##\s+Hand\s+back\b", base_body, maxsplit=1, flags=re.I)[0]
                 record_rendered_shingles(rrel, shingle_body)
+                for ref_name, ref_text in role.rendered_files.items():
+                    rrrel = "content/roles/%s/%s" % (role.id, ref_name)
+                    rrb, rrl = len(ref_text.encode("utf-8")), len(ref_text.splitlines())
+                    if rrl > LIMITS["ref_hard_lines"] or rrb > LIMITS["ref_hard_bytes"]:
+                        linter.error(4, "REF_TOO_BIG",
+                                     "Rendered role reference too large (%dL/%dB in %s)" % (rrl, rrb, cname),
+                                     rrrel, "keep <= %d lines / %d B"
+                                     % (LIMITS["ref_hard_lines"], LIMITS["ref_hard_bytes"]),
+                                     dedupe_key=("error", "REF_TOO_BIG", rrrel))
+                    elif rrl > LIMITS["ref_warn_lines"] or rrb > LIMITS["ref_warn_bytes"]:
+                        linter.warn(2, "REF_LARGE",
+                                    "Rendered role reference large (%dL/%dB in %s)" % (rrl, rrb, cname),
+                                    rrrel, "target <= %d lines / %d B"
+                                    % (LIMITS["ref_warn_lines"], LIMITS["ref_warn_bytes"]),
+                                    dedupe_key=("warn", "REF_LARGE", rrrel))
+                    _check_rendered_prose(linter, ref_text, rrrel, cname)
 
             # Rendered skills
             for skill in res.roster.skills.values():

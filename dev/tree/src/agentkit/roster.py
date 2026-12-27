@@ -133,6 +133,11 @@ def load_builtin(kind):
         for path in paths:
             if path.endswith(".md") and path.count("/") == 1:
                 item = _load_md(kind, path, _content.read(path), path)
+                if kind == "role":
+                    prefix = "roles/%s/" % item.id
+                    for other in paths:
+                        if other.startswith(prefix) and other.endswith(".md") and not os.path.basename(other).startswith("_"):
+                            item.files[other[len(prefix):]] = _content.read(other)
                 items[item.id] = item
     return items
 
@@ -178,6 +183,14 @@ def load_custom(kind, custom_dir, warnings=None):
                     if warnings is not None:
                         warnings.append("ignoring custom %s %s: %s" % (kind, full, exc))
                     continue
+                if kind == "role":
+                    ref_dir = os.path.join(folder, item.id)
+                    if os.path.isdir(ref_dir):
+                        for dirpath, _d, files in os.walk(ref_dir):
+                            for f in sorted(files):
+                                if f.endswith(".md") and not f.startswith("_"):
+                                    rfull = os.path.join(dirpath, f)
+                                    item.files[util.relposix(rfull, ref_dir)] = util.read_text(rfull, "")
                 if _check_id(item, warnings):
                     items[item.id] = item
     return items
@@ -276,6 +289,7 @@ def load_all(kind, custom_dir=None, warnings=None):
         if ident in items and custom.template.strip() == "":
             # Frontmatter-only override: merge metadata, keep built-in body.
             items[ident].meta = merge_meta(items[ident].meta, custom.meta, warnings, what)
+            items[ident].files.update(custom.files)
             items[ident].source = "%s, changed by %s" % (items[ident].source, custom.source)
         elif ident in items:
             # A body override replaces the built-in, fields included: an omitted `requires` or `readonly` means what
