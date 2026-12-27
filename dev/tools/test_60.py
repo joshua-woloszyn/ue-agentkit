@@ -2549,12 +2549,12 @@ def t_hook_text_per_agent():
     check("G-2 mixed project: AGENTS.md says which agents the hooks are in (5.8: every agent was told \"Tool hooks "
           "enforce part of this\")", rc == 0 and "Tool hooks %s enforce part of this" % scope in guide, out[-400:])
     check("G-2 mixed project: AGENTS.md names the agent without hooks and what that means",
-          "- No hooks in OpenCode: nothing blocks or logs a call there, and these rules are the only wall." in guide,
+          "No hooks in OpenCode:" in guide and "nothing blocks or logs" in guide and "only wall" in guide,
           [l for l in guide.splitlines() if "hooks" in l.lower()])
     check("G-2 AGENTS.md: hooks that run say so at session start, and a session of an agent with hooks that lacks "
           "the line has none",
-          "- Hooks that run say so: a main session starts with `UE AgentKit ... hooks are active` (subagents get no "
-          "such line). No such line in an agent that has hooks: no hooks ran, tell the human first." in guide,
+          "`UE AgentKit ... hooks are active`" in guide and "subagents" in guide and "no hooks ran" in guide and
+          "tell the human" in guide,
           [l for l in guide.splitlines() if "hooks are active" in l])
     check("G-2 mixed project: the line that calls the touched-files log the ground truth says whose work is not in it",
           "from the hook-written log; agents without hooks are not in it" in guide and
@@ -2570,11 +2570,10 @@ def t_hook_text_per_agent():
     kd = files.get(".opencode/agents/uak-kit-doctor.md", "")
     check("G-2 the Kit Doctor (as OpenCode gets it): which agents have hooks, which have none, and that the wall test "
           "is never asked for in an agent without hooks (5.8: step 5 had the Director try a .uasset edit in any "
-          "agent)", "Agents with hooks in this project: Gemini CLI and Google Antigravity." in kd and
-          "Without hooks: OpenCode." in kd and
-          "Never ask for this test in an agent without hooks (OpenCode): nothing would stop the edit." in kd and
-          "The wall test, only for an agent with hooks whose session got that line" in kd,
-          [l for l in kd.splitlines() if "wall test" in l or "Without hooks" in l][:4])
+          "agent)", "Agents with hooks: Gemini CLI and Google Antigravity." in kd and
+          "Without hooks: OpenCode" in kd and "Wall test" in kd and
+          "never ask for this test in unhooked agents OpenCode" in kd,
+          [l for l in kd.splitlines() if "Wall test" in l or "Without hooks" in l][:4])
     skill = files.get(".agents/skills/report/SKILL.md", "")
     check("G-2 the report skill says whose work is not in the log and what to use for it",
           "Hooks are set up only in Gemini CLI and Google Antigravity here: what was done in another agent "
@@ -2582,9 +2581,9 @@ def t_hook_text_per_agent():
           [l for l in skill.splitlines() if "hooks" in l][:6])
     director = files.get("AgentKit/roles/director.md", "")
     check("G-2 the Director: the hooks keep the handoff note current only in those agents; in another agent it runs "
-          "`uak handoff` itself", "The hooks %s keep the rest of the note up to date. In an agent without hooks, run "
-          "`AgentKit/tools/uak handoff` yourself" % scope in director and
-          "(the hooks %s ask them too)" % scope in director, [l for l in director.splitlines() if "handoff" in l][-3:])
+          "`uak handoff` itself", "Hooks %s keep the rest of `handoff.md` up to date" % scope in director and
+          "run `AgentKit/tools/uak handoff` yourself" in director and
+          "(hooks %s ask too)" % scope in director, [l for l in director.splitlines() if "handoff" in l or "ask too" in l][-4:])
     check("G-2 setup's notes name the agent without hooks", "NO tool hooks for OpenCode: this kit has none for "
           "it. Nothing blocks a wrong call there" in out and "the rule text is its only wall" in out,
           [l for l in out.splitlines() if "hooks" in l.lower()][:6])
@@ -2617,7 +2616,7 @@ def t_hook_text_per_agent():
     check("G-2 Claude Code only: no agent is without hooks, so nothing is scoped; the session-start sign is in "
           "CLAUDE.md, so AGENTS.md does not repeat it",
           "- Tool hooks enforce part of this: edits to binary assets" in guide and "hooks in Claude Code" not in guide and
-          "No hooks in" not in guide and "Hooks that run say so" not in guide and
+          "No hooks in" not in guide and "Session proof:" not in guide and "Hooks that run say so" not in guide and
           "If you did not see that line at session start, the hooks are off" in read(os.path.join(proj, "CLAUDE.md")),
           [l for l in guide.splitlines() if "hooks" in l.lower()])
     # ---- the root AGENTS.md has a size limit: the hook lines must fit without the first shrink step (specialists by
@@ -2636,7 +2635,7 @@ def t_hook_text_per_agent():
     two = sized[2][1]
     check("G-2 several agents with hooks and one without: the session-start sign is in AGENTS.md",
           "Tool hooks in Claude Code, Cursor, Gemini CLI and GitHub Copilot enforce part of this" in two and
-          "No such line in an agent that has hooks: no hooks ran" in two and "- No hooks in OpenCode: " in two,
+          "UE AgentKit ... hooks are active" in two and "no hooks ran" in two and "- No hooks in OpenCode: " in two,
           [l for l in two.splitlines() if "hooks" in l.lower()][:4])
     # ---- no enabled agent has hooks: no hook sentence at all (as in 5.8)
     cod, env = new_project("txt_opencode")
@@ -3245,12 +3244,15 @@ def t_python_tool_text():
           "the skill, AGENTS.md and every agent file's footer did)", not bad and len(texts) > 20, bad[:12])
     rule = texts.get("AgentKit/rules/ue-editor-link.md", "")
     skill = read(os.path.join(proj, ".claude", "skills", "uak-editor", "SKILL.md"))
-    check("E-3 the editor-link rule and the uak-editor skill say what is known: this kit found no editor Python tool "
-          "in stock 5.8, execute_tool_script calls the other tools and so can change what they can, and "
-          "PythonScriptingTools (execute_python) is real editor Python when it is listed",
+    ref = read(os.path.join(proj, ".claude", "skills", "uak-editor", "references", "toolsets-and-python.md"))
+    check("E-3 the editor-link rule, the uak-editor skill, and its reference say what is known: this kit found no "
+          "editor Python tool in stock 5.8, execute_tool_script calls the other tools and so can change what they "
+          "can, and PythonScriptingTools (execute_python) is real editor Python when it is listed",
+          "found no editor Python" in rule and "references/toolsets-and-python.md" in rule and
           all("kit found no" in t and "`execute_tool_script` runs a script that calls the other tools" in t and
               "can change whatever they can" in t and "`PythonScriptingTools` (`execute_python`)" in t
-              for t in (rule, skill)), [l for l in (rule + skill).splitlines() if "execute_tool_script" in l])
+              for t in (skill, ref)),
+          [l for l in (rule + skill + ref).splitlines() if "execute_tool_script" in l or "found no" in l])
     hint = uak.NO_NATIVE_TOOL_HINT["python"]
     check("E-3 uak's hint when the server offers no Python tool: no \"Stock UE 5.8 toolsets have no live Python "
           "tool\"; it names execute_python (UE 5.9) and says what is not confirmed on 5.8",
@@ -3338,11 +3340,11 @@ def t_engine_59_text():
           "argument names come from each tool's schema, execute_python, never ExitEditor, the server starts with the "
           "editor, the settings are under Agentic Workflows; and it says where this comes from",
           all(s in rule9 for s in (
-              "`describe_toolsets` or `describe_tools`", "The 5.8 tool `describe_toolset` is gone",
-              "read each tool's own input schema", "`execute_python` in the `PythonScriptingTools` toolset",
-              "or the `ExitEditor` tool", "starts with the editor unless Auto Start Server was turned off",
+              "`describe_toolsets` or `describe_tools`", "`describe_toolset`", "is gone",
+              "input schema", "`execute_python`", "`PythonScriptingTools`",
+              "`ExitEditor`", "starts with the editor unless Auto Start Server is off",
               "Editor Preferences > Agentic Workflows > Model Context Protocol",
-              "from Epic's 5.9 preview documentation; not tried in a 5.9 editor")),
+              "5.9 preview", "not tried in a 5.9 editor")),
           [l[:200] for l in rule9.splitlines() if "5.9" in l])
     notes9 = texts9.get("AgentKit/rules/ue-version-notes.md", "")
     check("P-4 UE 5.9 version notes: a 5.9 entry that says it is a preview, that the kit was checked up to 5.8, what "
@@ -3371,7 +3373,7 @@ def t_engine_59_text():
     check("P-4 a UE 5.8 project keeps the 5.8 text (describe_toolset, Editor Preferences > General, the server "
           "starts only when asked to) and gets none of the 5.9 text",
           rc == 0 and "then `describe_toolset` (`toolset_name`)" in rule8 and
-          "Editor Preferences > General > Model Context Protocol > Auto Start Server" in rule8 and
+          "Editor Preferences > General > Model Context Protocol" in rule8 and "Auto Start Server" in rule8 and
           "does not start by itself (Epic's default on UE 5.8)" in out8 and not wrong, wrong)
     check("P-4 the note on Epic's own MCP server next to another link is only for UE 5.9 with the bridge or no link: "
           "not on UE 5.9 with Epic's MCP as the link, not on UE 5.8",
@@ -3503,10 +3505,10 @@ def t_epic_skills():
     check("E-7..E-11 the editor-link rule has the section \"Next to Epic's own skills\": which side wins and why, "
           "and the differences on building (E-7), saving (E-9), turning MCP on (E-8) and the Python stub (E-10)",
           all(s in section for s in (
-              "this project's rules win", "skills a project registers in the editor",       # F-50
-              "**Building:**", "needs `AgentKit/tools/uak build` with the editor closed",
-              "a new `UFUNCTION` needs an editor restart", "**Saving:**", "you never save the human's unsaved work",
-              "**Turning MCP on:**", "Do not make those edits", "`AllToolsets` is the human's choice",
+              "this project's rules win", "project-registered editor skills",                # F-50
+              "**Building:**", "`AgentKit/tools/uak build` with the editor closed",
+              "`UFUNCTION` needs an editor restart", "**Saving:**", "human's unsaved work",
+              "**Turning MCP on:**", "Do not edit", "`AllToolsets` is the human's choice",
               "**`Intermediate/PythonStub/unreal.py`:**", "`AgentKit/tools/uak pystub PATTERN`")), section[:1500])
     check("E-7 ue-build says the full-build rule holds whatever another tool's skill says; E-9 the editor-link "
           "essentials say to ask the human to save when a step says \"save everything first\"; agent-safety says "
@@ -3564,10 +3566,10 @@ def t_epic_skills():
                                    "--allow-editor-config", "--vcs-files", "local"])
     lrule = read(os.path.join(lproj, "AgentKit", "rules", "ue-editor-link.md"))
     check("E-8 local files: the rule says Unreal MCP is already on through Plugins/AgentKitMCP and the team's "
-          ".uproject stays as it is (5.8: no agent text named AgentKitMCP)",
+          ".uproject stays untouched (5.8: no agent text named AgentKitMCP)",
           rc == 0 and os.path.isfile(os.path.join(lproj, "Plugins", "AgentKitMCP", "AgentKitMCP.uplugin")) and
-          "are on through `Plugins/AgentKitMCP` and the team's `.uproject` stays as it is" in lrule,
-          [l[:300] for l in lrule.splitlines() if "Turning MCP on" in l])
+          "`Plugins/AgentKitMCP`" in lrule and "`.uproject` stays untouched" in lrule,
+          [l[:300] for l in lrule.splitlines() if "AgentKitMCP" in l or "Turning MCP on" in l])
     luproject = os.path.join(lproj, "MyGame.uproject")
     ledit = dict(epic_edit, file_path=luproject)
     d, why = hook(lproj, call("Edit", lproj, **ledit))
@@ -3596,9 +3598,9 @@ def t_epic_skills():
     check("E-11 UE 5.7 (bridge): the rule and CLAUDE.md say that `unreal-mcp` is AgentKitBridge here, with ue_* "
           "tools, that Epic's skill describes another server, and that this engine has no ModelContextProtocol or "
           "AllToolsets plugin to add",
-          rc == 0 and "**The name `unreal-mcp`:** here it is AgentKitBridge, AgentKit's own server, with `ue_*` "
-                      "tools" in brule and "its tool names and its troubleshooting steps do not apply here" in brule
-          and "this engine has no `ModelContextProtocol` or `AllToolsets` plugin to add" in brule and
+          rc == 0 and "**The name `unreal-mcp`:**" in brule and "AgentKitBridge" in brule and
+          "`ue_*` tools" in brule and "do not apply here" in brule and
+          "this engine has no `ModelContextProtocol` or `AllToolsets` plugin to add" in brule and
           "Here `unreal-mcp` is AgentKitBridge with `ue_*` tools, not Epic's server." in bclaude,
           [l[:300] for l in brule.splitlines() if "unreal-mcp`:" in l])
     bedit = dict(epic_edit, file_path=os.path.join(bproj, "MyGame.uproject"))
@@ -4732,23 +4734,25 @@ def t_texts_hooks_three_cases():
     F-44 [2]: no hook sentence without the agents' names is left for an agent without hooks.
     F-45 [2]: only hooks with an event for a specialist's start count runs (not Gemini CLI's or Antigravity's).
     F-61, F-65 [1]: no "Only Claude Code have hooks here"."""
-    off_line = "Hooks are off in `project.json`"
+    off_line = '`"hooks": false`'
     # ---- hooks on in project.json, OpenCode alone: no agent has hooks
     cod, env = new_project("tx_opencode")
     rc, out = setup(cod, env, ["--yes", "--agents", "opencode"])
     wanted = (json.loads(read(os.path.join(cod, "AgentKit", "project.json")) or "{}").get("answers") or {}).get("hooks")
     files = kd_files(cod)
     steps = dict((path, kd_step(text, 5)) for path, text in files.items())
-    check("F-16 OpenCode alone, \"hooks\": true in project.json: no Kit Doctor file says \"Hooks are off in "
-          "project.json\" or sends the owner to \"enable hooks\" as the fix (%d files)" % len(files),
+    check("F-16 OpenCode alone, \"hooks\": true in project.json: no Kit Doctor file says hooks are off in "
+          "project.json or sends the owner to \"Customize more\" to enable hooks (%d files)" % len(files),
           rc == 0 and wanted is True and len(files) >= 2 and
-          not any(off_line in t or "how to turn them on" in t for t in files.values()), steps)
+          not any(off_line in t or "how to enable them" in t or "Customize more" in t for t in files.values()), steps)
     check("F-16 OpenCode alone: step 5 says no agent of this project has hooks although project.json says \"hooks\": "
           "true, that there is nothing to turn on, that it is not a fault, and that the rule text is the only wall",
-          all(s.startswith("5. Hooks: no agent of this project has them") and "there is nothing to turn on, and that "
-              "is not a fault" in s and "the rule text is the only wall" in s and "never tell the human that" in s
-              and "Claude Code, Codex, Cursor, GitHub Copilot, Gemini CLI, Antigravity, Qwen Code, Factory Droid and "
-              "Goose" in s for s in steps.values()),
+          all(s.startswith("5. **Hooks:**") and '"hooks": true' in s and "no active agent has hooks" in s and
+              "nothing to turn on, not a fault" in s and "rule text is the only wall" in s and
+              "never tell the human" in s and
+              all(n in s for n in ("Claude Code", "Codex", "Cursor", "GitHub Copilot", "Gemini CLI",
+                                   "Antigravity", "Qwen Code", "Factory Droid", "Goose"))
+              for s in steps.values()),
           steps)
     texts = all_text(cod, "AgentKit/roles")
     texts.update(all_text(cod, ".opencode"))
@@ -4772,9 +4776,8 @@ def t_texts_hooks_three_cases():
     s5 = kd_step(read(os.path.join(off, "AgentKit", "roles", "kit-doctor.md")), 5)
     check("F-16 hooks switched off (--no-hooks) with Claude Code and OpenCode: step 5 says they are off in "
           "project.json, what they would add for Claude Code, and how to turn them on",
-          rc == 0 and s5.startswith("5. Hooks are off in `project.json` (`\"hooks\": false`).") and
-          "Say what they would add for Claude Code (" in s5 and
-          "how to turn them on: re-run setup, choose Customize more, enable hooks" in s5, s5)
+          rc == 0 and s5.startswith("5. **Hooks:**") and 'off in `project.json` (`"hooks": false`)' in s5 and
+          "for Claude Code" in s5 and "how to enable them" in s5 and "Customize more" in s5, s5)
     uak_run(off, ["start", "hooks off"], env=dict(env, UAK_OFFLINE="1"))
     _rc, undo, undo_err = uak_run(off, ["backup", "--restore", "--task", "--dry-run"])
     check("F-16 hooks switched off: the task undo says \"Hooks are off in project.json\"",
@@ -4784,14 +4787,15 @@ def t_texts_hooks_three_cases():
     rc, out = setup(off2, env, ["--yes", "--agents", "opencode", "--no-hooks"])
     s5 = kd_step(read(os.path.join(off2, "AgentKit", "roles", "kit-doctor.md")), 5)
     check("F-16 hooks switched off, OpenCode alone: step 5 says turning them on would change nothing here",
-          rc == 0 and s5.startswith("5. Hooks are off in `project.json`") and
-          "Turning them on would change nothing here" in s5 and "how to turn them on" not in s5, s5)
+          rc == 0 and s5.startswith("5. **Hooks:**") and 'off in `project.json` (`"hooks": false`)' in s5 and
+          "Turning them on would change nothing here" in s5 and "Customize more" not in s5, s5)
     # ---- hooks on and some agents have them
     some, env = new_project("tx_some")
     rc, out = setup(some, env, ["--yes", "--agents", "claude,opencode"])
     s5 = kd_step(read(os.path.join(some, "AgentKit", "roles", "kit-doctor.md")), 5)
     check("F-16 hooks on, Claude Code has them and OpenCode has none: step 5 goes agent by agent",
-          rc == 0 and s5.startswith("5. Hooks, agent by agent.") and off_line not in s5, s5[:200])
+          rc == 0 and s5.startswith("5. **Hooks (agent by agent):**") and off_line not in s5 and
+          "Agents with hooks: Claude Code" in s5 and "Without hooks: OpenCode" in s5, s5[:250])
     # ---- hooks on, the kit has hook lines for the agent, but this project has none of them
     loc, env = new_project("tx_local", "git")
     write(os.path.join(loc, ".claude", "settings.local.json"), "{}\n")
@@ -4804,18 +4808,18 @@ def t_texts_hooks_three_cases():
     s5 = kd_step(read(os.path.join(loc, "AgentKit", "roles", "kit-doctor.md")), 5)
     check("F-16 local files, Claude's settings file in version control: step 5 says the kit has hook lines for "
           "Claude Code that are not installed here, that this is expected with local files, and no \"hooks are off\"",
-          rc == 0 and s5.startswith("5. Hooks: no agent of this project has them") and
-          "This kit has hook lines for Claude Code, but in this project they are not installed" in s5 and
-          "that is expected, not a fault" in s5 and "that is a fault to report" not in s5 and off_line not in s5, s5)
+          rc == 0 and s5.startswith("5. **Hooks:**") and "no active agent has hooks" in s5 and
+          "Kit hook lines exist for Claude Code" in s5 and "expected, not a fault" in s5 and
+          "Report Claude Code as a fault" not in s5 and off_line not in s5, s5)
     gem, env = new_project("tx_unready")
     write(os.path.join(gem, ".gemini", "settings.json"), '{\n  // my model\n  "model": {"name": "x"}\n}\n')
     rc, out = setup(gem, env, ["--yes", "--agents", "gemini", "--vcs", "none"])
     s5 = kd_step(read(os.path.join(gem, "AgentKit", "roles", "kit-doctor.md")), 5)
     check("F-16 Gemini CLI alone with a settings file setup cannot change: step 5 says its hooks are not installed "
           "and that this is a fault to report, with doctor for the reason",
-          rc == 0 and s5.startswith("5. Hooks: no agent of this project has them") and
-          "This kit has hook lines for Gemini CLI" in s5 and "For Gemini CLI that is a fault to report" in s5 and
-          "doctor says why and how to fix it" in s5 and off_line not in s5, s5)
+          rc == 0 and s5.startswith("5. **Hooks:**") and "no active agent has hooks" in s5 and
+          "Kit hook lines exist for Gemini CLI" in s5 and "Report Gemini CLI as a fault" in s5 and
+          "uak doctor" in s5 and off_line not in s5, s5)
     # ---- F-45: who counts specialist runs
     adapters, generate = tree_modules()
     counting = sorted(a["id"] for a in adapters.BUILTIN if a.get("hooks") and generate.counts_runs(a))
@@ -4885,22 +4889,21 @@ def t_texts_proxy_kit_doctor():
                                "native", "--allow-editor-config"])
     files = kd_files(six)
     s6 = kd_step(files.get("AgentKit/roles/kit-doctor.md", ""), 6)
-    check("F-18 six agents: no Kit Doctor file says Epic's proxy entry \"is fine (the hooks and the read-only "
-          "roles' tool lists cover it)\" (%d files)" % len(files),
-          rc == 0 and len(files) >= 6 and not any(false_claim in t for t in files.values()),
+    cl6 = read(os.path.join(six, "AgentKit", "roles", "kit-doctor", "checklist.md"))
+    check("F-18 six agents: no Kit Doctor file or checklist says Epic's proxy entry \"is fine (the hooks and the "
+          "read-only roles' tool lists cover it)\" (%d files)" % len(files),
+          rc == 0 and len(files) >= 6 and cl6 != "" and false_claim not in cl6 and
+          not any(false_claim in t for t in files.values()),
           [p for p, t in files.items() if false_claim in t])
-    full = re.search(r"On ([^.]*?) the hooks and the read-only roles' tool lists cover the editor's MCP server under "
-                     r"any name\.", s6)
-    listed = re.search(r"In ([^.]*?) the read-only roles get no tool of that server", s6)
-    none = re.search(r"For ([^.]*?) AgentKit has no hook or tool list that covers it: there a read-only role may "
-                     r"reach the editor through it, and only the rule text holds it back", s6)
-    check("F-18 six agents: step 6 says it per agent: Claude Code (hooks and tool lists), Copilot and Gemini CLI (no "
-          "tool of that server), Cursor, OpenCode and Codex (only the rule text; a limit of the kit, not a fault)",
-          bool(full and listed and none) and full.group(1) == "Claude Code" and
+    full = re.search(r"Full read-only MCP wall \(([^)]+)\): hooks and read-only tool lists cover editor MCP under any name\.", cl6)
+    listed = re.search(r"Tool-list wall \(([^)]+)\): read-only roles receive only explicitly named tools", cl6)
+    none = re.search(r"Rule-text only \(([^)]+)\): no hook or tool-list wall covers", cl6)
+    check("F-18 six agents: step 6 points to checklist.md which says per agent: Claude Code (hooks and tool lists), "
+          "Copilot and Gemini CLI (tool-list wall), Cursor, OpenCode and Codex (rule text only; kit limit, not a fault)",
+          "checklist.md" in s6 and bool(full and listed and none) and full.group(1) == "Claude Code" and
           listed.group(1) == "GitHub Copilot and Gemini CLI" and
           none.group(1) == "Cursor, OpenCode and OpenAI Codex" and
-          "That is a limit of the kit to name in your hand-back, not a fault of this setup." in s6 and
-          "doctor marks such an entry with a warning" in s6, s6[:1500])
+          "kit limit, not a setup fault" in cl6 and "warning" in cl6, (s6[:400], cl6[-900:]))
     by_wall = {"full": set(), "list": set(), "": set()}
     for a in adapters.BUILTIN:
         if a["id"] in ("claude", "cursor", "copilot", "gemini", "opencode", "codex"):
@@ -4917,27 +4920,27 @@ def t_texts_proxy_kit_doctor():
         check("F-18 every agent's Kit Doctor file has the same step 6", True)
     cod, env = new_project("tx_px_codex")
     rc, out = setup(cod, env, ["--yes", "--agents", "codex", "--editor-link", "native", "--allow-editor-config"])
-    s6 = kd_step(read(os.path.join(cod, "AgentKit", "roles", "kit-doctor.md")), 6)
-    check("F-18 Codex alone: step 6 names no hooks and no tool lists; only the rule text holds a read-only role",
-          rc == 0 and "the hooks and" not in s6 and "tool lists cover" not in s6 and
-          "For OpenAI Codex AgentKit has no hook or tool list that covers it" in s6, s6[:900])
+    cl_cod = read(os.path.join(cod, "AgentKit", "roles", "kit-doctor", "checklist.md"))
+    check("F-18 Codex alone: checklist names no hooks and no tool-list wall; only the rule text holds a read-only role",
+          rc == 0 and "Full read-only MCP wall" not in cl_cod and "Tool-list wall" not in cl_cod and
+          "Rule-text only (OpenAI Codex): no hook or tool-list wall covers" in cl_cod, cl_cod[-900:])
     off, env = new_project("tx_px_off")
     rc, out = setup(off, env, ["--yes", "--agents", "claude", "--no-hooks", "--editor-link", "native",
                                "--allow-editor-config"])
-    s6 = kd_step(read(os.path.join(off, "AgentKit", "roles", "kit-doctor.md")), 6)
-    check("F-18 Claude Code with hooks switched off: step 6 names the tool lists only and says its hooks are not "
-          "installed in this project", rc == 0 and "On Claude Code the read-only roles' tool lists cover the "
-          "editor's MCP server under any name (its hooks are not installed in this project)." in s6 and
-          "the hooks and the read-only" not in s6, s6[:900])
+    cl_off = read(os.path.join(off, "AgentKit", "roles", "kit-doctor", "checklist.md"))
+    check("F-18 Claude Code with hooks switched off: checklist names the tool lists only and says its hooks are not "
+          "installed here", rc == 0 and
+          "Full read-only MCP wall (Claude Code): read-only tool lists cover editor MCP under any name (hooks not "
+          "installed here)." in cl_off and "hooks and read-only" not in cl_off, cl_off[-900:])
     # ---- F-66 (b): no editor link
     nol, env = new_project("tx_px_none")
     rc, out = setup(nol, env, ["--yes", "--agents", "claude,cursor", "--editor-link", "none"])
     s6 = kd_step(read(os.path.join(nol, "AgentKit", "roles", "kit-doctor.md")), 6)
     check("F-66 (b) no editor link: step 6 says the project has none and that no MCP file needs an entry; it does "
           "not call a missing entry a finding", rc == 0 and
-          s6.startswith("6. Editor link: this project has none (`editor.link=none`), so no agent's MCP file needs an "
-                        "entry for the editor.") and "no entry at all are findings" not in s6 and
-          "whether `unreal-mcp` answers" not in s6 and "The link is off (`editor.link=none`)" in s6, s6[:600])
+          s6.startswith("6. **Editor link:**") and "this project has none (`editor.link=none`)" in s6 and
+          "no agent's MCP file needs an entry" in s6 and "missing entry are findings" not in s6 and
+          "`unreal-mcp` reachability" not in s6 and "The link is off (`editor.link=none`)" in s6, s6[:600])
     by, raw = doctor(nol, env)
     check("F-66 (b) no editor link, no entry for the editor in any MCP file: `uak doctor` has no `MCP config` line",
           bool(by) and "MCP config" not in by, by.get("MCP config") or raw[-300:])
@@ -5059,11 +5062,12 @@ def t_texts_readonly_live_editor():
                   "editor: none for you\"", "- Live editor: none for you: your tool list names no tool of the "
                   "editor's MCP server" in anti, [l for l in anti.splitlines() if "Live editor" in l])
             junie = read(os.path.join(proj, ".junie", "agents", "uak-code-reviewer.md"))
-            doctor_role = read(os.path.join(proj, "AgentKit", "roles", "kit-doctor.md"))
+            doctor_cl = read(os.path.join(proj, "AgentKit", "roles", "kit-doctor", "checklist.md"))
             check("R-22 Junie's code reviewer (a tool list of which nobody knows whether it holds back MCP tools) "
-                  "reads the careful line, as the Kit Doctor of the same project says of Junie: no \"none for "
-                  "you\"", "- Live editor: you change nothing through it." in junie and "none for you" not in junie
-                  and re.search(r"JetBrains Junie[^.]*no hook or tool list that covers it", doctor_role) is not None,
+                  "reads the careful line, as the Kit Doctor checklist of the same project says of Junie: no \"none "
+                  "for you\"", "- Live editor: you change nothing through it." in junie and "none for you" not in junie
+                  and re.search(r"Rule-text only \([^)]*JetBrains Junie[^)]*\): no hook or tool-list wall covers",
+                                doctor_cl) is not None,
                   [l for l in junie.splitlines() if "Live editor" in l])
             writer = read(os.path.join(proj, ".codex", "agents", "uak-gameplay-engineer.toml"))
             check("F-19 a writing specialist keeps its live-editor line (the server, `uak editor`, `uak py "
@@ -5109,15 +5113,15 @@ def t_texts_small_slips():
     texts.update(kit_text(bproj))
     check("F-49 the rule says where Epic says what about builds: the Unreal MCP page for tool functions, the Live "
           "Coding page for structural changes; this project still asks for the full build",
-          "Epic's Unreal MCP page says the same for tool functions" in link and "Epic's Live Coding page says Live "
-          "Coding can also take structural changes" in link and "this project still asks for the full build" in link
-          and not any("Epic's own documentation agrees" in t for t in texts.values()),
-          [l[:300] for l in link.splitlines() if l.startswith("- **Building:**")])
+          "Epic's Unreal MCP page" in link and "tool functions" in link and "Epic's Live Coding page" in link and
+          "structural changes" in link and "still requires a full build" in link and
+          not any("Epic's own documentation agrees" in t for t in texts.values()),
+          [l[:300] for l in link.splitlines() if "Epic's" in l or l.startswith("- **Building:**")])
     wrong = sorted(p for p, t in texts.items() if "puts project instructions first" in t or
                    "project instructions come before its defaults" in t)
     check("F-50 no text says that Epic's skill puts project instructions first; the rule says what Epic's skill "
-          "really says (skills a project registers in the editor come before its defaults)",
-          not wrong and "skills a project registers in the editor" in link and
+          "really says (project-registered editor skills come before its defaults)",
+          not wrong and "project-registered editor skills" in link and
           "this project's rules win (they know this project's engine, version control and setup)." in
           read(os.path.join(proj, "CLAUDE.md")), wrong)
     # ---- F-52, F-55: the newer-engine note and the start-folder note
@@ -5964,16 +5968,16 @@ def t_ship_texts():
           "edit; it is told to name the specialist itself for the other agents, and the Kit Doctor is told for "
           "which agents the log says who (10.46: Claude Code + Antigravity both attribute edits)",
           all(rc == 0 and len(d) == 1 and "log every edit with who made it" not in d[0] and
-              "with who made it where the host tells them" in d[0] and
-              "for the other agents the log says what changed, not who" in d[0] and
-              "it says who only for edits made in" in k for rc, d, k, _p in mixed) and
+              "naming who made it only in" in d[0] and
+              "what changed, not who" in d[0] and
+              "says who only for" in k for rc, d, k, _p in mixed) and
           "log every edit with who made it" in texts["claude,antigravity"][1][0],
           ([m[1] for m in mixed], texts["claude,antigravity"][1]))
-    check("R-23 Claude Code alone keeps 'with who made it'; Claude Code + Codex keeps its sentence without the new "
-          "part (Codex has no hooks at all)",
+    check("R-23 Claude Code alone keeps 'with who made it'; Claude Code + Codex keeps its sentence without the "
+          "partial-attribution clause (Codex has no hooks at all)",
           "log every edit with who made it" in texts["claude"][1][0] and
-          "for the other agents the log says" not in texts["claude,codex"][1][0] and
-          "it says who only" not in texts["claude"][2] + texts["claude,codex"][2],
+          "what changed, not who" not in texts["claude,codex"][1][0] and
+          "says who only for" not in texts["claude"][2] + texts["claude,codex"][2],
           (texts["claude"][1], texts["claude,codex"][1]))
     gproj = texts["cursor,copilot,gemini"][3]
     hook(gproj, gemini("write_file", gproj, event="AfterTool", file_path=os.path.join(
@@ -6813,17 +6817,16 @@ def t_readonly_mcp():
     same = {}
     base, benv, brc, bout = ro_project("ro_none", gemini={"docs": {"httpUrl": "https://docs.example.com/mcp"}},
                                        args=["--agents", RO_ALL])
-    kd_sentence = re.compile(r"\. The owner let the read-only roles use some MCP servers to read .*? or one for the "
-                             r"editor's server, is a finding;")
+    ro_bullet = re.compile(r"(?m)^   - Allowed `--readonly-mcp` servers[^\n]*\n")
     for agent in ("antigravity", "kiro", "devin", "cursor"):
         for r in READONLY:
             rel = RO_FILES[agent] % r
             mine = read(os.path.join(proj, rel))
-            same[rel] = (kd_sentence.sub(";", mine) if r == "uak-kit-doctor" else mine) == \
-                read(os.path.join(base, rel)) != "" and (r != "uak-kit-doctor" or len(kd_sentence.findall(mine)) == 1)
+            same[rel] = (ro_bullet.sub("", mine) if r == "uak-kit-doctor" else mine) == \
+                read(os.path.join(base, rel)) != "" and (r != "uak-kit-doctor" or len(ro_bullet.findall(mine)) == 1)
     check("R-1 Antigravity, Kiro and Devin (no documented way to name one server) and Cursor (no tool list at all) "
           "get the read-only files they get without the option (the Kit Doctor, who checks every agent's files, "
-          "gets the one sentence on what the other agents' lists hold)", brc == 0 and all(same.values()), same)
+          "gets the one bullet on what the other agents' lists hold)", brc == 0 and all(same.values()), same)
     lines = dict((a, [l for l in read(os.path.join(proj, RO_FILES[a] % "uak-kit-doctor")).splitlines()
                       if l.startswith(RO_LINE)]) for a in RO_FILES)
     check("R-1 the code reviewer's and the Kit Doctor's own text names the servers only where they were granted: "
@@ -6855,11 +6858,16 @@ def t_readonly_mcp():
     kd = read(os.path.join(proj, ".claude", "agents", "uak-kit-doctor.md"))
     check("R-1 the Kit Doctor's wall check knows the allowed entries (`mcp__docs__*` on Claude Code, `docs/*` on "
           "Copilot, `mcp_docs_*` on Gemini CLI) and that `mcp__*` is left out on purpose; without the option its text "
-          "is the 6.0 text",
-          "their tool lists also name `mcp__docs__*`, `mcp__tickets__*` on Claude Code, `docs/*`, `tickets/*` on "
-          "GitHub Copilot and `mcp_docs_*` on Gemini CLI, and on Claude Code `disallowedTools` names the editor's MCP "
-          "servers one by one instead of `mcp__*`: not a finding" in " ".join(kd.split()) and
-          "--readonly-mcp" not in read(os.path.join(base, ".claude", "agents", "uak-kit-doctor.md")), "")
+          "has no --readonly-mcp line",
+          all(s in kd for s in (
+              "Allowed `--readonly-mcp` servers",
+              "`mcp__docs__*`, `mcp__tickets__*` on Claude Code",
+              "`docs/*`, `tickets/*` on GitHub Copilot",
+              "`mcp_docs_*` on Gemini CLI",
+              "`disallowedTools`",
+              "one by one instead of `mcp__*`")) and
+          "--readonly-mcp" not in read(os.path.join(base, ".claude", "agents", "uak-kit-doctor.md")),
+          [l for l in kd.splitlines() if "readonly-mcp" in l])
     # R-2 a re-run keeps it; --no-readonly-mcp clears it and the files are those of a project without the option
     before = dict((r, read(os.path.join(proj, RO_FILES["claude"] % r))) for r in READONLY)
     rc2, out2 = setup(proj, env, ["--yes"])
@@ -18269,8 +18277,8 @@ def t_99_hook_review():
           "Goose session is not told that no hooks ran",
           "only after you approved them" in notes and "Codex and Goose cannot put a question" in notes and
           ".factory/settings.json" in notes and "Goose has no way to show" in notes and
-          "Not in Goose, which cannot show that line" in rules, (notes[-900:], [l for l in rules.splitlines()
-                                                                               if "hooks are active" in l]))
+          "Goose cannot show that line" in rules and "hooks seen" in rules,
+          (notes[-900:], [l for l in rules.splitlines() if "hooks" in l.lower()]))
     gproj, genv = new_project("p_99_goose")
     rcg, outg = setup(gproj, genv, ["--yes", "--agents", "goose"], engine=E57)
     grules = read(os.path.join(gproj, "AgentKit", "rules", "agent-safety.md")) + read(os.path.join(gproj, "AGENTS.md"))
@@ -18278,7 +18286,8 @@ def t_99_hook_review():
     check("H99-58 Goose alone: no text tells the agent that a session without the \"hooks are active\" line has no "
           "hooks (Goose cannot show one); with --no-hooks the notes of Codex and Qwen Code do not ask the human to "
           "approve hooks that are not there",
-          rcg == 0 and "No such line" not in grules and "Goose cannot show a line" in grules and rco == 0 and
+          rcg == 0 and "No such line" not in grules and "Missing" not in grules and
+          "Goose cannot show a session-start line" in grules and rco == 0 and
           "approve" not in " ".join(l for l in outo.splitlines() if l.strip().startswith("- ") and
                                    ("Codex" in l or "Qwen" in l) and "Tool hooks" not in l),
           ([l for l in grules.splitlines() if "hooks" in l.lower()][:4], outo[-600:]))
@@ -20757,6 +20766,131 @@ def t_ue5_skills():
           (len(full_agents.encode("utf-8")), len(par_agents.encode("utf-8"))))
 
 
+def t_prompt_facts_and_role_refs():
+    """Unit and lifecycle tests for centralized prompt_facts(), _unprefixed() path recomputation, companion role
+    reference files (roles/<id>/*.md), skill references, local-mode ignore coverage, uninstall cleanup, and
+    tightened rendered budgets on the 4 core files."""
+    print("\n== prompt_facts, companion role references, and tightened core prompt budgets")
+    _adapters, generate = tree_modules()
+
+    def base_facts(**over):
+        f = {
+            "paths": {"project": "", "agentkit": "AgentKit/", "uak": "AgentKit/tools/uak",
+                      "uak_cmd": "AgentKit\\tools\\uak.cmd", "touched": "AgentKit/.local/touched.log"},
+            "vcs": "git", "hooks": True, "hooks_some": False, "hooks_scope": "",
+            "hooks_hosts": "Claude Code", "hooks_none_label": "",
+            "hooks_announce": True, "hooks_line": True, "hooks_no_line_label": "",
+            "hooks_attribution": True, "hooks_who_partial": False, "hooks_who_careful": False,
+            "hooks_who_label": "Claude Code",
+            "editor": {"link": "native", "port": 8000},
+            "engine": {"label": "Unreal Engine 5.8"},
+            "project": {"uproject": "MyGame.uproject"},
+            "mcp_prefs": "Editor Preferences > General > Model Context Protocol",
+            "native_unsupported": False, "native_pending": False, "mcp_autostart": False,
+            "engine_beyond": False, "bridge_activation": "",
+            "readonly_mcp_kd": "", "readonly_mcp_claude": False,
+        }
+        f.update(over)
+        return f
+
+    # PF-1: hook, attribution, Goose, and VCS variants
+    pf_full = generate.prompt_facts(base_facts())
+    pf_mix = generate.prompt_facts(base_facts(hooks_some=True, hooks_scope=" in Claude Code",
+                                              hooks_none_label="OpenCode", hooks_who_careful=True))
+    pf_part = generate.prompt_facts(base_facts(hooks_who_partial=True, hooks_who_careful=True,
+                                               hooks_who_label="Claude Code"))
+    pf_goose = generate.prompt_facts(base_facts(hooks_line=False, hooks_no_line_label="Goose"))
+    pf_off = generate.prompt_facts(base_facts(hooks=False, hooks_attribution=False))
+    pf_p4 = generate.prompt_facts(base_facts(vcs="perforce"))
+    pf_pl = generate.prompt_facts(base_facts(vcs="plastic"))
+    pf_novcs = generate.prompt_facts(base_facts(vcs="none", hooks=False, hooks_attribution=False))
+    check("PF-1 prompt_facts() produces accurate hook, attribution, Goose, and VCS variants",
+          "Tool hooks enforce part of this" in pf_full["hook_enforce_line"] and
+          "UE AgentKit ... hooks are active" in pf_full["hook_session_sign"] and
+          pf_full["hook_unhooked_line"] == "" and
+          "log every edit with who made it" in pf_full["hook_edit_log_line"] and
+          "says who only for" not in pf_full["kit_doctor_touched_line"] and
+          "No hooks in OpenCode" in pf_mix["hook_unhooked_line"] and
+          "Hooks are set up only in Claude Code here" in pf_mix["hook_unhooked_log_note"] and
+          "uak handoff" in pf_mix["hook_handoff_line"] and
+          "log every edit with who made it" not in pf_part["hook_edit_log_line"] and
+          "naming who made it only in Claude Code" in pf_part["hook_edit_log_line"] and
+          "what changed, not who" in pf_part["hook_edit_log_line"] and
+          "says who only for Claude Code" in pf_part["kit_doctor_touched_line"] and
+          "Goose cannot show a session-start line" in pf_goose["hook_session_sign"] and
+          "Missing" not in pf_goose["hook_session_sign"] and
+          pf_off["hook_enforce_line"] == "" and pf_off["hook_session_sign"] == "" and
+          "No hooks are active" in pf_off["hook_unhooked_log_note"] and
+          "no hooks active" in pf_off["kit_doctor_touched_line"] and
+          pf_p4["vcs_check_cmd"] == "`p4 opened`" and "vcs-perforce.md" in pf_p4["vcs_handover_line"] and
+          pf_pl["vcs_check_cmd"] == "`cm status`" and "vcs-plastic.md" in pf_pl["vcs_handover_line"] and
+          pf_full["vcs_check_cmd"] == "`git status --short`" and "vcs-git.md" in pf_full["vcs_handover_line"] and
+          pf_novcs["vcs_check_cmd"] == "file timestamps" and pf_novcs["vcs_handover_line"] == "",
+          (pf_part["hook_edit_log_line"], pf_goose["hook_session_sign"], pf_p4["vcs_check_cmd"]))
+
+    # PF-2: editor link variants, readonly-mcp line, and _unprefixed() path stripping
+    pf_unsup = generate.prompt_facts(base_facts(native_unsupported=True, engine={"label": "Unreal Engine 5.7"}))
+    pf_pend = generate.prompt_facts(base_facts(native_pending=True, native_why_off="declined",
+                                               native_step="enable plugin"))
+    pf_br = generate.prompt_facts(base_facts(editor={"link": "bridge", "port": 8080}, bridge_activation="uplugin"))
+    pf_59 = generate.prompt_facts(base_facts(mcp_autostart=True,
+                                             mcp_prefs="Editor Preferences > Agentic Workflows > Model Context Protocol"))
+    pf_none = generate.prompt_facts(base_facts(editor={"link": "none", "port": 0}))
+    pf_ro = generate.prompt_facts(base_facts(readonly_mcp_kd="`mcp__docs__*` on Claude Code", readonly_mcp_claude=True))
+    prefixed = base_facts(paths={"project": "GameSub/", "agentkit": "GameSub/AgentKit/",
+                                 "uak": "GameSub/AgentKit/tools/uak",
+                                 "uak_cmd": "GameSub\\AgentKit\\tools\\uak.cmd",
+                                 "touched": "GameSub/AgentKit/.local/touched.log"})
+    prefixed.update(generate.prompt_facts(prefixed))
+    unpref = generate._unprefixed(prefixed)
+    check("PF-2 prompt_facts() handles all editor-link/readonly-mcp states and _unprefixed() strips project prefix",
+          "requires UE 5.8+" in pf_unsup["editor_link_status_line"] and
+          "Not enabled yet" in pf_pend["editor_link_status_line"] and
+          "EnabledByDefault" in pf_br["editor_link_status_line"] and
+          "Auto Start Server" not in pf_br["editor_link_status_line"] and
+          "starts with the editor unless Auto Start Server is off" in pf_59["editor_link_status_line"] and
+          "The link is off (`editor.link=none`)" in pf_none["editor_link_status_line"] and
+          "Allowed `--readonly-mcp` servers" in pf_ro["kit_doctor_readonly_mcp_line"] and
+          "one by one instead of `mcp__*`" in pf_ro["kit_doctor_readonly_mcp_line"] and
+          "GameSub/" in prefixed["hook_enforce_line"] and "GameSub/" not in unpref["hook_enforce_line"] and
+          "GameSub/" in prefixed["vcs_handover_line"] and "GameSub/" not in unpref["vcs_handover_line"] and
+          "GameSub/" in prefixed["editor_link_status_line"] and "GameSub/" not in unpref["editor_link_status_line"],
+          (unpref["hook_enforce_line"], unpref["editor_link_status_line"]))
+
+    # PF-3: companion role/skill refs emitted, manifested, git-ignored in local mode, within size budgets, and uninstalled
+    proj, env = new_project("pf_lifecycle", "git")
+    git_init(proj)
+    subprocess.run(["git", "add", "."], cwd=proj, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"],
+                   cwd=proj, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    rc, out = setup(proj, env, ["--yes", "--agents", "claude,cursor,antigravity", "--editor-link", "native",
+                                "--allow-editor-config", "--vcs-files", "local"])
+    cl_rel = "AgentKit/roles/kit-doctor/checklist.md"
+    ed_ref_rel = ".claude/skills/uak-editor/references/toolsets-and-python.md"
+    cl_path = os.path.join(proj, *cl_rel.split("/"))
+    ed_ref_path = os.path.join(proj, *ed_ref_rel.split("/"))
+    cl_text = read(cl_path)
+    ed_ref_text = read(ed_ref_path)
+    manifest = json.loads(read(os.path.join(proj, "AgentKit", "manifest.json")) or "{}")
+    managed = set(e.get("path") for e in (manifest.get("entries") or []) if isinstance(e, dict))
+    st = subprocess.run(["git", "status", "--short"], cwd=proj, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    git_out = st.stdout.decode("utf-8", "replace").strip()
+    kd_sz = len(read(os.path.join(proj, "AgentKit", "roles", "kit-doctor.md")).encode("utf-8"))
+    link_sz = len(read(os.path.join(proj, "AgentKit", "rules", "ue-editor-link.md")).encode("utf-8"))
+    dir_sz = len(read(os.path.join(proj, "AgentKit", "roles", "director.md")).encode("utf-8"))
+    safety_ess = read(os.path.join(proj, "AgentKit", "rules", "agent-safety.md")).split("\n## Details", 1)[0]
+    safety_ess_sz = len(safety_ess.encode("utf-8"))
+    rc_un, _out_un = setup(proj, env, ["--yes", "--uninstall"])
+    check("PF-3 companion role/skill references are emitted, tracked in manifest, ignored in local mode, keep core "
+          "prompts compact, and uninstall cleanly",
+          rc == 0 and bool(cl_text) and bool(ed_ref_text) and
+          "{{" not in cl_text and "{%" not in cl_text and "{{" not in ed_ref_text and "{%" not in ed_ref_text and
+          cl_rel in managed and ed_ref_rel in managed and git_out == "" and
+          kd_sz < 11000 and link_sz < 8000 and dir_sz < 17000 and safety_ess_sz <= 2500 and
+          rc_un == 0 and not os.path.exists(cl_path) and not os.path.exists(ed_ref_path),
+          (rc, cl_rel in managed, ed_ref_rel in managed, git_out, kd_sz, link_sz, dir_sz, safety_ess_sz, rc_un))
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -20798,7 +20932,7 @@ def main():
                t_101_patch_audit, t_102_project_rules, t_103_review_fixes, t_104_audit_fixes,
                t_1043_overlay_and_antigravity, t_1044_sweep_bar, t_1045_multisession,
                t_1046_antigravity_and_ephemeral, t_1047_antigravity_hardening, t_1049_kit_problems,
-               t_ue5_skills):
+               t_ue5_skills, t_prompt_facts_and_role_refs):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

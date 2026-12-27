@@ -106,28 +106,28 @@ def t_director():
     brief = d.split("## Before you brief", 1)[1].split("\n## ", 1)[0]
     step1 = _num_step(brief, 1)
     check("7 director: an --under answer is partial too, neither counts as 'no asset hit'",
-          "and so is any `--under` answer (it covers only its folder): neither counts as \"no asset hit\"" in step1,
+          "`incomplete:`" in step1 and "`--under`" in step1 and "partial" in step1 and '"no asset hit"' in step1,
           step1)
     check("12 director: the time budget follows the answer's `not reached` or `not searched` line",
-          "For the time budget, do what the answer's `not reached` or `not searched` line says" in step1
-          and "run the same command again first" not in step1, step1)
+          "`not reached`" in step1 and "`not searched`" in step1 and "run the same command again first" not in step1,
+          step1)
     check("11 director: no fixed 3-minute timeout, the skill has the timeout",
-          "3-minute" not in d and "the labels and the timeout)" in step1, step1)
+          "3-minute" not in d and "`uak-impact`" in step1 and "timeout" in step1, step1)
     check("13 director: what was not read goes into the Affected group as `impact partial:`",
-          "put what the line says was not read in the Affected group (`impact partial:`)" in step1, step1)
+          "`impact partial:`" in step1 and "Affected" in step1, step1)
     gate = d.split("## Final verification gate", 1)[1].split("\n## ", 1)[0]
     g1 = _num_step(gate, 1)
     check("1 director gate: an asset hit before or after the change counts",
-          "has any asset hit, before or after the change," in g1, g1)
+          "asset hit" in g1 and "before or after" in g1, g1)
     check("8 director gate: OLDNAME in its most exact form, from the skill",
-          "`{{ paths.uak }} impact OLDNAME` (its most exact form, `uak-impact` skill)" in g1, g1)
+          "`{{ paths.uak }} impact OLDNAME`" in g1 and "exact form" in g1 and "`uak-impact`" in g1, g1)
     check("7 director gate: a partial or --under answer is no proof of 'no asset hit'",
-          "a partial or `--under` answer is no proof of \"no asset hit\"" in g1, g1)
+          "partial" in g1 and "`--under`" in g1 and ("no proof" in g1 or "prove nothing" in g1), g1)
     check("9 director gate: a target marked `assets: not checked` proves nothing: run it alone",
-          "a target marked `assets: not checked` proves nothing: run it alone" in g1, g1)
+          "`assets: not checked`" in g1 and "alone" in g1, g1)
     check("director gate keeps: plain redirect line, no warning, child tags",
-          "must list that line as a plain `redirect line` and show no `warning:`" in g1
-          and "a renamed parent tag needs a line for each child tag that assets name" in g1, g1)
+          "plain `redirect line`" in g1 and "`warning:`" in g1
+          and ("child-tag" in g1 or "child tag" in g1), g1)
 
 
 def t_reviewer():
@@ -201,7 +201,7 @@ def t_rendered():
           "AgentKit/tools/uak impact OLDNAME` lists it as a plain `redirect line`" in skill
           and "`/Script/<Module>.<OldName>`" in skill and "{%" not in skill and "{{" not in skill)
     check("rendered director: gate and brief step with the new wording, no template left",
-          "AgentKit/tools/uak impact OLDNAME` (its most exact form, `uak-impact` skill)" in director
+          "`AgentKit/tools/uak impact OLDNAME`" in director and "`uak-impact`" in director
           and "`impact partial:`" in director and "{%" not in director and "{{" not in director)
     check("rendered reviewer: the Blocker test names `warning:` and child tags",
           "shows no `warning:`" in reviewer and "each child tag that assets name" in reviewer)

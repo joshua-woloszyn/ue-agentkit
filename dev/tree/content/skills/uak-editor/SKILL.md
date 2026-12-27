@@ -118,4 +118,6 @@ print("after:", asset.get_editor_property("damage"), "saved:", saved)
 | No `Plugins/AgentKitBridge` | The editor change was declined at setup: re-run setup and allow it |
 {% endif %}
 
+See `references/toolsets-and-python.md` for the full toolset catalog, safe Python snippets, and Blueprint/Perforce traps.
+
 Report back: what you queried or changed (asset paths, before/after values), whether it was saved, and anything left for the human to do in the editor.
