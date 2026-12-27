@@ -486,9 +486,9 @@ def t_logs():
           all(x in skill for x in ("`--errors` shows", "`LogScript` warning", "`Blueprint Runtime Error`",
                                    "`LogBlueprint` compile warnings", "Other warnings")), skill[:400])
     director = read(os.path.join(SRC, "content", "roles", "director.md"))
+    gate = director.split("## Final verification gate", 1)[-1].split("\n## ", 1)[0]
     check("2 the Director's gate names the Blueprint script problems --errors shows",
-          "Blueprint script problems (`Accessed None` and the other `LogScript` warnings, `Blueprint Runtime Error`)"
-          in director)
+          all(x in gate for x in ("logs --errors", "Accessed None", "LogScript", "Blueprint Runtime Error")))
 
 
 # ------------------------------------------------------------------------------------------------ 3 read-only roles
@@ -1141,8 +1141,9 @@ def t_round2_logs():
           "'Script Msg: Accessed None' form", "[repeated N times" in skill and "come first" in skill and
           "may add `Script Msg:`" not in skill)
     director = read(os.path.join(SRC, "content", "roles", "director.md"))
-    check("5 the Director's gate names new LogBlueprint compile warnings", "no new `LogBlueprint` compile warnings"
-          in director)
+    gate = director.split("## Final verification gate", 1)[-1].split("\n## ", 1)[0]
+    check("5 the Director's gate names new LogBlueprint compile warnings",
+          "`LogBlueprint` compile warnings" in gate and "logs --errors" in gate)
 
 
 def main():

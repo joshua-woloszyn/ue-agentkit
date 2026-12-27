@@ -1,7 +1,7 @@
 ---
 id: reporting
 title: "Reporting to the owner (chat format and the report)"
-description: "Always on. How the lead agent writes to the owner: brief and plain, one decision at a time; a finished editing task gets its report attached in the owner's overlay window, never in the chat; a plan gets its planned report there; specialists hand back every file they touched."
+description: "Always on. Lead-agent chat format and overlay reports: brief plain replies, one decision at a time, task/plan reports attached via uak report (never in chat), and complete specialist file hand-backs."
 placement: root
 always: true
 applies_to: ["**"]
@@ -49,7 +49,8 @@ applies_to: ["**"]
 
 ### Keeping it true
 {% if hooks %}
-- The ground truth is the hook-written log that `{{ paths.uak }} report --facts` shows: the tool hooks{{ hooks_scope }} append every file edit and version-control command to `{{ paths.touched }}`, grouped by file with {% if hooks_attribution %}{% if hooks_who_careful %}who did it where the host tells them ({% if hooks_who_label %}{{ hooks_who_label }}{% else %}Claude Code and GitHub Copilot{% endif %}){% if hooks_who_partial %}; for the other agents the log says what changed, not who{% endif %}{% else %}who did it{% endif %}, {% endif %}when and what. It shows only this task, the entries since `{{ paths.uak }} start`. Compare it with the version-control state ({% if perforce %}`p4 opened`{% elif plastic %}`cm status`{% elif git %}`git status`{% else %}file timestamps, since no version control was detected{% endif %}) and with each specialist's hand-back.{% if !hooks_attribution %} This host does not tell the hooks which agent made an edit, so the log says what changed, not who.{% endif %}
+- The ground truth is the hook-written log that `{{ paths.uak }} report --facts` shows: the tool hooks{{ hooks_scope }} append every file edit and version-control command to `{{ paths.touched }}`, grouped by file with {% if hooks_attribution %}{% if hooks_who_careful %}who did it where the host tells them ({% if hooks_who_label %}{{ hooks_who_label }}{% else %}Claude Code and GitHub Copilot{% endif %}){% if hooks_who_partial %}; for the other agents the log says what changed, not who{% endif %}{% else %}who did it{% endif %}, {% endif %}when and what.
+- It shows only this task (entries since `{{ paths.uak }} start`). Compare it with VCS state ({% if perforce %}`p4 opened`{% elif plastic %}`cm status`{% elif git %}`git status`{% else %}file timestamps, since no version control was detected{% endif %}) and each specialist's hand-back.{% if !hooks_attribution %} This host does not tell the hooks which agent made an edit, so the log says what changed, not who.{% endif %}
 {% if hooks_some %}
 - Hooks are set up only in {{ hooks_hosts }} here. What was done in another agent ({{ hooks_none_label }}) is not in that log: for it, compare each hand-back with the version-control state and file timestamps, and say in the report that the log does not cover it.
 {% endif %}

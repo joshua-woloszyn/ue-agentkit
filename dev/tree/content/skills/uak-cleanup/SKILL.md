@@ -10,7 +10,7 @@ The Director runs this, in the main session. Only the main session can ask the h
 Commands below use the POSIX launcher; cmd/PowerShell users run `{{ paths.uak_cmd }}` with the same arguments.
 
 ## 1. Look first
-Run `{{ paths.uak }} tidy --json`. It changes nothing. Each group has a `key`, a `title`, how many `files`, their `bytes`, the oldest (`oldest_days`), what it found (`findings`), how it is cleaned (`how`) and who does it (`who`: `housekeeper`, `uak` for a kit command, `human`).
+Run `{{ paths.uak }} tidy --json`. It changes nothing. Each group has a `key`, a `title`, how many `files`, their `bytes`, the oldest (`oldest_days`), what it found (`findings` — checking fixed targets: notes ≤ 16 KB / 250 lines and zero repeats, `MEMORY.md` index ≤ 12 KB / 200 lines, topic memory files ≤ 14 KB / 250 lines, scratch ≤ 14 days / 25 MB, open hand-off items ≤ 15, zero `.agentkit-new` leftovers), how it is cleaned (`how`) and who does it (`who`: `housekeeper`, `uak` for a kit command, `human`).
 
 If every group is empty and has no findings, tell the human there is nothing to clean and stop.
 

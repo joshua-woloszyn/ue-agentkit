@@ -65,7 +65,12 @@ FEATURES = OrderedDict([
     ("ui", "UI (UMG, CommonUI, MVVM)"), ("tech_art", "Tech art (materials, Niagara, animation, rendering)"),
     ("world", "World building (World Partition, PCG, levels, audio)"), ("enhanced_input", "Enhanced Input"),
     ("commonui", "CommonUI"), ("mass", "Mass Entity"), ("pcg", "PCG"), ("niagara", "Niagara"),
-    ("metasounds", "MetaSounds"), ("statetree", "StateTree"), ("xr", "XR / VR"), ("mobile", "Mobile"),
+    ("metasounds", "MetaSounds"), ("statetree", "StateTree"),
+    ("animation", "Animation (AnimBP, Motion Matching, Control Rig)"),
+    ("game_features", "Game Features & Modular Gameplay"),
+    ("localization", "Localization & String Tables"),
+    ("sequencer", "Sequencer & Movie Render Graph"),
+    ("xr", "XR / VR"), ("mobile", "Mobile"),
 ])
 
 
@@ -619,6 +624,13 @@ def build_facts(det, answers, agents_meta=None):
     # other Unreal projects below a workspace that is this project's own folder (a plugin at its repository's root, a
     # host project under it): the root AGENTS.md then states whom it is for (see AGENTS.root.md)
     facts["other_projects_below"] = bool(prefix == "" and detect.projects_below(det, ws))
+
+    # Centralized dynamic prose facts (computed once by generate.prompt_facts() before rendering)
+    for key in ("hook_enforce_line", "hook_session_sign", "hook_unhooked_line", "hook_edit_log_line",
+                "hook_unhooked_log_note", "hook_handoff_line", "vcs_check_cmd", "vcs_diff_cmd",
+                "vcs_handover_line", "editor_link_status_line", "kit_doctor_readonly_mcp_line",
+                "kit_doctor_touched_line"):
+        facts[key] = ""
 
     # Filled by roster.select()
     facts["roles"] = []

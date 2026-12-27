@@ -23,9 +23,13 @@ Commands below use the POSIX launcher; cmd/PowerShell users run `{{ paths.uak_cm
 {{ paths.uak }} logs --crash                     # each new crash: reason and callstack; then marks them seen
 {{ paths.uak }} logs --name <NAME> --tail 300    # a specific log, e.g. a server or client
 ```
-`--errors` shows the lines with `Error:` or `Fatal`, ensures, assertions and compiler errors, plus the Blueprint problems Unreal logs as warnings: every `LogScript` warning (`Accessed None`, `Script Msg:` lines such as divide by zero or an array index out of range), `Blueprint Runtime Error` lines and `LogBlueprint` compile warnings, each with the indented lines under it (the script call stack). Other warnings (`LogTemp`, `LogNet`, ...) and `Print String` output are not shown: read them with `--tail`. A message that repeats (an `Accessed None` in Tick comes every frame) is shown once, where it last came, with `[repeated N times, last at TIME]`. Errors, ensures and assertions come first: when there are more than `--tail` lines (200 by default), the older Blueprint warnings are left out before any error, and a line says how many lines were left out and the `--tail` that shows them all.
+- `--errors` shows lines with `Error:` or `Fatal`, ensures, assertions and compiler errors, plus the Blueprint problems Unreal logs as warnings: every `LogScript` warning (`Accessed None`, `Script Msg:` lines such as divide by zero or an array index out of range), `Blueprint Runtime Error` lines and `LogBlueprint` compile warnings, each with the indented lines under it (the script call stack).
+- Other warnings (`LogTemp`, `LogNet`, ...) and `Print String` output are not shown by `--errors`: read them with `--tail`. A message that repeats (an `Accessed None` in Tick comes every frame) is shown once, where it last came, with `[repeated N times, last at TIME]`.
+- Errors, ensures and assertions come first: when there are more than `--tail` lines (200 by default), the older Blueprint warnings are left out before any error, and a line says how many lines were left out and the `--tail` that shows them all.
 
-Every crash nobody has looked at yet is listed, with its first error line, by `{{ paths.uak }} start`, `{{ paths.uak }} info` and `{{ paths.uak }} doctor`{% if hooks, hooks_line %}, and when a session starts on hosts whose hooks can show session-start text{% if hooks_no_line_label %} (not {{ hooks_no_line_label }}){% endif %}{% endif %}, until someone runs `{{ paths.uak }} logs --crash`. That shows each new crash (a crash report folder, or the fatal line in the editor log when the editor died without a report) and then marks them seen. Read them before anything else and tell the Director or the human. Ensure reports are not announced as crashes; hang and abnormal-shutdown reports are labelled as such. Headless runs (`uak test`, `uak py --headless`) keep their crashes and logs in `{{ paths.agentkit }}.local/headless/Saved/`; `uak logs` reads both places.
+- Every crash nobody has looked at yet is listed, with its first error line, by `{{ paths.uak }} start`, `{{ paths.uak }} info` and `{{ paths.uak }} doctor`{% if hooks, hooks_line %}, and when a session starts on hosts whose hooks can show session-start text{% if hooks_no_line_label %} (not {{ hooks_no_line_label }}){% endif %}{% endif %}, until someone runs `{{ paths.uak }} logs --crash`.
+  - That shows each new crash (a crash report folder, or the fatal line in the editor log when the editor died without a report) and then marks them seen. Read them before anything else and tell the Director or the human.
+- Ensure reports are not announced as crashes; hang and abnormal-shutdown reports are labelled as such. Headless runs (`uak test`, `uak py --headless`) keep their crashes and logs in `{{ paths.agentkit }}.local/headless/Saved/`; `uak logs` reads both places.
 {% if bridge %}
 Live editor: MCP tool `ue_log_tail` (`lines`, `errors_only`) on `unreal-mcp`; `errors_only` shows the same lines as `--errors`, with `lines` (100 by default) in place of `--tail`.
 {% endif %}
@@ -91,7 +95,12 @@ LogMyGame=Verbose
 {% endif %}
 Turn it back down when done; Verbose and VeryVerbose logging cost time.
 
-## 6. Triage flow
+## 6. Visual Logger and Gameplay Debugger (spatial, AI and movement bugs)
+When text logs alone cannot show positions, sightlines, nav paths, or AI/GAS state frame by frame:
+- **Visual Logger (`vislog`):** open with console command `vislog` (or Tools > Debug > Visual Logger) to record timeline snapshots to `.bvlog` files.{% if cpp %} Emit entries from C++ with `#include "VisualLogger/VisualLogger.h"`: `UE_VLOG(this, LogMyGame, Verbose, TEXT("..."))`, `UE_VLOG_LOCATION(...)`, `UE_VLOG_SEGMENT(...)`, and `UE_VLOG_BOX(...)` (compiled out in Shipping; always gate expensive debug geometry with `#if ENABLE_VISUAL_LOG`).{% endif %}
+- **Gameplay Debugger (`'`):** press `'` (apostrophe) in PIE or run console `EnableGDT` to inspect live runtime state on the actor under the crosshair. Toggle categories with number keys (`NavMesh`, `BehaviorTree`, `StateTree`, `Perception`, `EQS`, `Abilities`, `Network`, `Input`).{% if cpp %} Add project-specific overlays by subclassing `FGameplayDebuggerCategory` inside `#if WITH_GAMEPLAY_DEBUGGER`.{% endif %}
+
+## 7. Triage flow
 1. Did the process die? `{{ paths.uak }} logs --crash`. Otherwise `{{ paths.uak }} logs --errors`.
 2. Take the FIRST error or ensure by time; later ones often follow from it.
 3. Map it to code (file:line in the message or the first project frame), reproduce, fix, re-run, and confirm the line is gone.

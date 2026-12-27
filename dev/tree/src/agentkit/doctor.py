@@ -85,6 +85,35 @@ def check_outputs(workspace, entries, report):
     if agy_always_bytes > 80000:
         report.warn("Always-on rules total %d bytes (~%d tokens): Antigravity demotes rules past its 20,000-token "
                     "aggregate rules budget to path pointers" % (agy_always_bytes, agy_always_bytes // 4))
+    # Codex 32 KiB root-to-folder AGENTS.md chain check (deepest files get silently cut first)
+    agents_mds = {}
+    for e in entries:
+        p = e["path"]
+        if re.search(r"(^|/)AGENTS\.md$", p):
+            full = os.path.join(workspace, *p.split("/"))
+            if os.path.isfile(full):
+                agents_mds[p] = os.path.getsize(full)
+    for p, leaf_b in sorted(agents_mds.items()):
+        if "/" not in p:
+            continue
+        parts = p.split("/")[:-1]
+        chain = ["AGENTS.md"] if "AGENTS.md" in agents_mds else []
+        for i in range(1, len(parts) + 1):
+            cand = "/".join(parts[:i]) + "/AGENTS.md"
+            if cand in agents_mds:
+                chain.append(cand)
+        total = sum(agents_mds[c] for c in chain)
+        if total > 32 * 1024:
+            report.warn("AGENTS.md chain (%s) totals %d bytes: Codex truncates past 32 KiB"
+                        % (" -> ".join(chain), total))
+    # Conflicting legacy root rule files (Zed reads only the first instruction file it finds)
+    for legacy in (".rules", ".cursorrules", ".windsurfrules", ".clinerules", ".goosehints"):
+        lpath = os.path.join(workspace, legacy)
+        if os.path.isfile(lpath):
+            ltxt = util.read_text(lpath, "") or ""
+            if "AGENTS.md" not in ltxt:
+                report.warn("Legacy root file %s sits beside AGENTS.md without pointing to it "
+                            "(Zed and some tools read only the first rule file they find)" % legacy)
     tomls = set(e["path"] for e in entries if e["path"].endswith(".toml"))
     for path in sorted(tomls):
         text = util.read_text(os.path.join(workspace, *path.split("/")))

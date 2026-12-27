@@ -476,6 +476,9 @@ Every change must keep these. Breaking one is at least a severity 4, most are a 
   make a major bump, unless the owner asks for exactly that. Never ship with a failing test.
 
 ## Rules for the content
+- Every role, rule, skill, reference, instruction, hook, and config file follows the fixed ruleset in
+  `AGENT_FILE_STANDARDS.md` (size caps on rendered output, frontmatter schemas, split markers, wall-of-text guards,
+  all-21-agent host compatibility, privacy placeholders), enforced automatically by `tools/lint_agent_files.py`.
 - A rule file has frontmatter (`id`, `title`, `description` starting with when to read it, `placement`,
   `applies_to`, `requires`, `always`, `all_roles`), an `## Essentials` section of short bullets, then
   `<!-- details -->` and `## Details`. Keep always-on essentials short.
@@ -574,6 +577,10 @@ failure. One that is set to a path that does not exist is a `FAIL`, and nothing 
 - `validate_content.py`: renders every role, rule and skill in strict mode (unknown template names fail) for four
   project types, plus the first one again with the agents opened one folder above the project, and checks the root
   `AGENTS.md` budget.
+- `lint_agent_files.py`: checks source templates and rendered outputs across all 21 built-in agents against the fixed
+  standards in `AGENT_FILE_STANDARDS.md` (rendered size/length caps, Codex 32 KiB chain, Antigravity 24 KB / 80 KB
+  caps, per-host hook schemas and timeout units, strict JSON vs JSONC/TOML/YAML, frontmatter/split markers, orphan
+  references, privacy placeholders; `--audit` prints a 5-to-1 report, `--strict` fails on warnings too).
 - `integration_test.sh BUNDLE`: end to end: runs a built setup file on fake projects (Claude, Codex, Cursor, Gemini,
   Copilot; bridge and native editor link; git, Perforce, plugin projects; upgrades from 5.1, 5.2, 5.4; local files)
   and checks the files, hooks, uak commands and version strings. The three checks that need "the editor is open but
@@ -955,7 +962,7 @@ questions waiting for the owner, what is not tested, and ideas not done. Replace
 the history.
 
 ## Current state
-- **Work:** finished: 10.50 is released (`UE_AgentKit_v10.50`). The public repository is
+- **Work:** finished: 10.51 is released (`UE_AgentKit_v10.51`). The public repository is
   https://github.com/joshua-woloszyn/ue-agentkit (no dash at the end since 10.4): its `AGENTS.md` holds the
   authoritative standing maintainer rules, its `releases/` folder holds the published version (`latest.json` says
   which), and its `dev/` folder holds this tree (`dev/tree/`), the tools and fixtures (`dev/tools/`) and the docs.
@@ -963,29 +970,24 @@ the history.
   (two decimal places, or more when the owner asks) on push/ship/publish. Use Branch + PR with squash merge (one clean
   commit per release), the owner's GitHub no-reply email, no AI attribution lines, and placeholder names (`devuser`,
   `DevPC`, `Dev_Main`).
-- **Version:** 10.50 (after 10.49; the next one is 10.51). Only bump `+0.01` with two decimal places on push / ship /
-  publish (`10.41` -> `10.42` -> ... -> `10.49` -> `10.50` -> `10.51`; `11.00` -> `11.01`). Larger minor bumps
+- **Version:** 10.51 (after 10.50; the next one is 10.52). Only bump `+0.01` with two decimal places on push / ship /
+  publish (`10.41` -> `10.42` -> ... -> `10.50` -> `10.51` -> `10.52`; `11.00` -> `11.01`). Larger minor bumps
   require `--owner-approved-bump`, and major bumps (`X.00`) are always the owner's decision
   (`BUNDLE_FLAGS=--owner-approved-major`) with no breaking change to project updates. The kit's version is its own
   number, not an engine version: `CHECKED_ENGINE` is still 5.8.
-- **What changed in 10.50:**
-  - **3-way overlay launch mode (`cli.py`, `uak.py`, `overlay.py`, `app.py`, `test_60.py` `H1050-1`, `test_90_app.py` `P1050-1..4`):**
-    - Adds **Open normally** / **Open minimized** / **Never open by itself** (`auto_open`: `true` / `"minimized"` / `false`) for agent auto-launches only; never force-minimizes an open window or hijacks a visible Home/tab page; manual opens always restore and switch to Full view; calls `button.round()` before Win32 frameless start-minimize and applies deferred `_pending_max` on restore transition.
-  - **Codex CLI 0.179+ / GPT-6.3 Astra support, safety walls & Persistent Mode (`adapters.py`, `writer.py`, `generate.py`, `doctor.py`, `uak.py`, `overlay.py`, `app.py`, `test_60.py` `H99-3`, `H1050-2..7`):**
-    - Quote-free PowerShell `commandWindows` walk-up (`.ProviderPath`, `&`, curly-quote escaping in `_ps_single`), span-deduped `writer.hook_runs()`/`text_hook_lines()`, widened `PostToolUse` matcher (`Bash|exec_command|code_mode_exec|apply_patch|mcp__.*`), `Interrupt` (`timeout: 3`, placed after `UserPromptSubmit` for clean 10.49 upgrades, fast handoff without `ACTIVITY_FORCE_BYTES` rotation), async overlay-only `PermissionRequest` (30s dedup, `overlay_on`, `async_wait` resurrection guard), read-only `features = { request_permissions_tool = false }` (with `re.fullmatch` in `_toml_value`), multi-agent v2 (`spawn_agent`/`resume_agent`/`close_agent`/`send_input`/`wait_agent`/`collaboration*`) walls and `format`-isolated case-insensitive `claude_pending`, `code_mode_exec`/empty `exec_command`/PowerShell `.NET` fail-closed walls, `.codex/config.toml` and symlink-safe `CODEX_HOME` guards, `tomllib`-backed `codex_hooks_off()` (`allow_managed_hooks_only = true` latch) and `check_codex_trust()` (`//?/UNC/`, root `/`, most-specific ancestor rule), and 2-hour Persistent Mode (`QUIET_AFTER_PERSISTENT`) with >20m silent sessions capped below live waiting tabs.
-  - Earlier maintainer handoff notes (releases 6.1 through 10.3) are archived in `dev/HISTORY.md`; 10.41–10.49 details are in `dev/CHANGELOG.md`.
-- **Fixed:**
-  - [5] `code_mode_exec` and empty Codex `exec_command` bypassed shell and read-only walls - `uak.py` - joins list commands, extracts `cmd`/`code`/`script`/`source`, denies `code_mode_exec` and empty Codex shell calls for read-only/Housekeeper, and asks for empty Director calls (`test_60.py` `H1050-6`).
-  - [4] Codex Windows `commandWindows` broke from subfolders and under PowerShell parsing - `adapters.py`, `writer.py`, `generate.py` - quote-free PowerShell walk-up with `.ProviderPath`, curly-quote escaping, span-deduped `hook_runs()`, and removed stale subfolder note (`test_60.py` `H99-3`, `H1050-2`).
-  - [4] Codex multi-agent v2 tools and `exec_command`/`code_mode_exec` lacked hook walls and `PostToolUse` tracking - `adapters.py`, `uak.py` - nesting/role/spoof walls, `spawn_agents` gating, `format`-isolated case-insensitive `claude_pending`, PowerShell detection, and widened `PostToolUse` matcher (`test_60.py` `H1050-3`, `H1050-4`, `H1050-6`).
-  - [4] `codex_hooks_off()` misparsed TOML / allowed project override of `allow_managed_hooks_only`, and `outside_guarded()` missed symlinked `CODEX_HOME`/`CLAUDE_CONFIG_DIR` - `uak.py` - `tomllib` plus hardened fallback, latch, accurate `codex_hooks` wording, `.codex/config.toml` in `HOOK_CONFIG_FILES`, and `realpath` check (`test_60.py` `H1050-6`).
-  - [4] `check_codex_trust()` missed `CODEX_HOME`, `//?/UNC/`, inline tables, escapes, root `/`, untrusted children, and called nonexistent `util.IS_MAC` - `doctor.py` - `tomllib` plus hardened fallback, clean normalization, `sys.platform == "darwin"`, and longest-match precedence (`test_60.py` `H1050-6`).
-  - [4] Late async `PermissionRequest` could resurrect stopped/approved sessions as `"wait"` and unmatched tools never cleared `"wait"` - `overlay.py`, `uak.py`, `adapters.py` - `_last_after`, `async_wait` guard, 30s dedup, `overlay_on`, and widened `PostToolUse` (`test_60.py` `H1050-4`, `H1050-7`).
-  - [3] `Interrupt`/`SessionEnd` 3s cap risk, >20m silent Codex focus stealing, and `--minimized` start/restore/Home-hijack edge cases - `uak.py`, `overlay.py`, `app.py` - skip force-rotate on `stop`/`idle`, `fast=True` handoff writes, cap >20m silent sessions below waiting tabs, `button.round()` before start-minimize, `_pending_max` on restore transition, and tightened `select_only` (`test_60.py` `H1050-7`, `test_90_app.py` `P1050-1..4`).
+- **What changed in 10.51:**
+  - **25 new UE5 operational skills & feature auto-detection (`content/skills/`, `detect.py`, `profile.py`, `generate.py`, `AGENTS.root.md`, `test_60.py` `t_ue5_skills`):**
+    - Adds 25 UE5 skills (plus companion `references/`) covering Priorities 5–2 plus Gameplay Cameras and Sequencer/MRG, auto-detects `animation`, `game_features`, `localization`, and `sequencer`, adds live-editor crash guards (`uak-editor`) and Visual Logger / Gameplay Debugger guidance (`uak-logs`), and adds `skills_short` root `AGENTS.md` compaction so all 43 game skills fit cleanly within `ROOT_BUDGET`.
+  - **Agent File Standards, automated linter & runtime size checks (`dev/AGENT_FILE_STANDARDS.md`, `dev/tools/lint_agent_files.py`, `run_tests.sh`, `uak.py`, `doctor.py`):**
+    - Documents standards for roles, rules, skills, references, instructions, configs, hooks, and memory across all 21 agents, adds `lint_agent_files.py` (`--strict`, `--audit`, registered in `run_tests.sh`), adds runtime size/budget checks in `uak doctor`/`uak tidy`/`setup --doctor`, and cleans up bloat across existing skills/roles/rules.
+  - **Centralized `prompt_facts()`, split core prompts & semantic contract tests (`generate.py`, `profile.py`, `roster.py`, `content/roles/`, `content/rules/`, `test_60.py` `t_prompt_facts_and_role_refs`):**
+    - Centralizes repeated dynamic hook, attribution, Goose, VCS, editor-link, and Kit Doctor lines in `generate.prompt_facts()` (recomputed in `_unprefixed()`), adds companion role reference files (`content/roles/<id>/*.md`), moves lookup tables into `roles/kit-doctor/checklist.md` and `skills/uak-editor/references/toolsets-and-python.md`, cuts rendered sizes of `director.md`, `kit-doctor.md`, `ue-editor-link.md`, and `agent-safety.md` by 41–74%, and converts brittle verbatim-prose test assertions in `test_60.py`, `test_hooks58.py`, `test54_r3tx.py`, `test54_r2a.py`, and `test54_w4.py` to semantic contracts.
+  - Earlier maintainer handoff notes (releases 6.1 through 10.3) are archived in `dev/HISTORY.md`; 10.41–10.50 details are in `dev/CHANGELOG.md`.
+- **Fixed:** none known (feature, standards, and architecture release; no shipped-release bugs closed from `OPEN_BUGS.md`).
 - **Open bugs:** kept in their own file, `OPEN_BUGS.md` next to this one (in the tree:
   `tree/content/kit/OPEN_BUGS.md`), as a severity list. A bug that is fixed moves from there to "Fixed" above.
 - **Questions for the owner:** none open (the 6.0 report answers are archived in `dev/HISTORY.md`).
-- **Not tested:** full 22-suite `run_tests.sh` pass ran and passed via `package.sh` for 10.50. Still untested are everything under "Known limits": real Windows 10/11 PC (installer, desktop app, frameless main/Plan/File Inspect windows, live mouse drag-and-dock / border resize / Home drag-to-reorder visually on Windows DPI scaling, taskbar preview/button, `PassThrough`, `Get-CimInstance`, `uak.cmd`, PowerShell hooks including Codex `commandWindows`, real Git Bash + Perforce), real macOS, real Perforce server, real Unreal Editor (4.26–5.9, `AgentKitGraph` C++ compilation, Unreal Assistant panel), and real Antigravity, Claude Code, Codex CLI 0.179+ / GPT-6.3 Astra, Qwen Code, Factory Droid, and Goose sessions (tested with stand-ins and Xvfb on Linux; per-release details in `dev/HISTORY.md`).
+- **Not tested:** full 23-suite `run_tests.sh` pass (including `lint_agent_files`) ran and passed via `package.sh` for 10.51. Still untested are everything under "Known limits": real Windows 10/11 PC (installer, desktop app, frameless main/Plan/File Inspect windows, live mouse drag-and-dock / border resize / Home drag-to-reorder visually on Windows DPI scaling, taskbar preview/button, `PassThrough`, `Get-CimInstance`, `uak.cmd`, PowerShell hooks including Codex `commandWindows`, real Git Bash + Perforce), real macOS, real Perforce server, real Unreal Editor (4.26–5.9, `AgentKitGraph` C++ compilation, Unreal Assistant panel), and real Antigravity, Claude Code, Codex CLI 0.179+ / GPT-6.3 Astra, Qwen Code, Factory Droid, and Goose sessions (tested with stand-ins and Xvfb on Linux; per-release details in `dev/HISTORY.md`).
 - **Ideas not done:** try the tests on a Mac, in WSL and in Git Bash; a check that every Python file in the tree
   compiles on the oldest supported Python (3.8); one shared hook line that both `sh` and cmd.exe can run for
   Antigravity, and one for Gemini CLI that bash and PowerShell can both run (each needs a Windows PC to try);

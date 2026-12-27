@@ -715,6 +715,12 @@ FEATURE_SIGNALS = OrderedDict([
     ("world", {"plugins": ["PCG", "Water", "Landmass"], "deps": []}),
     ("niagara", {"plugins": [], "deps": ["Niagara"]}),
     ("metasounds", {"plugins": ["Metasound"], "deps": ["MetasoundEngine"]}),
+    ("animation", {"plugins": ["PoseSearch", "ControlRig", "IKRig", "Chooser", "MotionWarping"],
+                   "deps": ["AnimGraphRuntime", "ControlRig", "PoseSearch", "MotionWarping"]}),
+    ("game_features", {"plugins": ["GameFeatures", "ModularGameplay"], "deps": ["GameFeatures", "ModularGameplay"]}),
+    ("sequencer", {"plugins": ["MovieRenderPipeline", "MoviePipelineMaskRenderPass", "MovieRenderPipelineCore"],
+                   "deps": ["LevelSequence", "MovieScene", "MovieSceneTracks", "MovieRenderPipelineCore",
+                            "MovieRenderPipelineRenderPasses", "MovieRenderPipelineSettings"]}),
     ("xr", {"plugins": ["OpenXR", "OculusXR", "SteamVR"], "deps": ["HeadMountedDisplay", "OpenXRHMD"]}),
 ])
 
@@ -726,6 +732,13 @@ def guess_features(project, code):
     for feat, sig in FEATURE_SIGNALS.items():
         if plugins & set(sig["plugins"]) or deps & set(sig["deps"]):
             feats.append(feat)
+    if "game_features" not in feats and os.path.isdir(os.path.join(project.dir, "Plugins", "GameFeatures")):
+        feats.append("game_features")
+    if "localization" not in feats and os.path.isdir(os.path.join(project.dir, "Content", "Localization")):
+        feats.append("localization")
+    if "sequencer" not in feats and any(
+            os.path.isdir(os.path.join(project.dir, "Content", d)) for d in ("Cinematics", "Sequences")):
+        feats.append("sequencer")
     if project.kind == "game" and "ui" not in feats:
         feats.append("ui")        # nearly every game has UI; the wizard can untick it
     platforms_dir = os.path.join(project.dir, "Config")

@@ -10,6 +10,11 @@ description: "Use when the human asks to build, fill, refresh or rebuild the imp
 2. Its answer is the line that starts with `impact map` (lines that start with `uak impact --fill:` are progress). While the answer ends with `Run the same command again to continue.`, run it again: each run goes on where the last one stopped.
 3. Tell the human the answer in one or two sentences, with what any further line (busy, cloud-only, not a package, folders not listed) says to do.
 
+## Options & safety
 - `--rebuild` reads every package again: only when the human asks to start over. A rebuild cut short is continued without `--rebuild`, as its line says.
 - `--under /Game/Folder` fills one folder only.
 - It can run with the editor open. It starts no editor and changes no project file; it writes only the map (never edit or delete that file).
+
+## Verification
+- Confirm the final `impact map` line no longer ends with `Run the same command again to continue.`
+- Report total packages cached plus any skipped/cloud-only or folder warnings to the human.
