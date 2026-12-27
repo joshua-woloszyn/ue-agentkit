@@ -93,7 +93,7 @@ except ImportError:  # pragma: no cover
     def _html_unescape(s):
         return s
 
-UAK_VERSION = "10.49"
+UAK_VERSION = "10.50"
 # The newest Unreal Engine this kit was checked against (the same value as CHECKED_ENGINE in setup's
 # agentkit/__init__.py). On a newer engine everything still runs, but what the kit says about the editor link (how its
 # MCP server starts, tool names, Python) describes this version: `uak doctor` and setup say so.
@@ -6159,9 +6159,9 @@ def _doctor_kit(checks, p):
                "Install Git for Windows (it brings sh), then check that a session's first lines say the hooks are "
                "active (Goose shows no such line: `uak doctor`, line `hooks seen`).")
     if IS_WINDOWS and any(f.startswith("codex ") for f in found):
-        _check(checks, "codex hooks", "info", "Codex on Windows runs the hook line from the folder it is started "
-                                             "in: start it in the folder that holds AgentKit/ (started in a "
-                                             "subfolder it has no hooks)")
+        _check(checks, "codex hooks", "info", "Codex hooks on Windows run via PowerShell and walk up to find "
+                                             "AgentKit/tools/uak.cmd (approve new or changed hooks in /hooks or "
+                                             "Desktop Settings > Hooks)")
     if p.uproject:
         found_crashes = shown_crashes(new_crashes(p, ensure_crash_baseline(p)))
         if found_crashes:
@@ -8310,12 +8310,12 @@ def touched_summary(project, entries, session=None, since=None):
 # ---------------------------------------------------------------------------
 # hooks
 # ---------------------------------------------------------------------------
-HOOK_EVENTS = ("pre-tool", "post-tool", "session-start", "stop", "subagent-start", "subagent-stop", "session-end",
-               "pre-compact", "activity", "prompt", "reply")
+HOOK_EVENTS = ("pre-tool", "post-tool", "session-start", "stop", "interrupt", "subagent-start", "subagent-stop",
+               "session-end", "pre-compact", "activity", "prompt", "reply")
 # 7.7, the overlay in agents other than Claude Code: "prompt" is the human's request (Cursor beforeSubmitPrompt, Copilot
 # userPromptSubmitted, Gemini CLI BeforeAgent: each sends it as `prompt`), "reply" the agent's final text of a turn
 # (Cursor afterAgentResponse: `text`). Gemini CLI's AfterAgent is a "stop" whose final text is `prompt_response`.
-HANDOFF_EVENTS = ("stop", "session-end", "pre-compact")      # they only (re)write AgentKit/.local/handoff.md
+HANDOFF_EVENTS = ("stop", "interrupt", "session-end", "pre-compact")      # they only (re)write AgentKit/.local/handoff.md
 # subagent lifecycle payloads: Claude SubagentStart/Stop {agent_id, agent_type}; Cursor subagentStart/Stop
 # {subagent_type, task, ...}; Copilot subagentStart {agentName, agentDisplayName}, subagentStop {agentId, agentType,
 # agentName}. Gemini CLI has no subagent hook event.
@@ -9874,7 +9874,7 @@ HOOK_AGENTS = {
     # spawned sub-agent. The answer is Claude's hookSpecificOutput, but only "deny" counts: Codex reads
     # permissionDecision "ask" and "allow" as unsupported and lets the call go on, so there is no native ask.
     "codex": {
-        "tools": {"Bash": "shell", "apply_patch": "edit"},
+        "tools": {"Bash": "shell", "exec_command": "shell", "code_mode_exec": "shell", "apply_patch": "edit"},
         "tool_key": "tool_name", "input_key": "tool_input", "response_key": "tool_response",
         "path_keys": ("file_path", "path"), "command_key": "command",
         "subagent_keys": ("agent_id",), "who_keys": ("agent_type", "agent_id"), "role_key": "agent_type",
@@ -10098,7 +10098,23 @@ class HookCall(object):
                     self.kind = "mcp"
         self.command = ""
         if self.kind == "shell":
-            self.command = str(self.input.get(spec["command_key"]) or self.payload.get(spec["command_key"]) or "")
+            def _cmd_text(raw):
+                if isinstance(raw, list):
+                    return " ".join(str(x) for x in raw if x is not None)
+                return str(raw) if raw is not None else ""
+            raw_cmd = self.input.get(spec["command_key"])
+            if raw_cmd in (None, "", []):
+                raw_cmd = self.payload.get(spec["command_key"])
+            self.command = _cmd_text(raw_cmd)
+            if not self.command and agent == "codex":
+                for key in ("cmd", "code", "script", "source"):
+                    alt = self.input.get(key)
+                    if alt in (None, "", []):
+                        alt = self.payload.get(key)
+                    txt = _cmd_text(alt)
+                    if txt:
+                        self.command = txt
+                        break
         # Antigravity: text typed into a running task (manage_task with Action send_input, or legacy
         # send_command_input) is read like a command
         if agent == "antigravity" and self.tool == "send_command_input":
@@ -10205,8 +10221,8 @@ class HookCall(object):
         self.shell_patch_verbs = {}
         # the AgentKit role making the call, where the host names it (Claude: agent_type "uak-code-reviewer")
         role = self.payload.get(spec.get("role_key") or "")
-        self.role = role.strip() if isinstance(role, str) and re.match(r"^uak-[a-z0-9][a-z0-9-]*$", role.strip()) \
-            else ""
+        role_low = role.strip().lower() if isinstance(role, str) else ""
+        self.role = role_low if re.match(r"^uak-[a-z0-9][a-z0-9-]*$", role_low) else ""
         self.subagent = any(self.payload.get(k) for k in spec["subagent_keys"])
         self.knows_subagent = bool(spec["subagent_keys"])
         self.conversation_id = str(self.payload.get("conversationId") or "").strip()
@@ -10451,6 +10467,12 @@ _ORCHESTRATION_TOOLS = frozenset((
     "list_skills", "lookup_skill", "lookup_skills", "get_skill_resources",
     "agent", "task", "sendmessage", "generate_image", "manage_task", "update_steps", "update_focus",
     "ask_question", "notify_user",
+    "spawn_agent", "collaborationspawn_agent", "collaboration_spawn_agent",
+    "send_input", "collaborationsend_input", "collaboration_send_input",
+    "close_agent", "collaborationclose_agent", "collaboration_close_agent",
+    "resume_agent", "collaborationresume_agent", "collaboration_resume_agent",
+    "wait_agent", "collaborationwait_agent", "collaboration_wait_agent",
+    "update_plan", "request_user_input",
 ))
 
 
@@ -11649,7 +11671,8 @@ def readonly_shell_verdict(command, powershell=False, cwd=None, context=None, _d
 HOOK_CONFIG_FILES = (".claude/settings.json", ".claude/settings.local.json", ".cursor/hooks.json",
                      ".gemini/settings.json", ".github/hooks/uak-agentkit.json", ".agents/hooks.json",
                      # 9.9: the files the four newer agents read their hooks (and the switches for them) from
-                     ".codex/hooks.json", ".qwen/settings.json", ".factory/hooks.json", ".factory/settings.json",
+                     ".codex/hooks.json", ".codex/config.toml", ".qwen/settings.json", ".factory/hooks.json",
+                     ".factory/settings.json",
                      ".config/goose/settings.json", ".agents/plugins/ue-agentkit/hooks/hooks.json",
                      ".agents/plugins/ue-agentkit/plugin.json")
 
@@ -12218,12 +12241,15 @@ def outside_guarded(full):
             return "a file every new shell or git command reads at its start"
         if parts[-1].lower().endswith("profile.ps1"):
             return "a PowerShell profile, which every new PowerShell runs at its start"
-    other = os.environ.get("CLAUDE_CONFIG_DIR") or ""
-    if other and os.path.isabs(other):
-        other = os.path.normcase(os.path.realpath(other)).rstrip(os.sep)
-        if norm == other or norm.startswith(other + os.sep):
-            return ("in an agent program's own settings (its hooks, permissions and MCP servers are there, and a "
-                    "change can switch AgentKit's hooks off)")
+    norm_real = os.path.normcase(os.path.realpath(full)).rstrip(os.sep)
+    for env_key in ("CLAUDE_CONFIG_DIR", "CODEX_HOME"):
+        raw = (os.environ.get(env_key) or "").strip()
+        if raw and os.path.isabs(raw):
+            for other in (os.path.normcase(os.path.normpath(raw)).rstrip(os.sep),
+                          os.path.normcase(os.path.realpath(raw)).rstrip(os.sep)):
+                if any(cand == other or cand.startswith(other + os.sep) for cand in (norm, norm_real)):
+                    return ("in an agent program's own settings (its hooks, permissions and MCP servers are there, "
+                            "and a change can switch AgentKit's hooks off)")
     if os.sep == "/" and (norm.startswith("/etc/") or norm.startswith("/private/etc/")):
         return "a system file under /etc"
     return ""
@@ -12784,6 +12810,17 @@ _PATTERN_OPTION_RX = _rx(r"^--?(?:exclude|include|ignore|glob|filter|name|iname|
                          r"regex|iregex|not|prune|g|x|pattern|regexp)(?:-[a-z-]+)?$", re.I)
 _EXCLUDE_OPTION_RX = _rx(r"^--?(?:exclude|ignore|not|prune|x)(?:-[a-z-]+)?$", re.I)
 _SCRIPT_WORD_RX = _rx(r"[\\/]|\.(?:py|pyw|sh|bash|cmd|bat|ps1|js|mjs|cjs|rb|pl)$", re.I)
+
+
+def _is_powershell_call(call):
+    if call.tool.lower() == "powershell":
+        return True
+    if call.agent == "codex":
+        cmd = call.command or ""
+        if IS_WINDOWS or _PS_WRITE_METHOD_RX.search(_unquoted(cmd)) or \
+                re.search(r"(?:^|[;&|]\s*)(?:pwsh|powershell)(?:\.exe)?\b", cmd, re.I):
+            return True
+    return False
 
 
 class HookPolicy(object):
@@ -14608,6 +14645,13 @@ class HookPolicy(object):
                               "allowed for them"))
         if call.kind != "shell":
             return "allow", ""
+        if call.agent == "codex" and call.tool.lower() == "code_mode_exec":
+            return "deny", ("%s cannot run code_mode_exec (arbitrary code execution cannot be verified read-only).%s"
+                            % (who, tail))
+        if call.agent == "codex" and not (call.command or "").strip():
+            return "deny", ("%s: this %s call has no readable command text, so the hook cannot verify it is "
+                            "read-only.%s" % (who, call.tool, tail))
+        is_ps = _is_powershell_call(call)
         cwd = call.cwd if call.cwd and os.path.isdir(call.cwd) else self.p.dir
         targets = _ps_slashes(call, shell_write_targets(call.command, cwd))
         if targets:
@@ -14626,18 +14670,16 @@ class HookPolicy(object):
             return "deny", "%s: this command changes files or AgentKit's records.%s" % (who, tail)
         # 6.2: setup writes files, whatever its options (a run that writes nothing, such as --dry-run, passes)
         if any(setup_run_words(words) for t in [call.command] + nested_commands(call.command)
-               for words in line_commands(t, call.tool.lower() == "powershell")):
+               for words in line_commands(t, is_ps)):
             return "deny", "%s: this command runs AgentKit setup, which writes files.%s" % (who, tail)
-        changes_mcp = mcp_config_command([call.command] + nested_commands(call.command),
-                                         call.tool.lower() == "powershell")
+        changes_mcp = mcp_config_command([call.command] + nested_commands(call.command), is_ps)
         if changes_mcp:
             return "deny", "%s: this command does %s.%s" % (who, changes_mcp, tail)
         if encoded_powershell(call.command):
             return "ask", ("%s and this command runs an encoded PowerShell command, which the hook cannot read: the "
                            "human decides." % who)
         seen = {}
-        decision, why = readonly_shell_verdict(call.command, powershell=call.tool.lower() == "powershell", cwd=cwd,
-                                               context=seen)
+        decision, why = readonly_shell_verdict(call.command, powershell=is_ps, cwd=cwd, context=seen)
         if decision is None and seen.get("python"):
             # 7.1 (the owner's request): every command of the line is on the read-only list and its Python only
             # reads, so the agent program is told to run it without asking the human (Claude Code would ask about
@@ -14687,7 +14729,7 @@ class HookPolicy(object):
         """False for a call that plainly only reads (a read-only shell line, an editor call that only reads)."""
         try:
             if call.kind == "shell":
-                return readonly_shell_verdict(call.command or "", call.tool.lower() == "powershell",
+                return readonly_shell_verdict(call.command or "", _is_powershell_call(call),
                                               call.cwd)[0] is not None or bool(shell_write_targets(call.command or ""))
             if call.kind == "editor" or (call.mcp_server and self.is_editor_call(call)):
                 return self.editor_call_effect(call)[0] not in ("read", "gate")
@@ -14744,9 +14786,11 @@ class HookPolicy(object):
                            self.on("role-limits")) else ""
         is_child = bool(call.subagent)
 
-        if low in ("send_message", "sendmessage"):
+        if low in ("send_message", "sendmessage",
+                   "send_input", "collaborationsend_input", "collaboration_send_input"):
             if is_child or ro or hk:
-                rec = str(inp.get("Recipient") or inp.get("recipient") or inp.get("to") or "").strip()
+                rec = str(inp.get("Recipient") or inp.get("recipient") or inp.get("to") or
+                          inp.get("target") or inp.get("id") or inp.get("agent_id") or "").strip()
                 rec_tail = rec.rsplit("/", 1)[-1] if "/" in rec else rec
                 allowed_parents = set()
                 for pid in (call.root_conversation_id, getattr(call, "parent_id", "")):
@@ -14761,6 +14805,13 @@ class HookPolicy(object):
                     return "deny", ("%s may only report back to the Director, not message other specialists or "
                                     "subagents (`%s`). Return your findings to the Director instead (agent-safety)."
                                     % (who, rec or "unknown recipient"))
+            return None
+
+        if low in ("close_agent", "collaborationclose_agent", "collaboration_close_agent"):
+            if is_child or ro or hk:
+                who = ro or hk or call.who or "this subagent"
+                return "deny", ("%s cannot stop or close subagents (%s): only the Director manages subagents "
+                                "(agent-safety)." % (who, call.tool))
             return None
 
         if low == "manage_subagents":
@@ -14890,13 +14941,20 @@ class HookPolicy(object):
             best = self._strongest(decisions)
             return best if best[0] else None
 
-        if low in ("agent", "task"):
+        if low in ("agent", "task",
+                   "spawn_agent", "collaborationspawn_agent", "collaboration_spawn_agent",
+                   "resume_agent", "collaborationresume_agent", "collaboration_resume_agent"):
             if is_child or ro or hk:
                 who = ro or hk or call.who or "this subagent"
                 return "deny", ("%s cannot spawn other agents (%s): only the Director delegates work. Report back to "
                                 "the Director instead (agent-safety)." % (who, call.tool))
-            tname = str(inp.get("subagent_type") or inp.get("agent_type") or "").strip()
-            resume_id = _norm_actor_id(inp.get("resume") or inp.get("agent_id") or "")
+            is_codex_resume = low in ("resume_agent", "collaborationresume_agent", "collaboration_resume_agent")
+            tname = "" if is_codex_resume else str(inp.get("agent_type") or inp.get("subagent_type") or "").strip()
+            if is_codex_resume:
+                resume_id = _norm_actor_id(inp.get("id") or inp.get("agent_id") or inp.get("target") or
+                                           inp.get("resume") or "")
+            else:
+                resume_id = _norm_actor_id(inp.get("resume") or inp.get("agent_id") or "")
             if resume_id:
                 rec = _find_child(_read_subagents(self.p), resume_id)
                 if rec:
@@ -14907,7 +14965,7 @@ class HookPolicy(object):
                 decisions.append(("ask", "%s asks for an isolated git worktree (isolation=worktree for %s): the human "
                                          "decides (agent-safety)." % (call.tool, tname or "subagent")))
             if not self.is_installed_specialist(tname):
-                shown = tname or str(inp.get("description") or "").strip()[:50] or "general helper"
+                shown = tname or str(inp.get("nickname") or inp.get("description") or "").strip()[:50] or "general helper"
                 if self.spawn_agents == "never":
                     decisions.append(("deny", "Spawning extra agents is set to Not allowed in this project: cannot "
                                               "start non-roster agent %s. Use an installed uak-* specialist or change "
@@ -14978,6 +15036,12 @@ class HookPolicy(object):
             return self._decide_other(call)
         if call.kind != "shell":
             return self._decide_other(call)
+        if call.agent == "codex" and call.tool.lower() == "code_mode_exec":
+            return "deny", ("%s cannot run code_mode_exec (arbitrary code execution cannot be verified).%s"
+                            % (role, tail))
+        if call.agent == "codex" and not (call.command or "").strip():
+            return "deny", ("%s: this %s call has no readable command text, so the hook cannot check it.%s"
+                            % (role, call.tool, tail))
         cwd = call.cwd if call.cwd and os.path.isdir(call.cwd) else self.p.dir
         if _CLEAR_LOG_RX.search(call.command) or _CLEAR_HISTORY_RX.search(call.command) or \
                 _HOUSEKEEPER_UAK_RX.search(call.command):
@@ -14993,7 +15057,7 @@ class HookPolicy(object):
             return "deny", "%s: this command deletes files it does not name (a search or a pipe). %s" % (role, named)
         if any(name == "recursive delete" and rx.search(call.command) for name, rx in VCS_ASK_RULES):
             return "deny", "%s: this command deletes a whole folder. %s" % (role, named)
-        powershell = call.tool.lower() == "powershell"
+        powershell = _is_powershell_call(call)
         deletes = 0
         for words in line_commands(call.command, powershell):
             verb = _plain_verb(words[0]).lower() if words else ""
@@ -15103,6 +15167,10 @@ class HookPolicy(object):
                 return best
             return "allow", ""
         if call.kind == "shell":
+            if call.agent == "codex" and not (call.command or "").strip() and unread_on:
+                return "ask", ("AgentKit's hook cannot read the command inside this %s call (no command/cmd/code "
+                               "text found), so it cannot check it against the project's rules: the human decides."
+                               % call.tool)
             cwd = call.cwd if call.cwd and os.path.isdir(call.cwd) else self.p.dir
             where = []
             targets = _ps_slashes(call, shell_write_targets(call.command, cwd, where=where))
@@ -15121,7 +15189,7 @@ class HookPolicy(object):
             glued = re.sub(r"(?<=\S)[\\`^]\r?\n(?=\S)", "", call.command)
             if glued != call.command:
                 texts += [glued] + nested_commands(glued)
-            powershell = call.tool.lower() == "powershell"
+            powershell = _is_powershell_call(call)
             commands = [words for t in texts for words in line_commands(t, powershell)]
             vcs = [name for name, rx in VCS_ASK_RULES if any(rx.search(t) for t in texts)] + \
                 [name for name in (vcs_ask_words(words) for words in commands) if name]
@@ -15276,6 +15344,143 @@ def goose_plugin_off(project):
     return ""
 
 
+def _strip_toml_comment(line):
+    quote = ""
+    esc = False
+    for i, ch in enumerate(line):
+        if quote:
+            if quote == '"' and esc:
+                esc = False
+            elif quote == '"' and ch == "\\":
+                esc = True
+            elif ch == quote:
+                quote = ""
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "#":
+            return line[:i].strip()
+    return line.strip()
+
+
+def _parse_toml_bool(val):
+    low = val.strip().lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    return None
+
+
+def _codex_flags_from_toml(text):
+    try:
+        import tomllib
+        doc = tomllib.loads(text)
+        managed = doc.get("allow_managed_hooks_only")
+        managed = managed if isinstance(managed, bool) else None
+        hooks_key, hooks_val = "hooks", None
+        feat = doc.get("features")
+        if isinstance(feat, dict):
+            if isinstance(feat.get("hooks"), bool):
+                hooks_key, hooks_val = "hooks", feat["hooks"]
+            elif isinstance(feat.get("codex_hooks"), bool):
+                hooks_key, hooks_val = "codex_hooks", feat["codex_hooks"]
+        return managed, hooks_key, hooks_val
+    except (ImportError, ValueError):
+        pass
+    section = ""
+    file_hooks, hooks_key, hooks_src_key = None, "hooks", None
+    file_managed = None
+    multi = ""
+    for raw in text.splitlines():
+        if multi:
+            if multi in raw:
+                idx = raw.find(multi) + 3
+                rest = raw[idx:]
+                multi = ""
+                if not rest.strip():
+                    continue
+                raw = rest
+            else:
+                continue
+        line = _strip_toml_comment(raw)
+        if not line:
+            continue
+        for delim in ('"""', "'''"):
+            if line.count(delim) % 2 == 1:
+                multi = delim
+                break
+        if multi:
+            continue
+        if line.startswith("["):
+            if re.match(r'^\[\s*(?:features|"features"|\'features\')\s*\]$', line, re.I):
+                section = "features"
+            else:
+                section = "_other"
+            continue
+        if "=" not in line:
+            continue
+        k, _sep, v = line.partition("=")
+        key = k.strip().strip("\"'").lower()
+        val = v.strip()
+        if section == "" and key == "allow_managed_hooks_only":
+            b = _parse_toml_bool(val)
+            if b is not None:
+                file_managed = b
+        elif section == "features" and key in ("hooks", "codex_hooks"):
+            b = _parse_toml_bool(val)
+            if b is not None:
+                if key == "hooks" or hooks_src_key != "hooks":
+                    file_hooks, hooks_key, hooks_src_key = b, key, key
+        elif section == "" and re.fullmatch(r'(?:features|"features"|\'features\')\s*\.\s*(?:hooks|"hooks"|\'hooks\'|codex_hooks|"codex_hooks"|\'codex_hooks\')', k.strip(), re.I):
+            sub_k = k.strip().split(".", 1)[1].strip().strip("\"'").lower()
+            b = _parse_toml_bool(val)
+            if b is not None:
+                if sub_k == "hooks" or hooks_src_key != "hooks":
+                    file_hooks, hooks_key, hooks_src_key = b, sub_k, sub_k
+        elif section == "" and key == "features" and val.startswith("{") and val.endswith("}"):
+            blanked = re.sub(r'"(?:[^"\\]|\\.)*"|\'[^\']*\'', '""', val[1:-1])
+            m_h = re.search(r"\bhooks\s*=\s*(true|false)\b", blanked, re.I)
+            m_c = re.search(r"\bcodex_hooks\s*=\s*(true|false)\b", blanked, re.I)
+            if m_h:
+                file_hooks, hooks_key, hooks_src_key = (m_h.group(1).lower() == "true"), "hooks", "hooks"
+            elif m_c and hooks_src_key != "hooks":
+                file_hooks, hooks_key, hooks_src_key = (m_c.group(1).lower() == "true"), "codex_hooks", "codex_hooks"
+    return file_managed, hooks_key, file_hooks
+
+
+def codex_hooks_off(project):
+    """10.50: '' or how Codex is configured to skip AgentKit's project hooks:
+    - [features] hooks = false (or deprecated alias codex_hooks = false)
+    - top-level allow_managed_hooks_only = true (skips project/user/plugin hooks; cannot be cleared by project config)
+    Checks user ($CODEX_HOME/config.toml or ~/.codex/config.toml), workspace .codex/config.toml, and project
+    .codex/config.toml (later files override earlier ones for [features] hooks)."""
+    home = (os.environ.get("CODEX_HOME") or "").strip() or os.path.join(os.path.expanduser("~"), ".codex")
+    ws = os.path.normpath(os.path.join(project.dir, str(cfg_get(project.config, "workspace") or ".")))
+    paths = [os.path.join(home, "config.toml"), os.path.join(ws, ".codex", "config.toml")]
+    proj_cfg = os.path.join(project.dir, ".codex", "config.toml")
+    if os.path.normcase(proj_cfg) != os.path.normcase(paths[-1]):
+        paths.append(proj_cfg)
+    hooks_val, hooks_key, hooks_src = None, "hooks", ""
+    managed_val, managed_src = None, ""
+    for path in paths:
+        if not os.path.isfile(path):
+            continue
+        try:
+            text = read_text(path)
+        except (OSError, IOError):
+            continue
+        file_managed, f_key, file_hooks = _codex_flags_from_toml(text)
+        if file_managed is True and managed_val is not True:
+            managed_val, managed_src = True, path
+        if file_hooks is not None:
+            hooks_val, hooks_key, hooks_src = file_hooks, f_key, path
+    if managed_val is True:
+        return '"allow_managed_hooks_only = true" in %s' % managed_src
+    if hooks_val is False:
+        return '"[features] %s = false" in %s' % (hooks_key, hooks_src)
+    return ""
+
+
 def hooks_switch_at(agent, docs):
     """The place in `docs` of the file whose setting switches the hooks off (hooks_switched_off), or -1. For Claude
     Code and Qwen Code that is the last file that has the key: the file to name to the owner, which is not always
@@ -15354,6 +15559,8 @@ def hook_host_states(project):
         at = hooks_switch_at(agent, docs) if off else -1
         if agent == "goose" and not off:
             off = goose_plugin_off(project)
+        if agent == "codex" and not off:
+            off = codex_hooks_off(project)
         if off and at >= 0:
             out.append((agent, "off", named[at], off))
             continue
@@ -15682,6 +15889,10 @@ def _resolve_ask(call, decision, reason):
     if call.kind == "shell":
         reason += (" This host cannot prompt the human from a hook, so ask them in chat; when they say yes, run the "
                    "command again with `%s ` in front of it (the hook records that override)." % HUMAN_OK_MARKER)
+    elif "Spawning extra agents" in reason:
+        reason += (" This host cannot prompt the human from a hook, so ask them in chat; use an installed uak-* "
+                   "specialist, or set \"Spawning extra agents\" to Always allow on the Project rules page of the "
+                   "UE AgentKit app (or run setup with --spawn-agents always).")
     else:
         # raising the autonomy level only helps where the reason is the autonomy level (.uproject, Config/ ini)
         reason += (" This host cannot prompt the human from a hook, so ask them in chat: they can make the change "
@@ -16865,7 +17076,7 @@ def append_activity(project, entry):
             size = os.path.getsize(path)
             if size > ACTIVITY_ROTATE_BYTES:
                 begins = _task_begins(path, entry)
-                if size > ACTIVITY_FORCE_BYTES or begins:
+                if (size > ACTIVITY_FORCE_BYTES and entry.get("kind") not in ("stop", "idle")) or begins:
                     carry = carry_lines(path, begins)       # 7.99: read before the move
                     rotate_activity(project, path)
         except (OSError, IOError, ValueError, TypeError, OverflowError, EOFError):
@@ -17317,7 +17528,8 @@ def describe_call(call, project):
         return ""
 
     if low in ("toolsearch", "readnotifications", "tasklist", "taskget", "taskoutput", "listmcpresources",
-               "list_resources", "list_skills", "list_triggers", "get_trigger"):
+               "list_resources", "list_skills", "list_triggers", "get_trigger",
+               "wait_agent", "collaborationwait_agent", "collaboration_wait_agent"):
         return None
     if low == "manage_subagents":
         action = str(inp.get("Action") or inp.get("action") or "").strip().lower()
@@ -17326,6 +17538,12 @@ def describe_call(call, project):
         return {"kind": "delegate",
                 "what": "Stopping subagents" if action == "kill_all" else "Stopping a subagent",
                 "detail": ""}
+    if low in ("close_agent", "collaborationclose_agent", "collaboration_close_agent"):
+        return {"kind": "delegate", "what": "Stopping a subagent",
+                "detail": _plain(text("id", "agent_id", "target"), 80)}
+    if low in ("resume_agent", "collaborationresume_agent", "collaboration_resume_agent"):
+        return {"kind": "delegate", "what": "Resuming a subagent",
+                "detail": _plain(text("id", "agent_id", "target"), 80)}
     if low == "manage_task" and call.kind != "shell":
         action = str(inp.get("Action") or inp.get("action") or "").strip().lower()
         if action in ("", "list", "status"):
@@ -17356,10 +17574,11 @@ def describe_call(call, project):
         name = str(inp.get("name") or inp.get("Name") or "").strip()
         return {"kind": "delegate", "what": "Defining helper %s" % (_short_subagent_label(name, "agent") or "agent"),
                 "detail": _plain(text("description", "Description"), 80)}
-    if low in ("send_message", "sendmessage"):
+    if low in ("send_message", "sendmessage",
+               "send_input", "collaborationsend_input", "collaboration_send_input"):
         return {"kind": "delegate",
                 "what": "Reporting back to the Director" if call.subagent else "Messaging a subagent",
-                "detail": _plain(text("Message", "message", "Recipient", "recipient"), 80)}
+                "detail": _plain(text("Message", "message", "Recipient", "recipient", "target", "id"), 80)}
     if low == "update_focus":
         focus = text("focus", "Focus")
         return {"kind": "think", "what": _plain(focus, 80), "detail": ""} if focus else None
@@ -17375,11 +17594,11 @@ def describe_call(call, project):
         return {"kind": "plan", "what": "Generating an image", "detail": _plain(text("ImageName", "Prompt"), 70)}
     if low == "read_resource":
         return {"kind": "read", "what": "Reading a resource", "detail": _plain(text("uri", "Uri", "name"), 70)}
-    if low in ("agent", "task"):
-        target = text("subagent_type", "agent_type")
+    if low in ("agent", "task", "spawn_agent", "collaborationspawn_agent", "collaboration_spawn_agent"):
+        target = text("agent_type", "subagent_type")
         what = ("Handing work to %s" % role_plain(target)) if target.lower().startswith("uak-") else \
             "Handing work to a helper"
-        return {"kind": "delegate", "what": what, "detail": _plain(text("description", "prompt"), 80),
+        return {"kind": "delegate", "what": what, "detail": _plain(text("nickname", "description", "message", "prompt"), 80),
                 "target": target if target.lower().startswith("uak-") else ""}
     if low in _TODO_TOOLS:
         step = ""
@@ -17821,7 +18040,7 @@ def clear_changes(project, cutoff, session=None, span=None):
     return freed
 
 
-def note_activity(project, call, decision="allow", reason=""):
+def note_activity(project, call, decision="allow", reason="", extra=None):
     """The activity line for one tool call the hook saw: the call in plain words, a question ("wait") when the hook
     asked, a stop ("blocked") when it refused. Best effort."""
     try:
@@ -17843,6 +18062,8 @@ def note_activity(project, call, decision="allow", reason=""):
                          detail=_plain(d["what"] + (": " + d["detail"] if d.get("detail") else ""), 110))
         else:
             entry.update(d)
+        if isinstance(extra, dict):
+            entry.update(extra)
         if d.get("kind") == "edit" and decision != "deny":
             # 9.8: what this edit changes, kept for the window under the same time as its line
             entry["ts"] = round(time.time(), 2)
@@ -17907,8 +18128,18 @@ def activity_event(project, call):
     if name == "UserPromptSubmit":
         prompt_line(project, call)
         return
-    if name == "PermissionRequest":
-        note_activity(project, call, "ask")
+    if name == "PermissionRequest" or (call.format == "codex" and not name):
+        try:
+            last = _last_log_line(activity_path(project), session=call.session or None)
+            if isinstance(last, dict) and last.get("session") == call.session:
+                age = time.time() - float(last.get("ts") or 0)
+                if last.get("kind") == "wait" and age < 30:
+                    return
+                if last.get("kind") in ("stop", "done", "idle", "after") and age < 5:
+                    return
+        except (TypeError, ValueError):
+            pass
+        note_activity(project, call, "ask", extra={"async_wait": True})
         return
     if name == "Notification":
         notice_line(project, call)
@@ -18899,18 +19130,29 @@ def note_rules_change(project, call, rules):
     return True
 
 
+def app_auto_open_mode():
+    """Return the app's auto-open mode from settings.json: 'on', 'minimized', or 'off'."""
+    doc = load_json_or(os.path.join(app_home(), "settings.json"), None)
+    val = doc.get("auto_open") if isinstance(doc, dict) else True
+    if val is False or (isinstance(val, str) and val.strip().lower() in ("off", "never", "false")):
+        return "off"
+    if isinstance(val, str) and val.strip().lower() == "minimized":
+        return "minimized"
+    return "on"
+
+
 def app_auto_open():
     """10.2: False when the owner switched "Open a project's overlay by itself" off in the app's menu (the app's
     settings.json, "auto_open": false; one switch for every project). Then a session's start opens no window and no
     tab; the owner opens the overlay from the app."""
-    doc = load_json_or(os.path.join(app_home(), "settings.json"), None)
-    return not (isinstance(doc, dict) and doc.get("auto_open") is False)
+    return app_auto_open_mode() != "off"
 
 
-def app_open(project, focus=True, auto=False, session=None):
+def app_open(project, focus=True, auto=False, session=None, minimized=False):
     """Ask the app for this project's overlay tab (focus: shown, and the window in front). Returns (True, "app")
     when the app has it or was started for it; (False, why) without the app. auto: the request comes from a
-    session's start, not from the owner (the app drops it when "open by itself" is off)."""
+    session's start, not from the owner (the app drops it when "open by itself" is off). minimized: ask the app to
+    open minimized when launching fresh without force-minimizing an already-open window."""
     cmd = app_command()
     if not cmd:
         return False, "no app"
@@ -18919,16 +19161,19 @@ def app_open(project, focus=True, auto=False, session=None):
     folder = os.path.join(app_home(), "requests")
     ensure_dir(folder)
     name = "%.6f-%d.json" % (time.time(), os.getpid())
-    req = {"open": project.dir, "focus": bool(focus)}
+    req = {"open": project.dir, "focus": bool(focus) and not bool(minimized)}
     if auto:
         req["auto"] = True
+    if minimized:
+        req["minimized"] = True
     sid = str(session or "").strip()
     if sid:
         req["session"] = sid
     _write_small(os.path.join(folder, name + ".tmp"), json.dumps(req))
     os.replace(os.path.join(folder, name + ".tmp"), os.path.join(folder, name))
     if not app_running():
-        spawn_detached(cmd + ["--open", project.dir], cwd=project.dir, quiet=True,
+        launch_cmd = cmd + ["--open", project.dir] + (["--minimized"] if minimized else [])
+        spawn_detached(launch_cmd, cwd=project.dir, quiet=True,
                        log_path=os.path.join(project.local_dir, "app.log"))
     return True, "app"
 
@@ -18964,12 +19209,12 @@ def has_screen():
                                                           os.environ.get("WAYLAND_DISPLAY"))
 
 
-def overlay_launch(project, fresh=False, extra=()):
+def overlay_launch(project, fresh=False, extra=(), auto=False, minimized=False):
     """Start the overlay window for this project, detached. Returns (started, why not). A second window for the
     same project closes itself at once (the lock file), so starting it again is harmless. 9.0: where the UE AgentKit
     app is, it opens the project's tab instead (app_open): (True, "app")."""
     if not extra:
-        opened, why = app_open(project)
+        opened, why = app_open(project, focus=not minimized, auto=auto, minimized=minimized)
         if opened:
             return True, why
     script = overlay_script()
@@ -18986,7 +19231,10 @@ def overlay_launch(project, fresh=False, extra=()):
     # console, the launcher's own Python and every console program started below it would open a console window.
     # It gets a console that has no window instead, which they all share.
     hidden = IS_WINDOWS and not os.path.basename(python).lower().startswith("pythonw")
-    spawn_detached([python, script, "--project", project.dir] + list(extra), cwd=project.dir, quiet=True,
+    args = list(extra)
+    if minimized and "--minimized" not in args:
+        args.append("--minimized")
+    spawn_detached([python, script, "--project", project.dir] + args, cwd=project.dir, quiet=True,
                    log_path=os.path.join(project.local_dir, "overlay.log"), hidden_console=hidden)
     return True, ""
 
@@ -19000,11 +19248,14 @@ def _auto_open_overlay_if_closed(project, call):
             return False
         if overlay_running(project):
             return False
-        if not app_auto_open():
+        mode = app_auto_open_mode()
+        if mode == "off":
             return False
+        minimized = (mode == "minimized")
         if app_command():
-            return bool(app_open(project, focus=True, auto=True, session=call.session or None)[0])
-        return bool(overlay_launch(project)[0])
+            return bool(app_open(project, focus=not minimized, auto=True, session=call.session or None,
+                                 minimized=minimized)[0])
+        return bool(overlay_launch(project, auto=True, minimized=minimized)[0])
     except Exception as exc:  # noqa: BLE001 - never block a chat message over opening the overlay
         hooks_log(project, "overlay not started on prompt: %s: %s" % (type(exc).__name__, exc))
         return False
@@ -19700,13 +19951,26 @@ def _record_antigravity_pending(project, call):
 
 
 def _record_claude_pending(project, call):
-    """Record a permitted Claude Agent/Task call so SubagentStart can attach its short description label."""
-    if call.format != "claude" or str(call.tool or "").lower() not in ("agent", "task"):
+    """Record a permitted Claude Agent/Task or Codex spawn_agent/resume_agent call so SubagentStart can attach its
+    short description label."""
+    low = str(call.tool or "").lower()
+    if call.format == "claude":
+        if low not in ("agent", "task"):
+            return
+    elif call.format == "codex":
+        if low not in ("spawn_agent", "collaborationspawn_agent", "collaboration_spawn_agent",
+                       "resume_agent", "collaborationresume_agent", "collaboration_resume_agent"):
+            return
+    else:
         return
     inp = call.input if isinstance(call.input, dict) else {}
-    who = str(inp.get("subagent_type") or inp.get("agent_type") or "").strip()
-    desc = str(inp.get("description") or "").strip()
-    resume_id = _norm_actor_id(inp.get("resume") or inp.get("agent_id") or "")
+    who = str(inp.get("agent_type") or inp.get("subagent_type") or "").strip()
+    desc = str(inp.get("nickname") or inp.get("description") or inp.get("message") or "").strip()
+    if low in ("resume_agent", "collaborationresume_agent", "collaboration_resume_agent"):
+        resume_id = _norm_actor_id(inp.get("id") or inp.get("agent_id") or inp.get("target") or
+                                   inp.get("resume") or "")
+    else:
+        resume_id = _norm_actor_id(inp.get("resume") or inp.get("agent_id") or "")
     label = _short_subagent_label(desc, "" if _is_installed_role(project, who) else who)
     now = round(time.time(), 2)
     def _mut(doc):
@@ -19715,11 +19979,15 @@ def _record_claude_pending(project, call):
             if isinstance(ch, dict):
                 ch["active"] = True
                 ch["ts"] = now
+                explicit_desc = str(inp.get("nickname") or inp.get("description") or "").strip()
+                if explicit_desc:
+                    ch["label"] = _short_subagent_label(explicit_desc, "")
                 return True, None
             if not who and not label:
                 return False, None
         entry = {
             "session": call.session,
+            "format": call.format,
             "who": who,
             "label": label,
             "ts": now,
@@ -20051,13 +20319,14 @@ def name_subagent(project, call):
                 now = round(time.time(), 2)
                 def _mut(doc):
                     existing = doc["children"].get(aid) if isinstance(doc["children"].get(aid), dict) else None
-                    pend = doc["claude_pending"] if call.format == "claude" else []
+                    pend = doc["claude_pending"] if call.format in ("claude", "codex") else []
                     matched_label = ""
                     matched_who = ""
                     matched_any = False
                     # Match an explicit resume pending entry first
                     for idx, item in enumerate(pend):
-                        if item.get("session") == call.session and item.get("resume") == aid:
+                        if item.get("format", "claude") == call.format and \
+                                item.get("session") == call.session and item.get("resume") == aid:
                             matched_label = str(item.get("label") or "")
                             matched_who = str(item.get("who") or "").strip()
                             matched_any = True
@@ -20072,13 +20341,25 @@ def name_subagent(project, call):
                         return True, (dict(existing, id=aid), [])
                     who_match = raw_type or fallback_who
                     if not matched_any and not existing:
+                        who_low = who_match.strip().lower()
                         for idx, item in enumerate(pend):
-                            if item.get("session") == call.session and not item.get("resume") and (
-                                    (who_match and item.get("who") == who_match) or (not who_match and not item.get("who"))):
+                            item_who_low = str(item.get("who") or "").strip().lower()
+                            if item.get("format", "claude") == call.format and \
+                                    item.get("session") == call.session and not item.get("resume") and (
+                                    (who_low and item_who_low == who_low) or (not who_low and not item_who_low)):
                                 matched_label = str(item.get("label") or "")
                                 matched_any = True
                                 pend.pop(idx)
                                 break
+                        if not matched_any and not who_low:
+                            cands = [idx for idx, item in enumerate(pend)
+                                     if item.get("format", "claude") == call.format and
+                                     item.get("session") == call.session and not item.get("resume")]
+                            if len(cands) == 1:
+                                item = pend.pop(cands[0])
+                                matched_label = str(item.get("label") or "")
+                                matched_who = str(item.get("who") or "").strip()
+                                matched_any = True
                     who_use = raw_type or matched_who or fallback_who
                     if not who_use and not matched_any:
                         return False, (None, [])
@@ -20253,7 +20534,8 @@ def cmd_hook(ctx, a):
         call = HookCall(a.agent, event, payload, cursor_event=a.cursor_event)
         name_subagent(p, call)
         if event == "activity":         # 6.3, the overlay: a background hook, never an answer
-            activity_event(p, call)
+            if overlay_on(p):
+                activity_event(p, call)
             return EXIT_OK
         if event in ("prompt", "reply"):    # 7.7, the overlay: never a decision
             should_open = False
@@ -20338,14 +20620,16 @@ def cmd_hook(ctx, a):
             save_session(p, session)
             if overlay_on(p):           # 6.3: the overlay window comes with every session
                 try:
+                    m = app_auto_open_mode()
                     if not app_auto_open():
-                        pass            # 10.2: the owner opens the overlay by hand (a switch in the app's menu)
+                        pass            # 10.2: manual only
                     elif app_command():
-                        # 9.0, the owner chose: an agent that starts working opens its project's tab of the app, or
-                        # brings it to the front when it is open (and the app with it)
-                        app_open(p, focus=True, auto=True, session=call.session or None)
+                        if m == "minimized":
+                            app_open(p, focus=False, auto=True, session=call.session or None, minimized=True)
+                        else:
+                            app_open(p, focus=True, auto=True, session=call.session or None)
                     elif not overlay_running(p):
-                        overlay_launch(p)
+                        overlay_launch(p, auto=True, minimized=True) if m == "minimized" else overlay_launch(p)
                 except Exception as exc:  # noqa: BLE001 - never worth a failed session start
                     hooks_log(p, "overlay not started: %s: %s" % (type(exc).__name__, exc))
             return EXIT_OK
@@ -20391,13 +20675,17 @@ def cmd_hook(ctx, a):
                                 v["active"] = False
                         return True, None
                     _update_subagents(p, _mark_turn_idle)
+            if overlay_on(p) and event in ("stop", "interrupt", "session-end") and not call.subagent and \
+                    not _activity_who(call):
+                try:
+                    append_activity(p, {"kind": "stop" if event in ("stop", "interrupt") else "idle",
+                                        "agent": call.agent, "session": call.session})
+                except Exception as exc:  # noqa: BLE001 - never worth a failed hook
+                    hooks_log(p, "activity not written: %s: %s" % (type(exc).__name__, exc))
             try:
-                write_handoff(p, "%s hook (%s)" % (event, call.agent))
+                write_handoff(p, "%s hook (%s)" % (event, call.agent), fast=(event in ("interrupt", "session-end")))
             except (OSError, IOError, ValueError) as exc:
                 hooks_log(p, "handoff not written: %s" % exc)
-            if overlay_on(p) and event in ("stop", "session-end") and not call.subagent and not _activity_who(call):
-                append_activity(p, {"kind": "stop" if event == "stop" else "idle", "agent": call.agent,
-                                    "session": call.session})
             if call.format in EMPTY_JSON_FORMATS:
                 print("{}")
             return EXIT_OK      # never a decision: a Stop or SessionEnd answer could keep the agent running
@@ -20986,7 +21274,7 @@ def handoff_path(project):
     return os.path.join(project.local_dir, HANDOFF_FILE_NAME)
 
 
-def handoff_data(project, session=None):
+def handoff_data(project, session=None, fast=False):
     session = load_session(project) if session is None else session
     since = session.get("task_started") or ""
     entries = [e for e in read_touched(project) if str(e.get("t", "")) >= since]
@@ -20997,10 +21285,12 @@ def handoff_data(project, session=None):
     blocked = ["%s %s %s" % (e.get("decision"), e.get("tool"), " ".join(e.get("paths") or []) or
                              str(e.get("command") or "")[:100])
                for e in entries if e.get("event") == "pre-tool" and e.get("decision") in ("deny", "ask")][-5:]
-    try:
-        crashes = crash_lines(new_crashes(project, session)) if project.uproject else []
-    except (OSError, IOError, ValueError):
-        crashes = []
+    crashes = []
+    if not fast:
+        try:
+            crashes = crash_lines(new_crashes(project, session)) if project.uproject else []
+        except (OSError, IOError, ValueError):
+            crashes = []
     cl = session.get("task_cl") if isinstance(session.get("task_cl"), dict) else None
     return {"written": iso_now(), "task": session.get("task_name") or "", "task_started": since or None,
             "elapsed": summary["elapsed"], "runs": summary["runs"], "changelist": cl.get("number") if cl else None,
@@ -21045,23 +21335,24 @@ def _handoff_markdown(d, source):
     return "\n".join(lines) + "\n"
 
 
-def write_handoff(project, source):
+def write_handoff(project, source, fast=False):
     """(Re)write AgentKit/.local/handoff.md from the session state and the touched-files log. Returns the data."""
-    d = handoff_data(project)
+    d = handoff_data(project, fast=fast)
     if OUT.dry_run:
         return d
     ensure_dir(project.local_dir)
     path = handoff_path(project)
     tmp = "%s.tmp%d" % (path, os.getpid())
+    retries = 4 if fast else 20
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(_handoff_markdown(d, source))
-        for attempt in range(20):          # Windows: another process may hold the note open for a moment
+        for attempt in range(retries):      # Windows: another process may hold the note open for a moment
             try:
                 os.replace(tmp, path)
                 break
             except OSError:
-                if attempt == 19:
+                if attempt == retries - 1:
                     raise
                 time.sleep(0.05)
     finally:

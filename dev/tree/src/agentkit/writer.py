@@ -137,6 +137,11 @@ _HOOK_VAR_RUN = re.compile(
     r"""f=\\?["']([^"'\n]*AgentKit[/\\]+tools[/\\]+uak(?:\.cmd|\.py)?)\\?["'];[^;\n]*;[^\n]*?"""
     r"""\\?["']\$f\\?["']\s+hook\s+([a-z][a-z-]*)(?:\s+--agent\s+([A-Za-z0-9_-]+))?"""
 )
+# 10.50: Codex on Windows walks up in PowerShell using Join-Path $d '<rel uak.cmd>'.
+_HOOK_PS_JOIN_RUN = re.compile(
+    r"""Join-Path\s+\$d\s+'([^'\n]*(?:''[^'\n]*)*AgentKit[/\\]+tools[/\\]+uak(?:\.cmd|\.py)?)'\)\s+hook\s+([a-z][a-z-]*)"""
+    r"""(?:\s+--agent\s+([A-Za-z0-9_-]+))?"""
+)
 
 
 def hook_command_texts(item, depth=0):
@@ -165,9 +170,16 @@ def hook_runs(item):
     that does not run AgentKit's hook. Two entries with the same set run the same hook calls."""
     found = set()
     for text in hook_command_texts(item):
-        for rx in (_HOOK_RUN, _HOOK_VAR_RUN):
+        covered = []
+        for rx in (_HOOK_PS_JOIN_RUN, _HOOK_VAR_RUN, _HOOK_RUN):
             for m in rx.finditer(text):
-                found.add((m.group(1).replace("\\", "/"), m.group(2), m.group(3) or ""))
+                s, e = m.span()
+                if rx is _HOOK_RUN and any(cs <= s and e <= ce for cs, ce in covered):
+                    continue
+                if rx is not _HOOK_RUN:
+                    covered.append((s, e))
+                launcher = m.group(1).replace("''", "'") if rx is _HOOK_PS_JOIN_RUN else m.group(1)
+                found.add((launcher.replace("\\", "/"), m.group(2), m.group(3) or ""))
     return frozenset(found)
 
 
@@ -183,9 +195,16 @@ def text_hook_lines(text, prefix=""):
     count = 0
     want = [part for part in prefix.replace("\\", "/").split("/") if part]
     body = text or ""
-    for rx in (_HOOK_RUN, _HOOK_VAR_RUN):
+    covered = []
+    for rx in (_HOOK_PS_JOIN_RUN, _HOOK_VAR_RUN, _HOOK_RUN):
         for m in rx.finditer(body):
-            parts = [part for part in m.group(1).replace("\\", "/").split("/") if part]
+            s, e = m.span()
+            if rx is _HOOK_RUN and any(cs <= s and e <= ce for cs, ce in covered):
+                continue
+            if rx is not _HOOK_RUN:
+                covered.append((s, e))
+            raw = m.group(1).replace("''", "'") if rx is _HOOK_PS_JOIN_RUN else m.group(1)
+            parts = [part for part in raw.replace("\\", "/").split("/") if part]
             before = parts[:parts.index("AgentKit")] if "AgentKit" in parts else []
             if want:
                 # a folder name with a space is cut at the space by the pattern: compare the last word of the last part

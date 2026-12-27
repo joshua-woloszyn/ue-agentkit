@@ -333,6 +333,10 @@ IDLE_AFTER = 150.0          # seconds without news before the picture goes to "t
 # is. A build, a test run, a command or an editor call can take long by itself, so those get more time.
 QUIET_AFTER = 300.0
 QUIET_AFTER_LONG = 1200.0
+# Codex / GPT-6.3 Astra Persistent Mode can reason silently for tens of minutes between tool calls, and Codex
+# wires Stop, Interrupt, and SessionEnd hooks so silence does not mean the human cancelled the turn.
+QUIET_AFTER_PERSISTENT = 2 * 3600.0
+INTERRUPT_AGENTS = ("codex",)
 LONG_KINDS = ("build", "test", "shell", "editor", "web", "delegate")
 # a question to the human may wait as long as the human is away, but not for ever (6.9): after this long it reads as
 # no news too, so a session that was closed while it asked does not stay "waiting" in the window
@@ -1035,6 +1039,12 @@ class ButtonWin32(object):
         """8.3: the window is minimized now (IsIconic; asks nothing of the window)."""
         return bool(self.u32.IsIconic(hwnd))
 
+    def restore(self, hwnd):
+        """Bring a Win32-minimized frameless window back from the taskbar (WM_SYSCOMMAND, SC_RESTORE)."""
+        if not self.iconic(hwnd):
+            return False
+        return bool(self.u32.PostMessageW(hwnd, 0x0112, 0xF120, 0))     # WM_SYSCOMMAND, SC_RESTORE
+
     def badge(self, hwnd, state, text):
         """The small picture on the button: the status dot for the state (dot_pixels; None: no badge); `text` is what
         a screen reader says."""
@@ -1427,6 +1437,13 @@ class TaskbarButton(object):
             return bool(self.win.iconic(self.hwnd)) if self.hwnd else None
         except Exception:  # noqa: BLE001
             return None
+
+    def restore(self):
+        """Bring a Win32-minimized frameless window back from the taskbar."""
+        try:
+            return bool(self.win.restore(self.hwnd)) if self.hwnd else False
+        except Exception:  # noqa: BLE001
+            return False
 
     def forget_window(self):
         """9.4: the window is about to be made anew (Tk does that when it gets or loses its frame: minimizing and
@@ -2044,6 +2061,9 @@ class Feed(object):
         self.asked = False          # the task on hand began with the human's request (not with `uak start`)
         self.frozen, self.closed = False, False
         self.session = getattr(self, "session", "")     # the session of the agent program this feed is of (Board)
+        self.agent = getattr(self, "agent", "")         # the host agent id (kept across tasks in a session)
+        self._last_after = 0.0
+        self._last_after_tool = ""
         self.pending = None         # (time, words) of a slash command: a task of its own once work follows
         self.plan_names = {}        # the agent's steps by their number, also the ones no longer shown
         self.plan_prev = []         # 7.98: the unfinished list of the request before (_new_task, _plan_step)
@@ -2311,19 +2331,26 @@ class Feed(object):
         """When the task last gave a sign of life."""
         return max(self.current["ts"] if self.current else 0.0, self.say["ts"] if self.say else 0.0)
 
+    def running_limit(self):
+        return QUIET_AFTER_PERSISTENT if getattr(self, "agent", "") in INTERRUPT_AGENTS else QUIET_AFTER_LONG
+
+    def quiet_limit(self):
+        cur = self.current
+        if cur and cur["kind"] == "wait":
+            return QUIET_AFTER_WAIT    # a question to the human can wait while the human is away
+        if getattr(self, "agent", "") in INTERRUPT_AGENTS:
+            return QUIET_AFTER_PERSISTENT
+        if (cur and cur["kind"] in LONG_KINDS) or self.active:
+            return QUIET_AFTER_LONG
+        return QUIET_AFTER
+
     def quiet(self, now):
         """True when the agent has been silent for longer than its kind of work explains, and no end of a turn was
         seen: it was interrupted, it stopped with an error, or its program does not say when it is done."""
         cur = self.current
         if self.frozen or self.finished or not (cur or self.say):
             return False
-        if cur and cur["kind"] == "wait":
-            limit = QUIET_AFTER_WAIT    # a question to the human can wait while the human is away
-        elif (cur and cur["kind"] in LONG_KINDS) or self.active:
-            limit = QUIET_AFTER_LONG
-        else:
-            limit = QUIET_AFTER
-        return now - self.news() > limit
+        return now - self.news() > self.quiet_limit()
 
     def until(self, now):
         """Where the task's timer stands: at the end of the turn, at the last news when the agent went quiet, else
@@ -2379,6 +2406,8 @@ class Feed(object):
         ephemeral = bool(who != DIRECTOR and (explicit_eph or (aid and aid in self.ephemeral) or not is_static))
         actor_key = (aid or who) if ephemeral else who
         self.last = max(self.last, ts)
+        if isinstance(e.get("agent"), str) and e["agent"].strip():
+            self.agent = e["agent"].strip().lower()
         if e.get("agent") in REPORTING_AGENTS:
             self.reports_seen = True        # 7.6: its work ends with a report, also before the first one is seen
         if kind == "session":
@@ -2549,6 +2578,8 @@ class Feed(object):
             if w and (aid or e.get("who")):
                 if (w.get("key") or w.get("who")) != actor_key:
                     return          # another subagent finished a tool; keep this wait open
+            self._last_after = max(getattr(self, "_last_after", 0.0), ts)
+            self._last_after_tool = str(e.get("tool") or "")
             self.waiting = None
             if self.current and self.current["kind"] == "wait":
                 self.current = dict(self.current, kind="think", what="Carrying on", detail="", ts=ts)
@@ -2570,6 +2601,14 @@ class Feed(object):
             return
         if kind not in DOING:
             return
+        if kind == "wait" and e.get("async_wait"):
+            if self.finished:
+                return
+            last_after = getattr(self, "_last_after", 0.0)
+            after_tool = getattr(self, "_last_after_tool", "")
+            ev_tool = str(e.get("tool") or "")
+            if last_after and ts <= last_after + WAIT_GRACE and (not ev_tool or not after_tool or ev_tool == after_tool):
+                return
         self._next_turn(ts)
         if _edits_in(e, kind):
             self._work_starts(ts)       # 7.7: before the row: the plan's group may end here
@@ -2917,19 +2956,24 @@ class Board(object):
 
     def _is_running(self, feed, now):
         """10.45: True when `feed` is actively working right now (not waiting on a question and not quiet)."""
-        return bool(feed.working(now) and not feed.asks(now) and now - feed.news() <= QUIET_AFTER_LONG)
+        lim = feed.running_limit() if hasattr(feed, "running_limit") else QUIET_AFTER_LONG
+        return bool(feed.working(now) and not feed.asks(now) and now - feed.news() <= lim)
 
     def _best_feed(self, now=None):
-        """10.45: choose the front session: actively running beats waiting-for-input, which beats finished/idle."""
+        """10.45 / 10.50: choose the front session: fresh running beats waiting-for-input, which beats long-silent
+        persistent running sessions (> QUIET_AFTER_LONG), which beat finished/idle."""
         if not self.feeds:
             return None
         now = self.last if now is None else now
-        running = [f for f in self.feeds.values() if self._is_running(f, now)]
-        if running:
-            return max(running, key=lambda f: (f.task_started, f.last))
+        fresh = [f for f in self.feeds.values() if self._is_running(f, now) and now - f.news() <= QUIET_AFTER_LONG]
+        if fresh:
+            return max(fresh, key=lambda f: (f.task_started, f.last))
         waiting = [f for f in self.feeds.values() if f.asks(now) and now - f.news() <= QUIET_AFTER_LONG]
         if waiting:
             return max(waiting, key=lambda f: (f.task_started, f.last))
+        running = [f for f in self.feeds.values() if self._is_running(f, now)]
+        if running:
+            return max(running, key=lambda f: (f.task_started, f.last))
         return max(self.feeds.values(), key=lambda f: (f.last, f.task_started))
 
     def active_sessions(self, now=None):
@@ -7107,7 +7151,8 @@ class Overlay(object):
 
                 def _sk(k):
                     f = feeds[k]
-                    if f.working(now_s) and not f.asks(now_s) and now_s - f.news() <= QUIET_AFTER_LONG:
+                    lim = f.running_limit() if hasattr(f, "running_limit") else QUIET_AFTER_LONG
+                    if f.working(now_s) and not f.asks(now_s) and now_s - f.news() <= lim:
                         g = 0
                     elif f.asks(now_s):
                         g = 1
@@ -7117,8 +7162,9 @@ class Overlay(object):
 
                 for sid in sorted(real_sids, key=_sk):
                     f = feeds[sid]
+                    lim = f.running_limit() if hasattr(f, "running_limit") else QUIET_AFTER_LONG
                     st = "waiting" if f.asks(now_s) else (
-                        "running" if f.working(now_s) and now_s - f.news() <= QUIET_AFTER_LONG else
+                        "running" if f.working(now_s) and now_s - f.news() <= lim else
                         ("stopped" if f.finished else "idle"))
                     title = short(f.task or (f.current or {}).get("what") or sid, 36)
                     smenu.add_command(label=("\u2713 " if pinned == sid else "     ") + "%s (%s)" % (title, st),
@@ -7371,6 +7417,11 @@ class Overlay(object):
         usual and tried way. On X11 it is taken off the screen, loses its frame and is shown anew (a window
         manager lets go of a window only that way)."""
         self.minimized = False
+        button = getattr(self, "button", None)
+        iconic = getattr(button, "iconic", None)
+        restore = getattr(button, "restore", None)
+        if iconic is not None and restore is not None and iconic():
+            restore()
         tk = self.tk
         for step in (("hide", "frame", "show", "body") if self.wsys == "x11" else ("show", "frame", "body")):
             try:
@@ -7410,9 +7461,15 @@ class Overlay(object):
             state = str(self.root.state())
         except self.tk.TclError:
             state = ""
-        if self.minimized or state == "iconic":
+        btn = getattr(self, "button", None)
+        btn_iconic = getattr(btn, "iconic", None)
+        if self.minimized or state == "iconic" or (btn_iconic is not None and btn_iconic()):
             self.restore()
+            if self.view != "full":
+                self.set_view("full")
             return
+        if self.view != "full":
+            self.set_view("full")
         for win in self.windows():
             try:
                 win.lift()
@@ -10223,6 +10280,7 @@ def main(argv=None):
     ap.add_argument("--size", default=None, help="WIDTHxHEIGHT")
     ap.add_argument("--framed", action="store_true", help="keep the normal window frame")
     ap.add_argument("--fade", action="store_true", help="start with \"fade under the cursor\" on")
+    ap.add_argument("--minimized", action="store_true", help="start minimized to the taskbar")
     ap.add_argument("--scale", type=int, default=0, help="the window's size in percent (75 to 200)")
     ap.add_argument("--hide", default="", help="parts to switch off, with commas: " +
                     ", ".join(k for k, _label in SECTIONS))
@@ -10321,6 +10379,10 @@ def main(argv=None):
             pass
     if a.scale:
         app.set_scale(min(200, max(75, a.scale)) / 100.0)
+    if a.minimized:
+        root.after(40, app.minimize)
+    elif not a.view and not a.demo and a.at is None and app.view != "full":
+        app.set_view("full")
     if a.tasks or a.task or a.scroll:
         def history():
             app.archive.scan(force=True)
