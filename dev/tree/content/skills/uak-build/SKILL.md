@@ -7,9 +7,9 @@ description: "Use when you must compile C++ after editing .h, .cpp, Build.cs or 
 Commands below use the POSIX launcher; cmd/PowerShell users run `{{ paths.uak_cmd }}` with the same arguments.
 
 {% if graph_plugin %}
-This project has the AgentKitGraph plugin (`{{ paths.project }}Plugins/AgentKitGraph/`): `{{ paths.uak }} build` compiles it with the editor target. After the first build that compiled it, and after an engine or AgentKit update, run `{{ paths.uak }} graph-selftest` (editor closed{% if bridge %}, or open with the bridge link{% endif %}; it refuses during Play In Editor): it proves the graph calls work on an unsaved throwaway Blueprint under `/Game/Developers/<user>/AgentKitSelfTest`, which it deletes again, and `{{ paths.uak }} doctor` shows the result. The Director or a specialist that edits Blueprints runs it; a read-only role (code-reviewer, kit-doctor) never does, and says in its hand-back that it is due.
-
-A self-test or graph call that reports the plugin binary missing or stale (an AgentKit update changed the plugin's sources) is reported to the Director or the human, never worked around. The fix: save and close the editor, run `{{ paths.uak }} build` (a full build: Live Coding cannot add the plugin's new functions), run `{{ paths.uak }} graph-selftest` while the editor is still closed, then open the editor again.
+- This project has the AgentKitGraph plugin (`{{ paths.project }}Plugins/AgentKitGraph/`): `{{ paths.uak }} build` compiles it with the editor target.
+- After the first build that compiles it, and after an engine or AgentKit update, run `{{ paths.uak }} graph-selftest` (editor closed{% if bridge %}, or open with the bridge link{% endif %}; refuses during Play In Editor): proves graph calls on an unsaved throwaway Blueprint under `/Game/Developers/<user>/AgentKitSelfTest`, deletes it, and logs the result for `{{ paths.uak }} doctor`. Only the Director or a Blueprint writer runs it — read-only roles (`code-reviewer`, `kit-doctor`) report that it is due.
+- A self-test or graph call reporting a missing/stale plugin binary must be reported (never worked around). Fix: save and close the editor, run full `{{ paths.uak }} build` (Live Coding cannot add new plugin functions), run `{{ paths.uak }} graph-selftest` while closed, then reopen.
 
 {% endif %}
 {% if bp_only %}
@@ -36,6 +36,10 @@ A self-test or graph call that reports the plugin binary missing or stale (an Ag
 {% endif %}
 - Adding or changing C++ needs the human's approval. If the team starts writing gameplay in C++, re-run AgentKit setup and choose a C++ option so this skill shows the C++ build workflow.
 {% endif %}
+
+## Verification
+- Confirm every touched Blueprint compiles cleanly with 0 errors and 0 new warnings.
+- Run `{{ paths.uak }} logs --errors` and verify no new `LogBlueprint: Error` or `Accessed None` entries.
 
 ## Report back
 What you compiled (Blueprints, through which route), the result, and the first error with asset path and node.

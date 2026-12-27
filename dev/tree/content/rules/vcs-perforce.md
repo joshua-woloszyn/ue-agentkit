@@ -64,7 +64,8 @@ How verified:
 ### Typemap and locks
 - Binaries should be `binary+l` (exclusive) in the server typemap; text files `text`. Do not change the typemap or file types (`p4 edit -t`) without being asked.
 - Assets edited through the editor link: when the editor's source control integration is enabled it checks them out, into the default changelist, so move them with `{{ paths.uak }} cl --reopen <file>`; otherwise `p4 edit -c <N>` them before saving.
-- Scripted saves of new assets (editor link or headless Python) with the editor's Perforce provider on: the save routine's own checkout step opens the new file for add in the default changelist, even with "auto-add new files" off. After any scripted save, new or existing asset, run `{{ paths.uak }} cl` (it lists the default changelist's files; `p4 opened -c default` shows them too), and move the files this task saved with `{{ paths.uak }} cl --reopen <file>`; list them in your hand-back (the Director: in the report). Never reopen files this task did not open (the editor's checkouts for your saves are yours); the human's own open files stay in the default changelist.
+- Scripted saves of new assets (editor link or headless Python) with the editor's Perforce provider on: the save routine's checkout step opens the new file for add in the default changelist even with "auto-add new files" off.
+  - After any scripted save (new or existing asset), run `{{ paths.uak }} cl` (or `p4 opened -c default`), move only this task's saved files via `{{ paths.uak }} cl --reopen <file>`, and list them in hand-back/report. Leave the human's own open files in the default changelist.
 {% if ue5 %}
 - World Partition maps store actors in `__ExternalActors__`; each touched actor is a separate file to check out, add or delete.
 {% endif %}

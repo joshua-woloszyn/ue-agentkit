@@ -476,6 +476,9 @@ Every change must keep these. Breaking one is at least a severity 4, most are a 
   make a major bump, unless the owner asks for exactly that. Never ship with a failing test.
 
 ## Rules for the content
+- Every role, rule, skill, reference, instruction, hook, and config file follows the fixed ruleset in
+  `AGENT_FILE_STANDARDS.md` (size caps on rendered output, frontmatter schemas, split markers, wall-of-text guards,
+  all-21-agent host compatibility, privacy placeholders), enforced automatically by `tools/lint_agent_files.py`.
 - A rule file has frontmatter (`id`, `title`, `description` starting with when to read it, `placement`,
   `applies_to`, `requires`, `always`, `all_roles`), an `## Essentials` section of short bullets, then
   `<!-- details -->` and `## Details`. Keep always-on essentials short.
@@ -574,6 +577,10 @@ failure. One that is set to a path that does not exist is a `FAIL`, and nothing 
 - `validate_content.py`: renders every role, rule and skill in strict mode (unknown template names fail) for four
   project types, plus the first one again with the agents opened one folder above the project, and checks the root
   `AGENTS.md` budget.
+- `lint_agent_files.py`: checks source templates and rendered outputs across all 21 built-in agents against the fixed
+  standards in `AGENT_FILE_STANDARDS.md` (rendered size/length caps, Codex 32 KiB chain, Antigravity 24 KB / 80 KB
+  caps, per-host hook schemas and timeout units, strict JSON vs JSONC/TOML/YAML, frontmatter/split markers, orphan
+  references, privacy placeholders; `--audit` prints a 5-to-1 report, `--strict` fails on warnings too).
 - `integration_test.sh BUNDLE`: end to end: runs a built setup file on fake projects (Claude, Codex, Cursor, Gemini,
   Copilot; bridge and native editor link; git, Perforce, plugin projects; upgrades from 5.1, 5.2, 5.4; local files)
   and checks the files, hooks, uak commands and version strings. The three checks that need "the editor is open but

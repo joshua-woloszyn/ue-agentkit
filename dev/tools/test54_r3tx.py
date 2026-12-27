@@ -96,10 +96,15 @@ def t_skill():
           "lists it as a plain `redirect line` and shows no `warning:`" in last, last)
 
 
+def _num_step(section, n):
+    m = re.search(r"(?ms)^%d\. .*?(?=\n\d+\. |\n## |\Z)" % n, section)
+    return m.group(0) if m else ""
+
+
 def t_director():
     d = src("roles", "director.md")
     brief = d.split("## Before you brief", 1)[1].split("\n## ", 1)[0]
-    step1 = [l for l in brief.splitlines() if l.startswith("1. ")][0]
+    step1 = _num_step(brief, 1)
     check("7 director: an --under answer is partial too, neither counts as 'no asset hit'",
           "and so is any `--under` answer (it covers only its folder): neither counts as \"no asset hit\"" in step1,
           step1)
@@ -111,7 +116,7 @@ def t_director():
     check("13 director: what was not read goes into the Affected group as `impact partial:`",
           "put what the line says was not read in the Affected group (`impact partial:`)" in step1, step1)
     gate = d.split("## Final verification gate", 1)[1].split("\n## ", 1)[0]
-    g1 = [l for l in gate.splitlines() if l.startswith("1. Redirect check")][0]
+    g1 = _num_step(gate, 1)
     check("1 director gate: an asset hit before or after the change counts",
           "has any asset hit, before or after the change," in g1, g1)
     check("8 director gate: OLDNAME in its most exact form, from the skill",
@@ -127,7 +132,7 @@ def t_director():
 
 def t_reviewer():
     r = src("roles", "code-reviewer.md")
-    step4 = [l for l in r.splitlines() if l.startswith("4. Linked items")][0]
+    step4 = _num_step(r, 4)
     check("10 reviewer: the Blocker test needs a plain redirect line and no `warning:` (as the gate)",
           "lists it as a plain `redirect line` and shows no `warning:`" in step4, step4)
     check("10 reviewer: a renamed parent tag needs a line for each child tag that assets name",
@@ -382,8 +387,9 @@ def t_p4_submit_format():
           and all("{{" not in t and "{%" not in t for t in (r_dir, r_task, r_dig)))
     check("p4 submit format: Perforce AGENTS.md stays within ROOT_BUDGET with expanded specialists",
           len(r_guide.encode("utf-8")) <= 11700 and "- `uak-gameplay-engineer`: " in r_guide
-          and "changelist descriptions in this Perforce workspace." in r_guide,
-          (len(r_guide.encode("utf-8")), [l for l in r_guide.splitlines() if "vcs-perforce" in l]))
+          and ("changelist descriptions in this Perforce workspace." in r_guide
+               or "Changelist descriptions follow the Submission description format" in r_guide),
+          (len(r_guide.encode("utf-8")), [l for l in r_guide.splitlines() if "perforce" in l.lower() or "changelist" in l.lower()]))
 
     outs_none = _build(["claude"], link="bridge", vcs="none")
     check("p4 submit format: non-Perforce director and digest omit Perforce changelist description lines",

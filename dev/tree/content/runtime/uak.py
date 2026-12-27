@@ -24893,7 +24893,14 @@ def report_scan_probe(project):
 # The human picks; the Housekeeper (or a uak command the human confirms) does it.
 
 TIDY_NOTES_BIG = 16 * 1024          # notes every agent reads at every task: longer costs time and can contradict
+TIDY_NOTES_LINES = 250              # line-count bloat cap for project/area notes (AGENT_FILE_STANDARDS.md)
+TIDY_MEMORY_BIG = 12 * 1024         # MEMORY.md index byte limit (Claude Code truncates past ~200 lines / 25 KB)
+TIDY_MEMORY_LINES = 200             # MEMORY.md index line limit
+TIDY_MEMORY_TOPIC_BIG = 14 * 1024   # per-topic memory file byte cap
+TIDY_MEMORY_TOPIC_LINES = 250       # per-topic memory file line cap
 TIDY_SCRATCH_OLD_DAYS = 14
+TIDY_SCRATCH_BIG = 25 * 1024 * 1024 # total scratch folder size reminder (25 MB)
+TIDY_OPEN_ITEMS_MANY = 15           # open hand-off items warning threshold
 TIDY_SKIP_DIRS = frozenset(("content", "binaries", "intermediate", "saved", "deriveddatacache", ".git", ".svn",
                             ".plastic", "node_modules", ".vs", ".idea"))
 
@@ -25003,34 +25010,52 @@ def tidy_survey(project):
     findings, items = [], []
     for full, size, _m in notes:
         rel = os.path.relpath(full, project.dir).replace(os.sep, "/")
-        reps = _tidy_repeats(read_text(full) or "")
-        items.append({"path": rel, "bytes": size, "repeated_lines": reps})
+        txt = (read_text(full) if size < 4 * 1024 * 1024 else "") or ""
+        lines = txt.count("\n") + (1 if txt and not txt.endswith("\n") else 0)
+        reps = _tidy_repeats(txt)
+        items.append({"path": rel, "bytes": size, "lines": lines, "repeated_lines": reps})
         if size > TIDY_NOTES_BIG:
             findings.append("%s is %d KB: every agent reads it at every task" % (rel, size // 1024))
+        elif lines > TIDY_NOTES_LINES:
+            findings.append("%s is %d lines: keep notes under %d lines" % (rel, lines, TIDY_NOTES_LINES))
         if reps:
             findings.append("%s says %d line(s) twice" % (rel, reps))
     group("notes", "Project notes (AgentKit/custom/notes.md and notes/<role>.md)", notes, findings,
           "The Housekeeper merges repeated lines and sorts the rest by topic. Lines that may be out of date are "
           "shown to the human first and removed only when the human says so. A snapshot is taken first.",
           "housekeeper", items)
-    # 2. agent memory
+    # 2. agent memory (any file-based agent memory folder found for this project)
     mem = []
     for d in claude_memory_dirs(project, workspace) + [os.path.join(workspace, ".claude", "agent-memory")]:
         mem += _tidy_files(d)
     findings = []
     for full, size, _m in mem:
-        if os.path.basename(full).upper() == "MEMORY.MD" and size > 12 * 1024:
-            findings.append("%s is %d KB (Claude Code loads only its first part)" % (full, size // 1024))
+        base = os.path.basename(full)
+        txt = (read_text(full) if size < 4 * 1024 * 1024 else "") or ""
+        lines = txt.count("\n") + (1 if txt and not txt.endswith("\n") else 0)
+        if base.upper() == "MEMORY.MD":
+            if size > TIDY_MEMORY_BIG:
+                findings.append("%s is %d KB (Claude Code loads only its first part)" % (full, size // 1024))
+            elif lines > TIDY_MEMORY_LINES:
+                findings.append("%s is %d lines (Claude Code loads only its first ~%d lines)"
+                                % (full, lines, TIDY_MEMORY_LINES))
+        elif base.lower().endswith(".md") and (size > TIDY_MEMORY_TOPIC_BIG or lines > TIDY_MEMORY_TOPIC_LINES):
+            findings.append("%s is %d KB / %d lines (keep topic memory files short and focused)"
+                            % (full, max(1, size // 1024), lines))
     group("memory", "Agent memory (Claude Code's auto memory for this project, subagent memory)", mem, findings,
-          "The Housekeeper merges and shortens it (MEMORY.md stays a short index) and can move project facts the "
-          "whole team needs into the project notes. Out-of-date lines go only when the human says so.",
+          "The Housekeeper merges and shortens it (MEMORY.md stays a short index under 200 lines / 12 KB) and can "
+          "move project facts the whole team needs into AgentKit/custom/notes.md so every agent sees them. "
+          "Out-of-date lines go only when the human says so.",
           "housekeeper",
           [{"path": f[0], "bytes": f[1]} for f in mem[:40]])
     # 3. scratch files
     scratch = _tidy_files(os.path.join(agentkit, ".local", "scratch"))
     old = [f for f in scratch if now - f[2] > TIDY_SCRATCH_OLD_DAYS * 86400]
-    group("scratch", "Scratch files (AgentKit/.local/scratch/)", scratch,
-          ["%d older than %d days" % (len(old), TIDY_SCRATCH_OLD_DAYS)] if old else [],
+    sc_findings = (["%d older than %d days" % (len(old), TIDY_SCRATCH_OLD_DAYS)] if old else [])
+    sc_total = sum(f[1] for f in scratch)
+    if sc_total > TIDY_SCRATCH_BIG:
+        sc_findings.append("%s total in scratch (over 25 MB)" % human_size(sc_total))
+    group("scratch", "Scratch files (AgentKit/.local/scratch/)", scratch, sc_findings,
           "The Housekeeper deletes the ones the human picks (all, or those older than %d days)."
           % TIDY_SCRATCH_OLD_DAYS, "housekeeper",
           [{"path": os.path.relpath(f[0], project.dir).replace(os.sep, "/"), "bytes": f[1],
@@ -25061,7 +25086,12 @@ def tidy_survey(project):
         items = _open_items(load_session(project))
     except Exception:  # noqa: BLE001
         items = []
-    group("open_items", "Open items in the hand-off note", [], ["%d open" % len(items)] if items else [],
+    open_findings = []
+    if len(items) > TIDY_OPEN_ITEMS_MANY:
+        open_findings = ["%d open (over %d: clear finished ones)" % (len(items), TIDY_OPEN_ITEMS_MANY)]
+    elif items:
+        open_findings = ["%d open" % len(items)]
+    group("open_items", "Open items in the hand-off note", [], open_findings,
           "The Director runs `uak handoff --done N` for the items the human says are done.", "uak",
           [{"n": i + 1, "text": str(it.get("text"))[:120]} for i, it in enumerate(items[:30])])
     return {"project": project.dir, "groups": groups}
@@ -25097,9 +25127,10 @@ TIDY_REMIND_FILE = "tidy-reminder.json"
 
 
 def cleanup_findings(project):
-    """What makes cleaning worth it now, in short words ([] when nothing does): a notes file over TIDY_NOTES_BIG,
-    TIDY_REMIND_REPEATS or more lines said twice in the notes, a Claude Code MEMORY.md over 12 KB, or
-    TIDY_REMIND_SCRATCH or more old scratch files. Reads only the notes, the memory index and the scratch folder."""
+    """What makes cleaning worth it now, in short words ([] when nothing does): a notes file over TIDY_NOTES_BIG or
+    TIDY_NOTES_LINES, TIDY_REMIND_REPEATS or more lines said twice in the notes, a Claude Code MEMORY.md over
+    TIDY_MEMORY_BIG or TIDY_MEMORY_LINES, or TIDY_REMIND_SCRATCH or more old scratch files (or scratch > 25 MB).
+    Reads only the notes, the memory index and the scratch folder."""
     out = []
     custom = os.path.join(project.dir, "AgentKit", "custom")
     files = [os.path.join(custom, "notes.md")]
@@ -25114,25 +25145,38 @@ def cleanup_findings(project):
             size = os.path.getsize(full)
         except OSError:
             continue
+        txt = (read_text(full) if size < 4 * 1024 * 1024 else "") or ""
+        lines = txt.count("\n") + (1 if txt and not txt.endswith("\n") else 0)
+        rel = os.path.relpath(full, project.dir).replace(os.sep, "/")
         if size > TIDY_NOTES_BIG:
-            out.append("%s is %d KB" % (os.path.relpath(full, project.dir).replace(os.sep, "/"), size // 1024))
-        repeats += _tidy_repeats(read_text(full) if size < 4 * 1024 * 1024 else "")
+            out.append("%s is %d KB" % (rel, size // 1024))
+        elif lines > TIDY_NOTES_LINES:
+            out.append("%s is %d lines" % (rel, lines))
+        repeats += _tidy_repeats(txt)
     if repeats >= TIDY_REMIND_REPEATS:
         out.append("%d lines in the notes are said twice" % repeats)
     ws = os.path.realpath(os.path.join(project.dir, str(cfg_get(project.config, "workspace") or ".")))
     for d in claude_memory_dirs(project, ws):
+        mem_file = os.path.join(d, "MEMORY.md")
         try:
-            size = os.path.getsize(os.path.join(d, "MEMORY.md"))
+            size = os.path.getsize(mem_file)
         except OSError:
             continue
-        if size > 12 * 1024:
+        if size > TIDY_MEMORY_BIG:
             out.append("Claude Code's memory index (MEMORY.md) is %d KB" % (size // 1024))
             break
+        txt = (read_text(mem_file) if size < 4 * 1024 * 1024 else "") or ""
+        lines = txt.count("\n") + (1 if txt and not txt.endswith("\n") else 0)
+        if lines > TIDY_MEMORY_LINES:
+            out.append("Claude Code's memory index (MEMORY.md) is %d lines" % lines)
+            break
     now = time.time()
-    old = [f for f in _tidy_files(os.path.join(project.dir, "AgentKit", ".local", "scratch"))
-           if now - f[2] > TIDY_SCRATCH_OLD_DAYS * 86400]
+    scratch = _tidy_files(os.path.join(project.dir, "AgentKit", ".local", "scratch"))
+    old = [f for f in scratch if now - f[2] > TIDY_SCRATCH_OLD_DAYS * 86400]
     if len(old) >= TIDY_REMIND_SCRATCH:
         out.append("%d scratch files are older than %d days" % (len(old), TIDY_SCRATCH_OLD_DAYS))
+    elif sum(f[1] for f in scratch) > TIDY_SCRATCH_BIG:
+        out.append("scratch folder is %s" % human_size(sum(f[1] for f in scratch)))
     return out
 
 

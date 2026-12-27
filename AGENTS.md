@@ -3,7 +3,7 @@
 This repository holds the published releases (`releases/`) and the development files (`dev/`) for UE AgentKit.
 
 - **Using the kit:** see [README.md](README.md). Only `releases/UE_AgentKit_Setup_<version>.exe` or `releases/ue_agentkit_setup.cmd` goes to a user/project.
-- **Changing the kit:** follow the standing rules below, then read [dev/MAINTAINING.md](dev/MAINTAINING.md) for the code map, test suite, and packaging details (also see [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) and [dev/AGENTS.md](dev/AGENTS.md)).
+- **Changing the kit:** follow the standing rules below, then read [dev/MAINTAINING.md](dev/MAINTAINING.md) for the code map, test suite, and packaging details (also see [dev/AGENT_FILE_STANDARDS.md](dev/AGENT_FILE_STANDARDS.md), [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md), and [dev/AGENTS.md](dev/AGENTS.md)).
 - **Talking to the owner:** use plain, short words; do not assume undocumented choices without asking.
 
 ## Standing development rules
@@ -27,7 +27,8 @@ This repository holds the published releases (`releases/`) and the development f
 - When shipping, update every version location listed in [dev/MAINTAINING.md](dev/MAINTAINING.md) (`Where the version lives`), package outside `.git`, rebuild `releases/` (`UE_AgentKit_Setup_<version>.exe`, `ue_agentkit_setup.cmd`, `latest.json`), remove the previous `.exe`, and never commit `.zip` archives. Never edit `dev/tools/released.txt` by hand.
 
 ### Testing, open bugs & UI screenshots
-- **Targeted tests while working:** run focused checks (such as `validate_content.py`, `test57_handoff.py`, `UAK_ONLY_TESTS=...`, or `UAK_60_ONLY=...`) while iterating on a branch.
+- **Targeted tests while working:** run focused checks (such as `validate_content.py`, `lint_agent_files.py`, `test57_handoff.py`, `UAK_ONLY_TESTS=...`, or `UAK_60_ONLY=...`) while iterating on a branch.
+- **Agent file standards:** every role, rule, skill, reference, instruction, config, and hook file must follow [dev/AGENT_FILE_STANDARDS.md](dev/AGENT_FILE_STANDARDS.md) (checked automatically by `lint_agent_files.py`).
 - **Full tests before merge / ship:** `bash dev/tools/run_tests.sh dev/tree` (10–20 min) may wait until before merging to `main` or shipping. Never ship with a failing test; report any test issue to the owner (rated 1–5).
 - **Open bugs:** only update [dev/OPEN_BUGS.md](dev/OPEN_BUGS.md) (and its dual copy in `dev/tree/content/kit/OPEN_BUGS.md`) on merge/release, not during WIP work.
 - **UI screenshot proof:** for any desktop app or overlay UI change, ALWAYS render and show screenshots (via `Xvfb` on Linux) before merging so the owner can review and request changes.
