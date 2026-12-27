@@ -20982,6 +20982,136 @@ def t_1050_codex_astra():
            winner.session if winner else None))
 
 
+def t_ue5_skills():
+    print("\n== UE5 missing skills catalog, feature auto-detection, routing and budget")
+    from collections import OrderedDict
+    if os.path.join(SRC, "src") not in sys.path:
+        sys.path.insert(0, os.path.join(SRC, "src"))
+    from agentkit import adapters, detect, generate, profile, roster
+
+    expected_new = (
+        "uak-api-check", "uak-cpp-audit", "uak-visual-check", "uak-data-validation",
+        "uak-bp-interop", "uak-data-assets", "uak-enhanced-input",
+        "uak-gas", "uak-ui", "uak-ai", "uak-animation", "uak-savegame",
+        "uak-engine-upgrade", "uak-world", "uak-pcg", "uak-async",
+        "uak-materials", "uak-niagara", "uak-physics", "uak-audio",
+        "uak-editor-tools", "uak-game-features", "uak-localization",
+        "uak-cameras", "uak-sequencer",
+    )
+    builtin = roster.load_builtin("skill")
+    missing = [s for s in expected_new if s not in builtin]
+    bad_meta = [(s, len(builtin[s].template.splitlines()), roster.validate_skill(builtin[s]))
+                for s in expected_new if s in builtin and
+                (roster.validate_skill(builtin[s]) or len(builtin[s].template.splitlines()) >= 500)]
+    check("S-1 all 25 new UE5 skills load cleanly, pass Agent Skills validation, and stay concise (<500 lines)",
+          not missing and not bad_meta, (missing, bad_meta))
+
+    # Feature auto-detection (positive signals + zero false positives on plain proj_template)
+    plain, _ = new_project("sk_feat_plain")
+    det_plain = detect.detect(detect.Project(os.path.join(plain, "MyGame.uproject"), "game"), E57)
+    plain_extra = [f for f in ("animation", "game_features", "localization", "sequencer") if f in det_plain.features]
+
+    rich, _ = new_project("sk_feat_rich")
+    os.makedirs(os.path.join(rich, "Plugins", "GameFeatures", "MyGF"), exist_ok=True)
+    os.makedirs(os.path.join(rich, "Content", "Localization", "Game"), exist_ok=True)
+    os.makedirs(os.path.join(rich, "Content", "Cinematics"), exist_ok=True)
+    uproj_path = os.path.join(rich, "MyGame.uproject")
+    uproj = json.loads(read(uproj_path))
+    uproj["Plugins"] = [{"Name": "PoseSearch", "Enabled": True}, {"Name": "MovieRenderPipeline", "Enabled": True}]
+    write(uproj_path, json.dumps(uproj, indent=2) + "\n")
+    det_rich = detect.detect(detect.Project(uproj_path, "game"), E57)
+    rich_missing = [f for f in ("animation", "game_features", "localization", "sequencer") if f not in det_rich.features]
+    check("S-2 detect.guess_features auto-detects animation, game_features, localization and sequencer without false positives",
+          not plain_extra and not rich_missing and
+          all(f in profile.FEATURES for f in ("animation", "game_features", "localization", "sequencer")),
+          (plain_extra, rich_missing, det_plain.features, det_rich.features))
+
+    # Full combo gating, role routing, reference copying, read-only walls, and ROOT_BUDGET
+    reg = adapters.load_registry()
+    all_agents = OrderedDict((k, reg[k]) for k in reg)
+    all_meta = [OrderedDict([("id", a.id), ("name", a.name)]) for a in all_agents.values()]
+    ans = profile.default_answers(det_plain)
+    ans.update({"editor_link": "bridge", "editor_consent": True, "lang": "hybrid", "game_mode": "multi",
+                "net_topology": "both", "net_backend": "eos", "features": list(profile.FEATURES),
+                "autonomy": "ask", "delegation": "strict", "hooks": True, "agents": list(reg)})
+    facts = profile.build_facts(det_plain, ans, all_meta)
+    res_full = generate.build(det_plain, ans, facts, all_agents, None, strict=True)
+    out_map = dict((o.path, getattr(o, "content", "")) for o in res_full.outputs)
+    active_ids = set(res_full.roster.skills)
+    all_present = all(s in active_ids for s in expected_new)
+    refs_ok = all(".claude/skills/%s/references/" % s in "\n".join(out_map)
+                  for s in ("uak-api-check", "uak-cpp-audit", "uak-data-validation", "uak-bp-interop",
+                            "uak-data-assets", "uak-enhanced-input", "uak-gas", "uak-ui", "uak-ai",
+                            "uak-animation", "uak-savegame", "uak-async", "uak-editor-tools"))
+    stray_tags = [p for p, t in out_map.items() if "/skills/" in p and ("{{" in t or "{%" in t)]
+    rev = res_full.roster.roles["code-reviewer"]
+    rev_skills = set(rev.meta.get("skills") or [])
+    rev_ro_ok = (bool(rev.meta.get("readonly")) and
+                 {"uak-api-check", "uak-cpp-audit", "uak-gas", "uak-async", "uak-localization"} <= rev_skills and
+                 "uak-visual-check" not in rev_skills and "uak-editor-tools" not in rev_skills)
+    dir_skills = set(res_full.roster.roles["director"].meta.get("skills") or [])
+    gp_skills = set(res_full.roster.roles["gameplay-engineer"].meta.get("skills") or [])
+    wb_skills = set(res_full.roster.roles["world-builder"].meta.get("skills") or [])
+    ta_skills = set(res_full.roster.roles["tech-artist"].meta.get("skills") or [])
+    routing_ok = ({"uak-api-check", "uak-engine-upgrade"} <= dir_skills and
+                  {"uak-cpp-audit", "uak-cameras", "uak-physics", "uak-savegame"} <= gp_skills and
+                  {"uak-world", "uak-pcg", "uak-sequencer"} <= wb_skills and
+                  {"uak-materials", "uak-niagara", "uak-animation"} <= ta_skills)
+    check("S-3 all 25 new skills render cleanly with references, route to expected roles, and preserve code-reviewer read-only wall",
+          all_present and refs_ok and not stray_tags and not res_full.roster.warnings and rev_ro_ok and routing_ok,
+          (all_present, refs_ok, stray_tags[:5], res_full.roster.warnings, rev_ro_ok, routing_ok))
+
+    # Gating: minimal BP-only without editor_link & plugin project exclude gated skills
+    ans_bp = profile.default_answers(det_plain)
+    ans_bp.update({"editor_link": "none", "lang": "bp", "features": [], "agents": ["claude"]})
+    en_c = OrderedDict([("claude", reg["claude"])])
+    meta_c = [OrderedDict([("id", "claude"), ("name", reg["claude"].name)])]
+    res_bp = generate.build(det_plain, ans_bp, profile.build_facts(det_plain, ans_bp, meta_c), en_c, None, strict=True)
+    bp_ids = set(res_bp.roster.skills)
+    bp_gate_ok = ({"uak-api-check", "uak-data-validation", "uak-data-assets", "uak-savegame",
+                   "uak-engine-upgrade", "uak-physics", "uak-editor-tools", "uak-cameras"} <= bp_ids and
+                  not ({"uak-cpp-audit", "uak-bp-interop", "uak-async", "uak-visual-check", "uak-gas",
+                        "uak-ui", "uak-ai", "uak-animation", "uak-world", "uak-pcg", "uak-materials",
+                        "uak-niagara", "uak-audio", "uak-game-features", "uak-localization", "uak-sequencer"} & bp_ids))
+    plug_dir = os.path.join(WORK, "sk_plugin_proj")
+    os.makedirs(os.path.join(plug_dir, "Source", "MyPlug", "Public"), exist_ok=True)
+    write(os.path.join(plug_dir, "MyPlug.uplugin"),
+          '{"FileVersion": 3, "Version": 1, "VersionName": "1.0", "EngineVersion": "5.8.0", "Modules": [{"Name": "MyPlug", "Type": "Runtime"}]}\n')
+    det_plug = detect.detect(detect.Project(os.path.join(plug_dir, "MyPlug.uplugin"), "plugin"), E58)
+    ans_plug = profile.default_answers(det_plug)
+    ans_plug.update({"lang": "cpp", "editor_link": "none", "features": [], "agents": ["claude"]})
+    res_plug = generate.build(det_plug, ans_plug, profile.build_facts(det_plug, ans_plug, meta_c), en_c, None, strict=True)
+    plug_ids = set(res_plug.roster.skills)
+    plug_gate_ok = "uak-cameras" not in plug_ids and "uak-cpp-audit" in plug_ids and "uak-api-check" in plug_ids
+    check("S-4 skill requires: gating cleanly excludes C++, editor_link, feature-gated, and game-only skills when inapplicable",
+          bp_gate_ok and plug_gate_ok, (sorted(bp_ids), sorted(plug_ids)))
+
+    # Touch-ups in uak-editor and uak-logs
+    ed_skill = out_map.get(".claude/skills/uak-editor/SKILL.md", "")
+    log_skill = out_map.get(".claude/skills/uak-logs/SKILL.md", "")
+    check("S-5 uak-editor carries live-editor crash guards and uak-logs carries Visual Logger and Gameplay Debugger",
+          "### Live-editor crash guards" in ed_skill and "Stop PIE before asset edits" in ed_skill and
+          "Save Niagara and MetaSound assets before PIE" in ed_skill and "BP_Foo.BP_Foo_C" in ed_skill and
+          "Visual Logger" in log_skill and "UE_VLOG" in log_skill and "Gameplay Debugger" in log_skill and
+          "EnableGDT" in log_skill, (bool(ed_skill), bool(log_skill)))
+
+    # ROOT_BUDGET under worst-case parent workspace + all 21 agents + all 18 features
+    parent_ws = os.path.join(WORK, "sk_parent_ws")
+    parent_game = os.path.join(parent_ws, "MyGameProjectFolder2")
+    testpaths.copy_fixture(TEMPLATE, parent_game)
+    det_par = detect.detect(detect.Project(os.path.join(parent_game, "MyGame.uproject"), "game"), E57)
+    det_par.vcs, det_par.vcs_root, det_par.workspace = "perforce", parent_ws, parent_ws
+    ans_par = dict(ans, workspace="..")
+    res_par = generate.build(det_par, ans_par, profile.build_facts(det_par, ans_par, all_meta),
+                             all_agents, None, strict=True)
+    par_agents = dict((o.path, getattr(o, "content", "")) for o in res_par.outputs).get("AGENTS.md", "")
+    full_agents = out_map.get("AGENTS.md", "")
+    check("S-6 root AGENTS.md stays within ROOT_BUDGET with all 43 active game skills (full list in project folder, compact skills_short in parent folder)",
+          len(full_agents.encode("utf-8")) <= generate.ROOT_BUDGET and "- `uak-gameplay-engineer`: " in full_agents and
+          len(par_agents.encode("utf-8")) <= generate.ROOT_BUDGET and ".agents/skills/<name>/SKILL.md" in par_agents,
+          (len(full_agents.encode("utf-8")), len(par_agents.encode("utf-8"))))
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -21023,7 +21153,7 @@ def main():
                t_101_patch_audit, t_102_project_rules, t_103_review_fixes, t_104_audit_fixes,
                t_1043_overlay_and_antigravity, t_1044_sweep_bar, t_1045_multisession,
                t_1046_antigravity_and_ephemeral, t_1047_antigravity_hardening, t_1049_kit_problems,
-               t_1050_codex_astra):
+               t_1050_codex_astra, t_ue5_skills):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:
