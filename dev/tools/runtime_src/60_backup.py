@@ -35,7 +35,63 @@ def _same_file(a, b):
         return False
 
 
-_STAMP_DIR_RX = _rx(r"^\d{8}-\d{6}(?:-\d+)?(?:-before-undo)?$")      # a snapshot folder `uak backup` made
+_STAMP_DIR_RX = _rx(r"^(\d{8}-\d{6})(?:-(\d+))?(?:-before-undo(?:-(\d+))?)?$")  # a snapshot folder `uak backup` made
+_LEGACY_BACKUP_DEST_RX = _rx(r"(?:^|/)agentkit/\.local/backups/([^/]+/.+)$", re.I)
+
+
+def _backup_entry_sort_key(e):
+    ts = e.get("ts")
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        num = float(ts)
+    else:
+        parsed = _parse_iso(e.get("t"))
+        num = float(parsed) if parsed is not None else 0.0
+    return (num, str(e.get("t", "")))
+
+
+def _resolve_backup_dest(project, entry):
+    """Resolve a snapshot file's path inside AgentKit/.local/backups/ (supports portable dest_rel and moved legacy entries).
+    Returns the resolved path strictly under backups_root(project), or None if tampered/external."""
+    if not isinstance(entry, dict):
+        return None
+    root = os.path.realpath(backups_root(project))
+    root_prefix = os.path.normcase(root) + os.sep
+
+    def _safe_under(rel_posix):
+        if not isinstance(rel_posix, str) or not rel_posix:
+            return None
+        norm = rel_posix.replace("\\", "/")
+        if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+            return None
+        parts = [seg for seg in norm.split("/") if seg]
+        if len(parts) < 2 or any(seg in (".", "..") for seg in parts):
+            return None
+        cand = os.path.join(root, *parts)
+        try:
+            real = os.path.realpath(cand)
+        except (TypeError, ValueError, OSError):
+            return None
+        if not os.path.normcase(real).startswith(root_prefix):
+            return None
+        return cand
+
+    if "dest_rel" in entry:
+        # Never fall back to absolute dest if dest_rel was explicitly present and tampered.
+        return _safe_under(entry.get("dest_rel"))
+    raw = str(entry.get("dest") or "")
+    if not raw:
+        return None
+    try:
+        real_raw = os.path.realpath(raw)
+        if os.path.normcase(real_raw).startswith(root_prefix):
+            return raw
+    except (TypeError, ValueError, OSError):
+        pass
+    m = _LEGACY_BACKUP_DEST_RX.search(raw.replace("\\", "/"))
+    if not m:
+        return None
+    cand = _safe_under(m.group(1))
+    return cand if (cand and os.path.isfile(cand)) else None
 
 
 def _snapshot_of(entry, rel, full):
@@ -58,7 +114,7 @@ def _file_sha256(path):
 def _snapshot_problem(project, snap):
     """Why a snapshot must not be put back, or "": its copy is not in the snapshot folder, or its bytes changed since
     `uak backup` took it (6.9: a snapshot an agent edited would otherwise go back over the file by a restore)."""
-    dest = str(snap.get("dest") or "")
+    dest = _resolve_backup_dest(project, snap)
     root = os.path.realpath(backups_root(project))
     if not dest or not os.path.normcase(os.path.realpath(dest)).startswith(os.path.normcase(root) + os.sep):
         return "its snapshot is not in AgentKit/.local/backups/ (the index line is not one `uak backup` wrote)"
@@ -147,7 +203,16 @@ def _backup_io_retry(fn, retries=4, delay=0.15):
             time.sleep(delay * (attempt + 1))
 
 
-def _backup_atomic_copy(src, dst):
+def _backup_posix_mode(path):
+    if IS_WINDOWS:
+        return None
+    try:
+        return stat.S_IMODE(os.stat(path).st_mode) & 0o777
+    except OSError:
+        return None
+
+
+def _backup_atomic_copy(src, dst, mode=None):
     """Copy `src` onto `dst` via a short temp file in dst's folder so a locked target is never half-written."""
     folder = os.path.dirname(dst) or "."
     _backup_io_retry(lambda: ensure_dir(folder))
@@ -157,6 +222,11 @@ def _backup_atomic_copy(src, dst):
         if os.path.exists(dst):
             try:
                 shutil.copymode(dst, tmp)
+            except OSError:
+                pass
+        elif not IS_WINDOWS and isinstance(mode, int) and not isinstance(mode, bool):
+            try:
+                os.chmod(tmp, (mode & 0o777) | stat.S_IRUSR | stat.S_IWUSR)
             except OSError:
                 pass
         _backup_io_retry(lambda: os.replace(tmp, dst))
@@ -184,7 +254,12 @@ def _read_backup_index(project):
             obj = json.loads(line)
         except ValueError:
             continue
-        if isinstance(obj, dict) and os.path.isfile(obj.get("dest", "")):
+        if not isinstance(obj, dict):
+            continue
+        resolved = _resolve_backup_dest(project, obj)
+        raw = str(obj.get("dest") or "")
+        # Retain forged external files too so _snapshot_problem() explicitly refuses them instead of skipping silently.
+        if (resolved and os.path.isfile(resolved)) or (raw and os.path.isfile(raw)):
             out.append(obj)
     return out
 
@@ -199,22 +274,43 @@ def _backups_keep(a=None):
     return BACKUPS_KEEP
 
 
-def _prune_backups(project, keep=BACKUPS_KEEP):
+def _stamp_order_key(root, name):
+    m = _STAMP_DIR_RX.match(name)
+    try:
+        mt = os.path.getmtime(os.path.join(root, name))
+    except OSError:
+        mt = 0.0
+    if not m:
+        return (mt, name, 0, 0, 0)
+    base, n1, n2 = m.group(1), m.group(2), m.group(3)
+    return (mt, base, int(n1 or 1), 1 if "-before-undo" in name else 0, int(n2 or 0))
+
+
+def _prune_backups(project, keep=BACKUPS_KEEP, keep_stamp=None):
     """Keep the newest `keep` snapshot folders, and every folder of the current task when it started in the last two
     weeks (`uak backup --restore --task` needs each file's first snapshot of the task, however many came after)."""
     root = backups_root(project)
     try:
-        stamps = sorted(d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d))) if os.path.isdir(root) else []
+        stamps = [d for d in os.listdir(root)
+                  if os.path.isdir(os.path.join(root, d)) and _STAMP_DIR_RX.match(d)] if os.path.isdir(root) else []
     except OSError:
         return
-    since = str(load_session(project).get("task_started") or "")
-    started = _parse_iso(since)
+    stamps.sort(key=lambda d: _stamp_order_key(root, d))
+    sess = load_session(project)
+    started_ts = sess.get("task_started_ts")
+    if not isinstance(started_ts, (int, float)) or isinstance(started_ts, bool):
+        started_ts = _parse_iso(str(sess.get("task_started") or ""))
     # a task older than two weeks (nobody ran `uak start` since) protects nothing: the folder must not grow forever
-    recent = started is not None and time.time() - started < 14 * 86400
-    task_floor = since[:19].replace("-", "").replace(":", "").replace("T", "-") if recent else ""
+    recent = started_ts is not None and time.time() - float(started_ts) < 14 * 86400
     for old in stamps[:-keep] if len(stamps) > keep else []:
-        if task_floor and old[:15] >= task_floor:
+        if keep_stamp and old == keep_stamp:
             continue
+        if recent:
+            try:
+                if _dir_max_mtime(os.path.join(root, old)) >= float(started_ts):
+                    continue
+            except OSError:
+                pass
         shutil.rmtree(os.path.join(root, old), ignore_errors=True)
 
 
@@ -226,7 +322,7 @@ def cmd_backup(ctx, a):
         if a.files:
             wanted = [_backup_rel(p, f) for f in a.files]
             entries = [e for e in entries if any(_snapshot_of(e, rel, full) for rel, full in wanted)]
-        entries.sort(key=lambda e: e.get("t", ""), reverse=True)
+        entries.sort(key=_backup_entry_sort_key, reverse=True)
         if a.json:
             OUT.result({"root": root, "snapshots": entries})
             return EXIT_OK
@@ -242,12 +338,15 @@ def cmd_backup(ctx, a):
     if not a.files:
         raise UakError("give the files to snapshot: uak backup <file> [<file>...]", EXIT_USAGE,
                        hint="Snapshot a checked-out file you or the human already changed before changing it again.")
-    stamp = _new_stamp(root)
-    done = []
+    resolved_files = []
     for f in a.files:
         rel, full = _backup_rel(p, f)
         if not os.path.isfile(full):
             raise UakError("not a file: %s" % f, EXIT_USAGE)
+        resolved_files.append((f, rel, full))
+    stamp = _new_stamp(root)
+    done = []
+    for f, rel, full in resolved_files:
         try:
             size = _backup_io_retry(lambda: os.path.getsize(full))
         except (OSError, IOError) as exc:
@@ -258,6 +357,7 @@ def cmd_backup(ctx, a):
                                 "permissions, then retry.")
         if size > BACKUP_WARN_MB * 1024 * 1024:
             OUT.warn("%s is %d MB; the snapshot takes as much disk" % (rel, size // (1024 * 1024)))
+        dest_rel = "%s/%s" % (stamp, rel)
         dest = os.path.join(root, stamp, *rel.split("/"))
         announce(["copy", full, dest])
         if not OUT.dry_run:
@@ -267,10 +367,18 @@ def cmd_backup(ctx, a):
                 # copyfile: a read-only (checked-in) source gives a writable copy
                 _backup_io_retry(lambda: shutil.copyfile(full, dest))
                 copied = True
+                fmode = _backup_posix_mode(full)
+                if fmode is not None:
+                    try:
+                        os.chmod(dest, (fmode & 0o777) | stat.S_IRUSR | stat.S_IWUSR)
+                    except OSError:
+                        pass
                 digest = _backup_io_retry(lambda: _file_sha256(dest))
-                line = json.dumps({"t": iso_now(), "ts": round(time.time(), 3), "stamp": stamp, "rel": rel,
-                                   "source": full, "dest": dest, "size": size, "sha256": digest},
-                                  sort_keys=True) + "\n"
+                rec = {"t": iso_now(), "ts": round(time.time(), 3), "stamp": stamp, "rel": rel,
+                       "source": full, "dest": dest, "dest_rel": dest_rel, "size": size, "sha256": digest}
+                if fmode is not None:
+                    rec["mode"] = fmode
+                line = json.dumps(rec, sort_keys=True) + "\n"
                 def _append_idx():
                     with open(_backup_index(p), "a", encoding="utf-8") as idx:
                         idx.write(line)
@@ -289,7 +397,7 @@ def cmd_backup(ctx, a):
         done.append({"file": rel, "snapshot": dest, "size": size})
     keep = _backups_keep(a)
     if not OUT.dry_run:
-        _prune_backups(p, keep)
+        _prune_backups(p, keep, keep_stamp=stamp)
     if a.json:
         OUT.result({"ok": True, "stamp": stamp, "snapshots": done, "keep": keep})
     else:
@@ -347,7 +455,7 @@ def _backup_restore_task(ctx, a, p):
     # a safety snapshot an earlier undo took is no state of this task (6.9: one taken in the second the task began
     # counted as the task's first snapshot of its file)
     for e in sorted((e for e in _read_backup_index_raw(p) if in_task(e) and e.get("note") != "before task undo"),
-                    key=lambda e: (e.get("t", ""), e.get("ts") or 0)):
+                    key=_backup_entry_sort_key):
         earliest.setdefault(e["rel"], e)
     outside_source = {rel: e["source"] for rel, e in earliest.items() if rel.startswith("_outside_/") and e.get("source")}
 
@@ -389,7 +497,9 @@ def _backup_restore_task(ctx, a, p):
                                  "--stamp %s" % (changed_at, snap.get("t"), way_back, _shell_quote(shown),
                                                  snap.get("stamp"))))
             continue
-        if not os.path.isfile(snap.get("dest", "")):
+        snap_dest = _resolve_backup_dest(p, snap)
+        raw_dest = str(snap.get("dest") or "")
+        if not (snap_dest and os.path.isfile(snap_dest)) and not (raw_dest and os.path.isfile(raw_dest)):
             name = _shell_quote(snap["source"] if rel.startswith("_outside_/") and snap.get("source") else rel)
             refused.append((rel, "its first snapshot of this task was pruned (--keep): pick a later one with "
                                  "`uak backup --list %s` and `--restore %s --stamp STAMP`, or use version control"
@@ -415,12 +525,12 @@ def _backup_restore_task(ctx, a, p):
         if readonly:
             refused.append((rel, "read-only, not opened in version control (Perforce: `p4 edit` it first)"))
             continue
-        plan.append((rel, full, snap))
+        plan.append((rel, full, snap, snap_dest))
     task_name = session.get("task_name") or ""
     if not a.json:
         OUT.text("Undoing task %s (started %s)%s." % ("'%s'" % task_name if task_name else "(no name)", since,
                                                       "; dry run, nothing changes" if OUT.dry_run else ""))
-        started = _parse_iso(since)
+        started = since_ts if isinstance(since_ts, (int, float)) and not isinstance(since_ts, bool) else _parse_iso(since)
         if not task_name or (started is not None and time.time() - started > 86400):
             OUT.text("Check that this is the task you mean: %s. A task begins with `uak start`."
                      % ("it has no name" if not task_name else "it began more than a day ago"))
@@ -449,17 +559,27 @@ def _backup_restore_task(ctx, a, p):
             n += 1
         safety_written = 0
         try:
-            for rel, full, _snap in plan:
+            for rel, full, _snap, _sdest in plan:
                 if not os.path.isfile(full):
                     continue
+                dest_rel = "%s/%s" % (safety, rel)
                 dest = os.path.join(root, safety, *rel.split("/"))
                 _backup_io_retry(lambda d=dest: ensure_dir(os.path.dirname(d)))
                 _backup_io_retry(lambda f_src=full, d=dest: shutil.copyfile(f_src, d))
+                fmode = _backup_posix_mode(full)
+                if fmode is not None:
+                    try:
+                        os.chmod(dest, (fmode & 0o777) | stat.S_IRUSR | stat.S_IWUSR)
+                    except OSError:
+                        pass
                 fsize = _backup_io_retry(lambda f_src=full: os.path.getsize(f_src))
                 digest = _backup_io_retry(lambda d=dest: _file_sha256(d))
-                line = json.dumps({"t": iso_now(), "ts": round(time.time(), 3), "stamp": safety, "rel": rel,
-                                   "source": full, "dest": dest, "size": fsize, "sha256": digest,
-                                   "note": "before task undo"}, sort_keys=True) + "\n"
+                rec = {"t": iso_now(), "ts": round(time.time(), 3), "stamp": safety, "rel": rel,
+                       "source": full, "dest": dest, "dest_rel": dest_rel, "size": fsize, "sha256": digest,
+                       "note": "before task undo"}
+                if fmode is not None:
+                    rec["mode"] = fmode
+                line = json.dumps(rec, sort_keys=True) + "\n"
                 def _append_safety(ln=line):
                     with open(_backup_index(p), "a", encoding="utf-8") as idx:
                         idx.write(ln)
@@ -472,11 +592,11 @@ def _backup_restore_task(ctx, a, p):
                            hint="Close any program holding the file open (such as Unreal Editor) or check folder "
                                 "permissions, then retry.")
     restored = []
-    for rel, full, snap in plan:
-        announce(["copy", snap["dest"], full])
+    for rel, full, snap, snap_dest in plan:
+        announce(["copy", snap_dest, full])
         if not OUT.dry_run:
             try:
-                _backup_atomic_copy(snap["dest"], full)
+                _backup_atomic_copy(snap_dest, full, mode=snap.get("mode"))
             except (OSError, IOError) as exc:
                 refused.append((rel, "could not be written (%s); the current version is in %s" % (exc, safety)))
                 continue
@@ -485,7 +605,7 @@ def _backup_restore_task(ctx, a, p):
                                    "tool": "backup --restore --task", "kind": "edit", "paths": [rel], "session": ""})
             except (OSError, IOError):
                 pass
-        restored.append({"file": rel, "from": snap["dest"], "stamp": snap.get("stamp")})
+        restored.append({"file": rel, "from": snap_dest, "stamp": snap.get("stamp")})
     data = {"ok": not refused, "task": task_name, "task_started": since, "restored": restored,
             "hooks": hooks_log_exists, "safety_snapshot": safety,
             "refused": [{"file": r, "why": w} for r, w in refused], "no_snapshot": no_snapshot,
@@ -524,11 +644,12 @@ def _backup_restore(ctx, a, p):
         if not cands:
             raise UakError("no snapshot of %s%s" % (rel, " at stamp %s" % a.stamp if a.stamp else ""), EXIT_USAGE,
                            hint="uak backup --list %s" % f)
-        snap = sorted(cands, key=lambda e: e.get("t", ""))[-1]
+        snap = sorted(cands, key=_backup_entry_sort_key)[-1]
         problem = _snapshot_problem(p, snap)
         if problem:
             raise UakError("cannot restore %s from snapshot %s: %s" % (rel, snap.get("stamp"), problem), EXIT_FAIL,
                            hint="uak backup --list %s shows the other snapshots of it" % f)
+        snap_dest = _resolve_backup_dest(p, snap)
         ext = os.path.splitext(full)[1].lower()
         if ext in BINARY_ASSET_EXTS and not a.force:
             st = editor_state(p)
@@ -549,10 +670,10 @@ def _backup_restore(ctx, a, p):
         if readonly:
             raise UakError("%s is read-only (not opened in version control); uak never clears the read-only bit"
                            % rel, EXIT_USAGE, hint="Open it first (Perforce: `p4 edit`), then restore.")
-        announce(["copy", snap["dest"], full])
+        announce(["copy", snap_dest, full])
         if not OUT.dry_run:
             try:
-                _backup_atomic_copy(snap["dest"], full)
+                _backup_atomic_copy(snap_dest, full, mode=snap.get("mode"))
             except (OSError, IOError) as exc:
                 raise UakError("cannot restore %s: %s" % (rel, exc), EXIT_ENV,
                                hint="Close any program holding the file open (such as Unreal Editor) or check folder "
@@ -563,7 +684,7 @@ def _backup_restore(ctx, a, p):
                                    "paths": [full.replace(os.sep, "/") if rel.startswith("_outside_/") else rel]})
             except (OSError, IOError):
                 pass
-        restored.append({"file": rel, "from": snap["dest"], "stamp": snap.get("stamp")})
+        restored.append({"file": rel, "from": snap_dest, "stamp": snap.get("stamp")})
     if a.json:
         OUT.result({"ok": True, "restored": restored})
     else:

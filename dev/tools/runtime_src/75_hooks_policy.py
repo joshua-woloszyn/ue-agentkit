@@ -648,7 +648,8 @@ KIT_LOCAL_FILES = ("touched.jsonl", "hooks.log", "hooks.log.1", "machine.json", 
                     # 9.9-10.46: subagent role attribution & state, unreadable-patch bounce counter, rules-diff marker,
                     # last-test pass record (`uak test --last`), and shell-to-session attribution map
                     "subagent-names.jsonl", "subagents.json", "subagents.lock", "patch-bounces.json",
-                    "rules-diff.json", "last-test.json", "shell-sessions.json")
+                    "rules-diff.json", "last-test.json", "shell-sessions.json",
+                    "session.lock", "handoff.lock", "problems.lock")
 # 6.8: the program's compiled form, kept by AgentKit/tools/uak.py (uak_start.py) as uak-code-<python>.bin: whoever
 # writes it decides what every hook does, like python.txt
 KIT_CODE_PREFIX = "uak-code-"

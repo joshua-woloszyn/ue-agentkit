@@ -649,15 +649,291 @@ def spawn_detached(cmd, cwd=None, log_path=None, hidden_console=False, quiet=Fal
 
 
 def pid_alive(pid):
-    if not pid:
+    if isinstance(pid, bool) or pid is None:
+        return False
+    try:
+        n = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if n <= 0:
         return False
     if IS_WINDOWS:
-        rc, out = capture(["tasklist", "/FI", "PID eq %d" % int(pid), "/FO", "CSV", "/NH"])
-        return rc == 0 and ('"%d"' % int(pid)) in out
+        try:
+            import ctypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+            k32.GetExitCodeProcess.restype = ctypes.c_int
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = ctypes.c_int
+            h = k32.OpenProcess(0x1000, 0, n)       # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED => alive
+            try:
+                code = ctypes.c_uint32(0)
+                if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return True
+                return code.value == 259            # STILL_ACTIVE
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return False
     try:
-        os.kill(int(pid), 0)
-        return True
+        os.kill(n, 0)
     except OSError as e:
         return e.errno == errno.EPERM
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/%d/stat" % n, "r", encoding="utf-8", errors="replace") as f:
+                stat_txt = f.read()
+            rp = stat_txt.rfind(")")
+            if rp >= 0:
+                rest = stat_txt[rp + 1:].lstrip()
+                if rest and rest[0] in ("Z", "X"):
+                    return False
+        except FileNotFoundError:
+            if os.path.exists("/proc/self/stat"):
+                return False
+        except OSError:
+            return True
+    elif sys.platform == "darwin":
+        try:
+            p = subprocess.run(["ps", "-o", "stat=", "-p", str(n)], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, timeout=3)
+            st = (p.stdout or b"").decode("utf-8", "replace").strip()
+            if st and st[0] == "Z":
+                return False
+        except (OSError, subprocess.SubprocessError):
+            return True
+    return True
+
+
+class _LocalLock(object):
+    """Cross-platform binary advisory file lock under AgentKit/.local/ (never unlinks the lockfile)."""
+
+    def __init__(self, path, timeout=10.0, best_effort=False):
+        self.path = path
+        self.timeout = float(timeout)
+        self.best_effort = bool(best_effort)
+        self.fp = None
+        self.locked = False
+
+    def __enter__(self):
+        try:
+            ensure_dir(os.path.dirname(self.path))
+            self.fp = open(self.path, "a+b")
+            self.fp.seek(0, os.SEEK_END)
+            if self.fp.tell() == 0:
+                self.fp.write(b"\0")
+                self.fp.flush()
+        except (OSError, IOError):
+            self.fp = None
+            if self.best_effort:
+                return self
+            raise
+        deadline = time.time() + self.timeout
+        step = 0
+        while True:
+            try:
+                if IS_WINDOWS:
+                    import msvcrt
+                    self.fp.seek(0)
+                    msvcrt.locking(self.fp.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self.fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.locked = True
+                return self
+            except (OSError, IOError):
+                if time.time() >= deadline:
+                    try:
+                        self.fp.close()
+                    except (OSError, IOError):
+                        pass
+                    self.fp = None
+                    if self.best_effort:
+                        return self
+                    raise UakError("timed out waiting for lock %s" % self.path, EXIT_ENV)
+                step += 1
+                time.sleep(0.01 + ((os.getpid() + step) % 4) * 0.004)
+
+    def __exit__(self, _et, _ev, _tb):
+        if self.fp is not None:
+            if self.locked:
+                try:
+                    if IS_WINDOWS:
+                        import msvcrt
+                        self.fp.seek(0)
+                        msvcrt.locking(self.fp.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(self.fp.fileno(), fcntl.LOCK_UN)
+                except (OSError, IOError):
+                    pass
+                self.locked = False
+            try:
+                self.fp.close()
+            except (OSError, IOError):
+                pass
+            self.fp = None
+
+
+LOCAL_TEST_REPORTS_KEEP = 20
+LOCAL_LOGS_KEEP = 40
+LOCAL_JOBS_KEEP = 40
+LOCAL_PRUNE_MIN_AGE = 12 * 3600
+
+
+def _dir_max_mtime(path):
+    try:
+        best = os.path.getmtime(path)
+    except OSError:
+        return 0.0
+    try:
+        for name in os.listdir(path):
+            try:
+                mt = os.path.getmtime(os.path.join(path, name))
+                if mt > best:
+                    best = mt
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return best
+
+
+def _prune_test_reports(project, keep=LOCAL_TEST_REPORTS_KEEP, min_age=LOCAL_PRUNE_MIN_AGE):
+    if OUT.dry_run:
+        return
+    try:
+        root = os.path.join(project.local_dir, "test-reports")
+        if not os.path.isdir(root):
+            return
+        keep_paths = set()
+        last = load_json_or(os.path.join(project.local_dir, "last-test.json"), None)
+        if isinstance(last, dict) and last.get("report_dir"):
+            keep_paths.add(os.path.normcase(os.path.realpath(str(last["report_dir"]))))
+        now = time.time()
+        dirs = []
+        for name in os.listdir(root):
+            full = os.path.join(root, name)
+            if os.path.isdir(full):
+                dirs.append((_dir_max_mtime(full), full))
+        dirs.sort(key=lambda kv: (kv[0], kv[1]))
+        if len(dirs) <= keep:
+            return
+        for mt, full in dirs[:-keep]:
+            if os.path.normcase(os.path.realpath(full)) in keep_paths:
+                continue
+            if now - mt < min_age:
+                continue
+            shutil.rmtree(full, ignore_errors=True)
+    except (OSError, IOError):
+        pass
+
+
+def _prune_local_logs(project, keep=LOCAL_LOGS_KEEP, min_age=LOCAL_PRUNE_MIN_AGE):
+    if OUT.dry_run:
+        return
+    try:
+        root = os.path.join(project.local_dir, "logs")
+        if not os.path.isdir(root):
+            return
+        now = time.time()
+        files = []
+        for name in os.listdir(root):
+            full = os.path.join(root, name)
+            if os.path.isfile(full):
+                try:
+                    files.append((os.path.getmtime(full), full))
+                except OSError:
+                    pass
+        files.sort(key=lambda kv: (kv[0], kv[1]))
+        if len(files) <= keep:
+            return
+        for mt, full in files[:-keep]:
+            if now - mt < min_age:
+                continue
+            try:
+                os.remove(full)
+            except OSError:
+                pass
+    except (OSError, IOError):
+        pass
+
+
+def _prune_local_tmp(project, min_age=LOCAL_PRUNE_MIN_AGE):
+    if OUT.dry_run:
+        return
+    try:
+        root = os.path.join(project.local_dir, "tmp")
+        if not os.path.isdir(root):
+            return
+        now = time.time()
+        for name in os.listdir(root):
+            if not (name.startswith("uak_") and name.endswith(".py")):
+                continue
+            full = os.path.join(root, name)
+            if os.path.isfile(full):
+                try:
+                    if now - os.path.getmtime(full) >= min_age:
+                        os.remove(full)
+                except OSError:
+                    pass
+    except (OSError, IOError):
+        pass
+
+
+def _prune_local_jobs(project, keep=LOCAL_JOBS_KEEP, min_age=LOCAL_PRUNE_MIN_AGE):
+    if OUT.dry_run:
+        return
+    try:
+        root = os.path.join(project.local_dir, "jobs")
+        if not os.path.isdir(root):
+            return
+        now = time.time()
+        candidates = []
+        for path in glob_in(root, "*.json"):
+            info = load_json_or(path, None)
+            if not isinstance(info, dict):
+                continue
+            st = info.get("status")
+            if st in ("starting", "running", "orphaned"):
+                continue
+            if pid_alive(info.get("runner_pid")) or pid_alive(info.get("pid")):
+                continue
+            log_p = path[:-5] + ".log"
+            mt = 0.0
+            for fp in (path, log_p):
+                try:
+                    if os.path.exists(fp):
+                        mt = max(mt, os.path.getmtime(fp))
+                except OSError:
+                    pass
+            candidates.append((mt, path, log_p))
+        candidates.sort(key=lambda t: (t[0], t[1]))
+        if len(candidates) <= keep:
+            return
+        for mt, jp, lp in candidates[:-keep]:
+            if now - mt < min_age:
+                continue
+            for fp in (jp, lp):
+                try:
+                    if os.path.exists(fp):
+                        os.remove(fp)
+                except OSError:
+                    pass
+    except (OSError, IOError):
+        pass
+
+
+def _prune_local_scratch(project):
+    if OUT.dry_run:
+        return
+    _prune_test_reports(project)
+    _prune_local_logs(project)
+    _prune_local_tmp(project)
+    _prune_local_jobs(project)
 
 

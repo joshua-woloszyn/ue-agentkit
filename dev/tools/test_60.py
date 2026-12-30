@@ -21249,6 +21249,133 @@ def t_prompt_facts_and_role_refs():
           (rc, cl_rel in managed, ed_ref_rel in managed, git_out, kd_sz, link_sz, dir_sz, safety_ess_sz, rc_un))
 
 
+def t_wave2_runtime_and_backup():
+    print("\n== Wave 2: runtime retention, stale jobs, file locks, and portable backups")
+    import importlib.util
+    uak_path = os.path.join(SRC, "content", "runtime", "uak.py")
+    spec = importlib.util.spec_from_file_location("uak_wave2", uak_path)
+    uak_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(uak_mod)
+    # W2-1: pid_alive rejects bool/<=0 and catches Linux zombie child
+    z = subprocess.Popen([sys.executable, "-c", "pass"])
+    t_end = time.time() + 3.0
+    while time.time() < t_end and uak_mod.pid_alive(z.pid):
+        time.sleep(0.02)
+    z_alive = uak_mod.pid_alive(z.pid)
+    z.wait()
+    check("W2-1 pid_alive rejects bool/<=0/None and treats Linux zombie as dead",
+          uak_mod.pid_alive(os.getpid()) is True and
+          uak_mod.pid_alive(True) is False and uak_mod.pid_alive(0) is False and
+          uak_mod.pid_alive(-1) is False and uak_mod.pid_alive(None) is False and
+          z_alive is False, (z_alive,))
+
+    # W2-2: load_jobs marks dead runner+dead child lost, dead runner+live child orphaned,
+    # respects --dry-run, and never leaks _mtime to disk
+    proj, env = new_project("w2_jobs", "git")
+    os.makedirs(os.path.join(proj, "AgentKit", ".local", "jobs"), exist_ok=True)
+    write(os.path.join(proj, "AgentKit", "project.json"), json.dumps({"project": {"name": "MyGame"}}))
+    jdir = os.path.join(proj, "AgentKit", ".local", "jobs")
+    p = uak_mod.Project(proj)
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - 120))
+    write(os.path.join(jdir, "j_lost.json"), json.dumps({
+        "id": "j_lost", "kind": "build", "status": "running", "started": now_iso,
+        "runner_pid": 999998, "pid": 999997,
+    }))
+    write(os.path.join(jdir, "j_orph.json"), json.dumps({
+        "id": "j_orph", "kind": "build", "status": "running", "started": now_iso,
+        "runner_pid": 999998, "pid": os.getpid(),
+    }))
+    old_dry = uak_mod.OUT.dry_run
+    try:
+        uak_mod.OUT.dry_run = True
+        jobs_dry = {j["id"]: j for j in uak_mod.load_jobs(p)}
+        raw_after_dry = json.loads(read(os.path.join(jdir, "j_lost.json")))
+        uak_mod.OUT.dry_run = False
+        jobs_live = {j["id"]: j for j in uak_mod.load_jobs(p)}
+        raw_after_live = json.loads(read(os.path.join(jdir, "j_lost.json")))
+    finally:
+        uak_mod.OUT.dry_run = old_dry
+    check("W2-2 load_jobs handles lost/orphaned, respects --dry-run, and strips _-prefixed keys",
+          jobs_dry["j_lost"]["status"] == "lost" and raw_after_dry["status"] == "running" and
+          jobs_live["j_lost"]["status"] == "lost" and raw_after_live["status"] == "lost" and
+          not any(k.startswith("_") for k in raw_after_live) and
+          jobs_live["j_orph"]["status"] == "orphaned",
+          (raw_after_dry, raw_after_live, jobs_live.get("j_orph")))
+
+    # W2-3: mtime-based .local/ retention protects last-test.json & active jobs
+    tdir = os.path.join(proj, "AgentKit", ".local", "test-reports")
+    os.makedirs(tdir, exist_ok=True)
+    old_ts = time.time() - 90000
+    protected_dir = os.path.join(tdir, "20200101-000001")
+    os.makedirs(protected_dir)
+    os.utime(protected_dir, (old_ts, old_ts))
+    write(os.path.join(proj, "AgentKit", ".local", "last-test.json"),
+          json.dumps({"report_dir": protected_dir}))
+    for i in range(25):
+        d = os.path.join(tdir, "20260101-120000-%d" % i)
+        os.makedirs(d)
+        ts = old_ts + i * 10
+        os.utime(d, (ts, ts))
+    uak_mod._prune_test_reports(p)
+    rem_reports = set(os.listdir(tdir))
+    check("W2-3 mtime retention prunes old test-reports while protecting last-test.json and newest by mtime",
+          "20200101-000001" in rem_reports and "20260101-120000-24" in rem_reports and
+          "20260101-120000-0" not in rem_reports and len(rem_reports) == 21,
+          (len(rem_reports), sorted(rem_reports)[:5]))
+
+    # W2-4: concurrent uak handoff --open & uak problems --add lose zero updates under locks
+    proj_c, env_c = new_project("w2_locks", "git")
+    rc_s, _ = setup(proj_c, env_c, ["--yes", "--agents", "claude", "--editor-link", "none"])
+    uak_py = os.path.join(proj_c, "AgentKit", "tools", "uak.py")
+    procs = [subprocess.Popen([sys.executable, "-I", uak_py, "handoff", "--open", "item-%d" % i],
+                              cwd=proj_c, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+             for i in range(12)]
+    h_rcs = [pr.wait() for pr in procs]
+    sess = json.loads(read(os.path.join(proj_c, "AgentKit", ".local", "session.json")) or "{}")
+    h_items = {x.get("text") if isinstance(x, dict) else x for x in (sess.get("open_items") or [])}
+    p_procs = [subprocess.Popen([sys.executable, "-I", uak_py, "problems", "--add", "bug-%d" % i,
+                                 "--kind", "bug", "--text", "detail"],
+                                cwd=proj_c, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+               for i in range(10)]
+    p_rcs = [pr.wait() for pr in p_procs]
+    fb_text = read(os.path.join(proj_c, "AgentKit", ".local", "kit-feedback.md"))
+    check("W2-4 concurrent handoff --open and problems --add lose zero entries under binary locks",
+          rc_s == 0 and all(r == 0 for r in h_rcs) and all("item-%d" % i in h_items for i in range(12)) and
+          all(r == 0 for r in p_rcs) and all("bug-%d" % i in fb_text for i in range(10)),
+          (rc_s, h_rcs, len(h_items), p_rcs))
+
+    # W2-5: portable backup dest_rel survives project move, restores +x on deleted file, rejects tampered dest_rel
+    proj_a, _ = new_project("w2_bk_a", "none")
+    os.makedirs(os.path.join(proj_a, "AgentKit", ".local"), exist_ok=True)
+    write(os.path.join(proj_a, "AgentKit", "project.json"), json.dumps({"project": {"name": "MyGame"}}))
+    sh_a = os.path.join(proj_a, "Tools", "run.sh")
+    write(sh_a, "#!/bin/sh\necho ok\n")
+    os.chmod(sh_a, 0o755)
+    orig_cwd = os.getcwd()
+    try:
+        os.chdir(proj_a)
+        rc_bad = uak_mod.main(["backup", "Tools/run.sh", "Missing.txt"])
+        bdir_a = os.path.join(proj_a, "AgentKit", ".local", "backups")
+        no_partial = not os.path.exists(bdir_a) or not os.listdir(bdir_a)
+        rc_ok = uak_mod.main(["backup", "Tools/run.sh"])
+        os.chdir(os.path.dirname(proj_a))
+        proj_b = proj_a + "_moved"
+        shutil.move(proj_a, proj_b)
+        sh_b = os.path.join(proj_b, "Tools", "run.sh")
+        os.unlink(sh_b)
+        os.chdir(proj_b)
+        rc_rst = uak_mod.main(["backup", "--restore", "Tools/run.sh"])
+        rst_exec = os.path.isfile(sh_b) and bool(os.stat(sh_b).st_mode & 0o100)
+        p_b = uak_mod.Project(proj_b)
+        forged_none = uak_mod._resolve_backup_dest(p_b, {"dest_rel": "../../etc/passwd", "dest": sh_b}) is None
+        rx_ok = bool(uak_mod._STAMP_DIR_RX.match("20260101-120000-before-undo-2"))
+    finally:
+        os.chdir(orig_cwd)
+    check("W2-5 portable backup pre-validates, survives project move via dest_rel, restores +x, and rejects tampered dest_rel",
+          rc_bad != 0 and no_partial and rc_ok == 0 and rc_rst == 0 and rst_exec and forged_none and rx_ok,
+          (rc_bad, no_partial, rc_ok, rc_rst, rst_exec, forged_none, rx_ok))
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -21290,7 +21417,8 @@ def main():
                t_101_patch_audit, t_102_project_rules, t_103_review_fixes, t_104_audit_fixes,
                t_1043_overlay_and_antigravity, t_1044_sweep_bar, t_1045_multisession,
                t_1046_antigravity_and_ephemeral, t_1047_antigravity_hardening, t_1049_kit_problems,
-               t_1050_codex_astra, t_ue5_skills, t_prompt_facts_and_role_refs):
+               t_1050_codex_astra, t_ue5_skills, t_prompt_facts_and_role_refs,
+               t_wave2_runtime_and_backup):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

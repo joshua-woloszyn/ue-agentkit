@@ -3225,54 +3225,12 @@ _SUBAGENT_CONV_RX = _rx(r'\\?"(?:conversationId|conversation_id)\\?"\s*:\s*\\?"(
 _SUBAGENT_PLAIN_CONV_RX = _rx(r'\b(?:conversationId|conversation_id|conversation\s+ID)\s*[:=]\s*["\']?([A-Za-z0-9_./:-]{4,240})["\']?')
 
 
-class _SubagentsLock(object):
+class _SubagentsLock(_LocalLock):
     """Cross-platform file lock around AgentKit/.local/subagents.json (best effort; never raises or deadlocks)."""
 
     def __init__(self, project, timeout=1.5):
-        self.path = os.path.join(project.local_dir, SUBAGENTS_LOCK_FILE)
-        self.timeout = timeout
-        self.fp = None
-
-    def __enter__(self):
-        try:
-            ensure_dir(os.path.dirname(self.path))
-            self.fp = open(self.path, "a+")
-            deadline = time.time() + self.timeout
-            while True:
-                try:
-                    if IS_WINDOWS:
-                        import msvcrt
-                        self.fp.seek(0)
-                        msvcrt.locking(self.fp.fileno(), msvcrt.LK_NBLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(self.fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    return self
-                except (OSError, IOError):
-                    if time.time() >= deadline:
-                        return self
-                    time.sleep(0.025)
-        except (OSError, IOError):
-            self.fp = None
-            return self
-
-    def __exit__(self, _et, _ev, _tb):
-        if self.fp is not None:
-            try:
-                if IS_WINDOWS:
-                    import msvcrt
-                    self.fp.seek(0)
-                    msvcrt.locking(self.fp.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(self.fp.fileno(), fcntl.LOCK_UN)
-            except (OSError, IOError):
-                pass
-            try:
-                self.fp.close()
-            except (OSError, IOError):
-                pass
-            self.fp = None
+        super(_SubagentsLock, self).__init__(os.path.join(project.local_dir, SUBAGENTS_LOCK_FILE),
+                                             timeout=timeout, best_effort=True)
 
 
 def _subagents_empty():
@@ -3772,10 +3730,12 @@ def _post_tool_subagents(project, call):
             return bool(created or promoted), (created, promoted)
         created, promoted = _update_subagents(project, _mut)
         if created:
-            session = load_session(project)
-            if not session.get("task_started"):
-                _start_task_clock(session)
-                save_session(project, session)
+            def _ensure_clock(s):
+                if s.get("task_started"):
+                    return False
+                _start_task_clock(s)
+                return True
+            _update_session(project, _ensure_clock, timeout=1.5, best_effort=True)
         for prom in promoted:
             _emit_sub_event(project, "sub-start", prom, call.agent, call.session)
         for rec, need_log in created:
@@ -4280,16 +4240,20 @@ def cmd_hook(ctx, a):
                                         "agent": call.agent, "session": call.session})
             # crashes stay new (here, in `uak info` and in `uak doctor`) until `uak logs --crash` shows them
             now = iso_now()
-            session["started"] = now
-            session["start_cwd"] = call.cwd or ""       # `uak doctor` shows where the hooks last saw a session start
-            seen = session.get("hooks_seen") if isinstance(session.get("hooks_seen"), dict) else {}
-            seen[str(call.agent)] = {"t": now, "cwd": call.cwd or ""}     # per agent: the proof its hooks run here
-            session["hooks_seen"] = seen
-            if not session.get("task_started"):
-                _start_task_clock(session)
-            session.setdefault("crash_baseline", time.time() - _CRASH_FRESH_SECONDS)
-            session["host"] = call.agent
-            save_session(p, session)
+
+            def _session_start_mut(s):
+                s["started"] = now
+                s["start_cwd"] = call.cwd or ""       # `uak doctor` shows where the hooks last saw a session start
+                seen = s.get("hooks_seen") if isinstance(s.get("hooks_seen"), dict) else {}
+                seen[str(call.agent)] = {"t": now, "cwd": call.cwd or ""}     # per agent: the proof its hooks run here
+                s["hooks_seen"] = seen
+                if not s.get("task_started"):
+                    _start_task_clock(s)
+                s.setdefault("crash_baseline", time.time() - _CRASH_FRESH_SECONDS)
+                s["host"] = call.agent
+                return True
+
+            _update_session(p, _session_start_mut, timeout=1.5, best_effort=True)
             if overlay_on(p):           # 6.3: the overlay window comes with every session
                 try:
                     m = app_auto_open_mode()
@@ -4366,10 +4330,12 @@ def cmd_hook(ctx, a):
                 if call.format in EMPTY_JSON_FORMATS:
                     print("{}")
                 return EXIT_OK
-            session = load_session(p)
-            if not session.get("task_started"):
-                _start_task_clock(session)
-                save_session(p, session)
+            def _sub_clock(s):
+                if s.get("task_started"):
+                    return False
+                _start_task_clock(s)
+                return True
+            _update_session(p, _sub_clock, timeout=1.5, best_effort=True)
             append_touched(p, {"t": iso_now(), "event": event, "agent": call.agent, "who": call.who,
                                "session": call.session})
             if overlay_on(p):
@@ -4518,19 +4484,21 @@ def cmd_touched(ctx, a):
     if a.clear:
         if os.path.isfile(path) and not OUT.dry_run:
             os.remove(path)
-        session = load_session(p)
-        _start_task_clock(session)
-        session.pop("task_cl", None)
-        session.pop("task_name", None)
-        save_session(p, session)
+        def _reset_task(s):
+            _start_task_clock(s)
+            s.pop("task_cl", None)
+            s.pop("task_name", None)
+            return True
+        session = _update_session(p, _reset_task)
         OUT.info("touched-files log cleared (%s); task timer restarted at %s" % (path, session["task_started"]))
         return EXIT_OK
     if a.new_task:
-        session = load_session(p)
-        _start_task_clock(session)
-        session.pop("task_cl", None)
-        session.pop("task_name", None)
-        save_session(p, session)
+        def _new_task(s):
+            _start_task_clock(s)
+            s.pop("task_cl", None)
+            s.pop("task_name", None)
+            return True
+        session = _update_session(p, _new_task)
         OUT.info("new task started at %s (the log is kept; `uak touched` now lists only this task, --all every task)"
                  % session["task_started"])
         return EXIT_OK

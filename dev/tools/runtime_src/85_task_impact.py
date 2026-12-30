@@ -94,9 +94,8 @@ def create_task_changelist(project, description):
     if rc != 0 or not m:
         raise UakError("p4 change -i failed: %s%s"
                        % ((err.strip() or out.strip())[:300], _p4_workspace_context(project, template)), EXIT_ENV)
-    session = load_session(project)
-    session["task_cl"] = {"number": m.group(1), "description": description.strip(), "created": iso_now()}
-    save_session(project, session)
+    cl_rec = {"number": m.group(1), "description": description.strip(), "created": iso_now()}
+    _update_session(project, lambda s: (s.__setitem__("task_cl", cl_rec), True)[1])
     return m.group(1)
 
 
@@ -220,8 +219,12 @@ def cmd_cl(ctx, a):
         if status in ("submitted", "unknown"):
             OUT.warn("the task changelist %s is %s; it is no longer used" % (
                 current["number"], "submitted" if status == "submitted" else "gone (deleted or never existed)"))
-            session.pop("task_cl", None)
-            save_session(p, session)
+            def _drop_cl(s, num=current["number"]):
+                if isinstance(s.get("task_cl"), dict) and s["task_cl"].get("number") == num:
+                    s.pop("task_cl", None)
+                    return True
+                return False
+            _update_session(p, _drop_cl)
             current = None
     local = project_vcs_files(p) == "local"
     if a.reopen:
@@ -392,30 +395,32 @@ def _handoff_markdown(d, source):
 
 def write_handoff(project, source, fast=False):
     """(Re)write AgentKit/.local/handoff.md from the session state and the touched-files log. Returns the data."""
-    d = handoff_data(project, fast=fast)
     if OUT.dry_run:
-        return d
+        return handoff_data(project, fast=fast)
     ensure_dir(project.local_dir)
     path = handoff_path(project)
-    tmp = "%s.tmp%d" % (path, os.getpid())
-    retries = 4 if fast else 20
-    try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(_handoff_markdown(d, source))
-        for attempt in range(retries):      # Windows: another process may hold the note open for a moment
-            try:
-                os.replace(tmp, path)
-                break
-            except OSError:
-                if attempt == retries - 1:
-                    raise
-                time.sleep(0.05)
-    finally:
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+    lock_path = os.path.join(project.local_dir, HANDOFF_LOCK_FILE)
+    with _LocalLock(lock_path, timeout=(0.3 if fast else 2.0), best_effort=True):
+        d = handoff_data(project, fast=fast)
+        tmp = "%s.tmp%d.%s" % (path, os.getpid(), uuid.uuid4().hex[:8])
+        retries = 4 if fast else 20
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(_handoff_markdown(d, source))
+            for attempt in range(retries):      # Windows: another process may hold the note open for a moment
+                try:
+                    os.replace(tmp, path)
+                    break
+                except OSError:
+                    if attempt == retries - 1:
+                        raise
+                    time.sleep(0.05)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
     return d
 
 
@@ -434,26 +439,34 @@ def handoff_line(project, session):
 
 def cmd_handoff(ctx, a):
     p = ctx.project()
-    session = load_session(p)
-    items = _open_items(session)
-    changed = False
-    if a.clear_open:
-        items, changed = [], True
-    for n in a.done or []:
-        if n < 1 or n > len(items):
-            raise UakError("there is no open item %d (there are %d)" % (n, len(items)), EXIT_USAGE)
-    if a.done:
-        items = [it for i, it in enumerate(items, 1) if i not in set(a.done)]
-        changed = True
+    open_text = None
     if a.open:
-        text = " ".join(a.open.split())
-        if not text:
+        open_text = " ".join(a.open.split())
+        if not open_text:
             raise UakError("--open needs the text of the item", EXIT_USAGE)
-        items.append({"t": iso_now(), "text": text[:500]})
-        changed = True
-    if changed and not OUT.dry_run:
-        session["open_items"] = items
-        save_session(p, session)
+    mutating = bool(a.clear_open or a.done or a.open)
+    if mutating:
+        result_items = []
+
+        def _mut_open(s):
+            cur = _open_items(s)
+            if a.clear_open:
+                cur = []
+            for n in a.done or []:
+                if n < 1 or n > len(cur):
+                    raise UakError("there is no open item %d (there are %d)" % (n, len(cur)), EXIT_USAGE)
+            if a.done:
+                cur = [it for i, it in enumerate(cur, 1) if i not in set(a.done)]
+            if open_text is not None:
+                cur.append({"t": iso_now(), "text": open_text[:500]})
+            s["open_items"] = cur
+            result_items[:] = cur
+            return True
+
+        _update_session(p, _mut_open)
+        items = result_items
+    else:
+        items = _open_items(load_session(p))
     try:
         d = write_handoff(p, "uak handoff")
     except (OSError, IOError) as exc:
@@ -476,24 +489,35 @@ def cmd_start(ctx, a):
     name = " ".join(a.name).strip()
     if not name:
         raise UakError('give the task a short name: uak start "fix weapon damage"', EXIT_USAGE)
-    session = load_session(p)
-    previous = handoff_line(p, session)
-    earlier = session.get("previous_task_cls") if isinstance(session.get("previous_task_cls"), list) else []
-    previous_cls = []
-    for c in [session.get("task_cl"), session.get("previous_task_cl")] + earlier:
-        if isinstance(c, dict) and c.get("number") and c["number"] not in [x["number"] for x in previous_cls]:
-            previous_cls.append(c)
+    previous_holder = [""]
+    prev_cls_holder = [[]]
+
+    def _start_mut(s):
+        previous_holder[0] = handoff_line(p, s)
+        earlier = s.get("previous_task_cls") if isinstance(s.get("previous_task_cls"), list) else []
+        prev_cls = []
+        for c in [s.get("task_cl"), s.get("previous_task_cl")] + earlier:
+            if isinstance(c, dict) and c.get("number") and c["number"] not in [x["number"] for x in prev_cls]:
+                prev_cls.append(c)
+        prev_cls_holder[0] = prev_cls
+        if OUT.dry_run:
+            return False
+        _start_task_clock(s)
+        s["task_name"] = name
+        s.pop("task_cl", None)
+        # kept until a start that reaches Perforce has looked at it (an expired login or --no-cl must not leak it)
+        s.pop("previous_task_cl", None)
+        if prev_cls:
+            s["previous_task_cls"] = prev_cls[:20]
+        return True
+
+    session = _update_session(p, _start_mut)
+    previous = previous_holder[0]
+    previous_cls = prev_cls_holder[0]
     if not OUT.dry_run:
-        _start_task_clock(session)
-        session["task_name"] = name
         if overlay_on(p):
             append_activity(p, {"kind": "start", "what": _plain(name, 160)})
-        session.pop("task_cl", None)
-        # kept until a start that reaches Perforce has looked at it (an expired login or --no-cl must not leak it)
-        session.pop("previous_task_cl", None)
-        if previous_cls:
-            session["previous_task_cls"] = previous_cls[:20]
-        save_session(p, session)
+        _prune_local_scratch(p)
     data = {"task": name, "started": session.get("task_started") if not OUT.dry_run else None,
             "vcs": project_vcs_kind(p)}
     out = ["Task: %s (%s)" % (name, "not started: dry run" if OUT.dry_run else "started %s" % session["task_started"])]
@@ -516,13 +540,14 @@ def cmd_start(ctx, a):
                     out.append(line)
                 if not known:
                     unresolved.append(cl)       # p4 could not tell: look again at the next start
-            session = load_session(p)
-            session.pop("previous_task_cl", None)
-            if unresolved:
-                session["previous_task_cls"] = unresolved
-            else:
-                session.pop("previous_task_cls", None)
-            save_session(p, session)
+            def _save_prev_cls(s):
+                s.pop("previous_task_cl", None)
+                if unresolved:
+                    s["previous_task_cls"] = unresolved
+                else:
+                    s.pop("previous_task_cls", None)
+                return True
+            _update_session(p, _save_prev_cls)
         if state == "ok" and a.no_cl and not OUT.dry_run:
             out.append("Perforce login valid; no task changelist (--no-cl).")
         elif state == "ok" and not OUT.dry_run:

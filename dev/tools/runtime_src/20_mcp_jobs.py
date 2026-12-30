@@ -673,6 +673,7 @@ def start_job(project, kind, cmds, cwd):
     write_json_atomic(status, info)
     runner = [sys.executable, "-X", "utf8", entry_script(), "_job", status]
     spawn_detached(runner, cwd=cwd, hidden_console=True, quiet=True)
+    _prune_local_jobs(project)
     return jid
 
 
@@ -717,11 +718,40 @@ def load_jobs(project):
         info = load_json_or(path, None)
         if not isinstance(info, dict) or "id" not in info:
             continue
-        info["_mtime"] = os.path.getmtime(path)
-        if info.get("status") in ("starting", "running"):
-            if not pid_alive(info.get("runner_pid")) and not pid_alive(info.get("pid")):
-                if time.time() - info["_mtime"] > 30:
-                    info["status"] = "lost"
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            continue
+        info["_mtime"] = mtime
+        st = info.get("status")
+        if st in ("starting", "running", "orphaned"):
+            rpid = info.get("runner_pid")
+            cpid = info.get("pid")
+            runner_up = pid_alive(rpid)
+            child_up = pid_alive(cpid)
+            if not runner_up and child_up:
+                info["status"] = "orphaned"
+            elif not runner_up and not child_up:
+                need_grace = (st == "starting" and not rpid)
+                if not need_grace or (time.time() - mtime > 30):
+                    # Re-read before marking lost: job_runner writes final status atomically before exiting.
+                    fresh = load_json_or(path, None)
+                    if isinstance(fresh, dict) and fresh.get("status") not in ("starting", "running", "orphaned"):
+                        fresh["_mtime"] = mtime
+                        info = fresh
+                    else:
+                        if isinstance(fresh, dict) and "id" in fresh:
+                            fresh["_mtime"] = mtime
+                            info = fresh
+                        info["status"] = "lost"
+                        if not info.get("finished"):
+                            info["finished"] = iso_now()
+                        if not OUT.dry_run:
+                            try:
+                                clean = dict((k, v) for k, v in info.items() if not str(k).startswith("_"))
+                                write_json_atomic(path, clean)
+                            except (OSError, IOError):
+                                pass
         jobs.append(info)
     jobs.sort(key=lambda j: j["_mtime"])
     return jobs

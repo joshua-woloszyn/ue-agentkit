@@ -532,6 +532,7 @@ def _cmd_test_run(ctx, a, p):
     result["exit_code"] = code
     result["reason"] = reason
     result["result_file"] = keep_test_result(p, result, "headless")
+    _prune_test_reports(p)
     if summary:
         note_result(p, "test", passed=summary["succeeded"], failed=summary["failed"], ok=code == EXIT_OK,
                     names=[_plain(t.get("name"), 80) for t in summary["failures"][:6]])

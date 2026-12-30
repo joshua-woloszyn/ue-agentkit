@@ -972,6 +972,7 @@ def _py_headless_run(ctx, a, code_text, log_name="py", echo=None, command="py --
     e = ctx.engine()
     editor_cmd = e.require(e.editor(cmd=True), "Editor (Cmd) binary")
     warn_live_coding_pending(p, "headless Python")
+    created_tmp = False
     if getattr(a, "file", None):
         script = norm_user_path(a.file)
     else:
@@ -981,33 +982,44 @@ def _py_headless_run(ctx, a, code_text, log_name="py", echo=None, command="py --
             ensure_dir(os.path.dirname(script))
             with open(script, "w", encoding="utf-8") as f:
                 f.write(code_text)
-    plugins = p.plugins(e.root)
-    if not plugins.is_enabled("PythonScriptPlugin"):
-        OUT.warn("PythonScriptPlugin %s; -run=pythonscript will fail"
-                 % _python_plugin_gap(plugins, os.path.basename(p.uproject)))
-    # Forward slashes: UE's ExecutePythonScript commandlet treats \t/\r/\n in -script= as escape sequences on Windows
-    script_arg = script.replace("\\", "/")
-    cmd = [editor_cmd, p.uproject, "-run=pythonscript", "-script=" + script_arg, "-unattended", "-nopause",
-           "-nosplash", "-nullrhi", "-nosound"]
-    if TEST_USERDIR_ISOLATION and not getattr(a, "shared_saved", False):
-        userdir = _isolated_userdir(p)
-        if not OUT.dry_run:
-            ensure_dir(userdir)
-        cmd.append("-UserDir=" + userdir)
-    log_path = _new_log_path(os.path.join(p.local_dir, "logs"), log_name, make=not OUT.dry_run)
-    lines = []
-    show = echo if echo is not None else (lambda line: not a.json)
+            created_tmp = True
+    try:
+        plugins = p.plugins(e.root)
+        if not plugins.is_enabled("PythonScriptPlugin"):
+            OUT.warn("PythonScriptPlugin %s; -run=pythonscript will fail"
+                     % _python_plugin_gap(plugins, os.path.basename(p.uproject)))
+        # Forward slashes: UE's ExecutePythonScript commandlet treats \t/\r/\n in -script= as escape sequences on Windows
+        script_arg = script.replace("\\", "/")
+        cmd = [editor_cmd, p.uproject, "-run=pythonscript", "-script=" + script_arg, "-unattended", "-nopause",
+               "-nosplash", "-nullrhi", "-nosound"]
+        if TEST_USERDIR_ISOLATION and not getattr(a, "shared_saved", False):
+            userdir = _isolated_userdir(p)
+            if not OUT.dry_run:
+                ensure_dir(userdir)
+            cmd.append("-UserDir=" + userdir)
+        log_path = _new_log_path(os.path.join(p.local_dir, "logs"), log_name, make=not OUT.dry_run)
+        lines = []
+        show = echo if echo is not None else (lambda line: not a.json)
 
-    def collect(line):
-        if "LogPython" in line or "Traceback" in line or ": Error:" in line or "Fatal" in line:
-            lines.append(line)
-            return bool(show(line))
-        return False
+        def collect(line):
+            if "LogPython" in line or "Traceback" in line or ": Error:" in line or "Fatal" in line:
+                lines.append(line)
+                return bool(show(line))
+            return False
 
-    rc, timed_out = run_logged(cmd, log_path, cwd=p.dir, echo=collect, timeout=a.timeout or 1800)
-    py_error = any("LogPython: Error" in l or "Traceback" in l for l in lines)
-    code = EXIT_TIMEOUT if timed_out else (EXIT_FAIL if rc != 0 or py_error else EXIT_OK)
-    return {"code": code, "rc": rc, "timed_out": timed_out, "py_error": py_error, "log": log_path, "lines": lines}
+        rc, timed_out = run_logged(cmd, log_path, cwd=p.dir, echo=collect, timeout=a.timeout or 1800)
+        py_error = any("LogPython: Error" in l or "Traceback" in l for l in lines)
+        code = EXIT_TIMEOUT if timed_out else (EXIT_FAIL if rc != 0 or py_error else EXIT_OK)
+        return {"code": code, "rc": rc, "timed_out": timed_out, "py_error": py_error, "log": log_path, "lines": lines}
+    finally:
+        if created_tmp:
+            try:
+                if os.path.exists(script):
+                    os.remove(script)
+            except OSError:
+                pass
+        _prune_local_tmp(p)
+        _prune_local_logs(p)
 
 
 def _live_tool_call(ctx, a, kind, value, label):
@@ -1497,12 +1509,10 @@ def cmd_graph_selftest(ctx, a):
     if report is None:
         timed_out = mode == "headless" and r["timed_out"]
         why = "timed out" if timed_out else "the self-test script printed no report"
-        session = load_session(p)
-        session["graph_selftest"] = {"version": UAK_VERSION, "ok": False, "time": iso_now(), "mode": mode,
-                                     "failed": ["no report (%s)" % ("timed out" if timed_out else "editor exit code %s"
-                                                                   % editor_rc)],
-                                     "engine": str(p.machine.get("engine_version") or "")}
-        save_session(p, session)
+        fail_rec = {"version": UAK_VERSION, "ok": False, "time": iso_now(), "mode": mode,
+                    "failed": ["no report (%s)" % ("timed out" if timed_out else "editor exit code %s" % editor_rc)],
+                    "engine": str(p.machine.get("engine_version") or "")}
+        _update_session(p, lambda s: (s.__setitem__("graph_selftest", fail_rec), True)[1])
         detail = {"ok": False, "mode": mode, "asset": asset, "log": log, "editor_exit_code": editor_rc,
                   "error": why}
         if a.json:
@@ -1523,9 +1533,7 @@ def cmd_graph_selftest(ctx, a):
     ok = bool(report.get("ok"))
     record = {"version": UAK_VERSION, "ok": ok, "time": iso_now(), "mode": mode, "failed": failed,
               "skipped": skipped, "engine": str(p.machine.get("engine_version") or "")}
-    session = load_session(p)
-    session["graph_selftest"] = record
-    save_session(p, session)
+    _update_session(p, lambda s: (s.__setitem__("graph_selftest", record), True)[1])
     if a.json:
         OUT.result({"ok": ok, "mode": mode, "asset": asset, "log": log, "steps": steps, "failed": failed,
                     "skipped": skipped, "kept": bool(report.get("kept")), "library_missing": library_missing})

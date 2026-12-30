@@ -11,6 +11,9 @@
 # session state (AgentKit/.local/session.json) and the crash watch
 # ---------------------------------------------------------------------------
 SESSION_FILE_NAME = "session.json"
+SESSION_LOCK_FILE = "session.lock"
+HANDOFF_LOCK_FILE = "handoff.lock"
+PROBLEMS_LOCK_FILE = "problems.lock"
 # lines the engine writes when it dies (not ensures, and not a compiler's "fatal error C1083" that Live Coding copies
 # into the editor log)
 _FATAL_LOG_RX = _rx(r"=== Critical error: ===|\bFatal error: \[File:|Assertion failed: .*\[File:|"
@@ -38,6 +41,29 @@ def save_session(project, data):
         write_json_atomic(session_path(project), data)
     except (OSError, IOError) as exc:
         hooks_log(project, "session.json not writable: %s" % exc)
+
+
+def _update_session(project, mutator, timeout=10.0, best_effort=False):
+    """Atomic locked read-modify-write of AgentKit/.local/session.json (microsecond lock scope only).
+    `mutator(session)` mutates session in place and returns truthy to write (or False to skip write).
+    Returns the resulting session dict."""
+    if OUT.dry_run:
+        session = load_session(project)
+        mutator(session)
+        return session
+    lock_path = os.path.join(project.local_dir, SESSION_LOCK_FILE)
+    try:
+        with _LocalLock(lock_path, timeout=timeout, best_effort=best_effort):
+            session = load_session(project)
+            changed = mutator(session)
+            if changed:
+                save_session(project, session)
+            return session
+    except (OSError, IOError) as exc:
+        hooks_log(project, "session.lock not writable: %s" % exc)
+        session = load_session(project)
+        mutator(session)
+        return session
 
 
 def _parse_iso(text):
@@ -163,11 +189,17 @@ def _crash_baseline(session):
 def ensure_crash_baseline(project, session=None):
     """Store the crash baseline the first time anything checks (a day back), so the window stops sliding on hosts
     without hooks. Returns the session dict."""
-    session = load_session(project) if session is None else session
-    if "crash_baseline" not in session:
-        session["crash_baseline"] = time.time() - _CRASH_FRESH_SECONDS
-        save_session(project, session)
-    return session
+    if session is not None and "crash_baseline" in session:
+        return session
+    def _mut(s):
+        if "crash_baseline" in s:
+            return False
+        s["crash_baseline"] = time.time() - _CRASH_FRESH_SECONDS
+        return True
+    updated = _update_session(project, _mut)
+    if session is not None and "crash_baseline" not in session and "crash_baseline" in updated:
+        session["crash_baseline"] = updated["crash_baseline"]
+    return updated if session is None else session
 
 
 def new_crashes(project, session=None):
@@ -211,21 +243,26 @@ def shown_crashes(found):
 def mark_crashes_seen(project, found, session=None):
     """Remember what was announced: the baseline moves to the newest crash folder seen, the folder names stay in a
     short list, and the log's fatal line is remembered by its key. Each crash is announced once."""
-    session = load_session(project) if session is None else session
-    baseline = _crash_baseline(session)
-    seen = [k for k in (session.get("crashes_seen") or []) if isinstance(k, str)]
-    for item in found or []:
-        if item["kind"] == "crash":
-            baseline = max(baseline, float(item.get("mtime") or 0))
-            if item["key"] not in seen:
-                seen.append(item["key"])
-        else:
-            session["log_fatal_seen"] = item["key"]
-    if "crash_baseline" in session and not found:
-        return
-    session["crash_baseline"] = baseline
-    session["crashes_seen"] = seen[-_CRASH_SEEN_KEEP:]
-    save_session(project, session)
+    def _mut(s):
+        if "crash_baseline" in s and not found:
+            return False
+        baseline = _crash_baseline(s)
+        seen = [k for k in (s.get("crashes_seen") or []) if isinstance(k, str)]
+        for item in found or []:
+            if item["kind"] == "crash":
+                baseline = max(baseline, float(item.get("mtime") or 0))
+                if item["key"] not in seen:
+                    seen.append(item["key"])
+            else:
+                s["log_fatal_seen"] = item["key"]
+        s["crash_baseline"] = baseline
+        s["crashes_seen"] = seen[-_CRASH_SEEN_KEEP:]
+        return True
+    updated = _update_session(project, _mut)
+    if session is not None:
+        for k in ("crash_baseline", "crashes_seen", "log_fatal_seen"):
+            if k in updated:
+                session[k] = updated[k]
 
 
 def crash_lines(found):

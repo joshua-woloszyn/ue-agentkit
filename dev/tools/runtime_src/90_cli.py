@@ -271,7 +271,7 @@ def _redactor(project):
     return redact
 
 
-def _report_markdown(project, ctx, probe=None):
+def _report_markdown(project, ctx, probe=None, checks=None, checks_err=None):
     redact = _redactor(project)
     state = _report_state(project)
     seen = set(state.get("groups") or [])
@@ -322,11 +322,16 @@ def _report_markdown(project, ctx, probe=None):
     if not new_groups:
         lines.append("None.")
     lines += ["", "## Health (uak doctor)"]
-    try:
-        checks = doctor_checks(ctx)
+    if checks_err is not None:
+        lines.append("- doctor could not run: %s" % redact(checks_err))
+    elif checks is not None:
         lines += ["- %s: %s" % (c["name"], c["status"]) for c in checks]
-    except Exception as exc:  # noqa: BLE001 - the report must still be written
-        lines.append("- doctor could not run: %s" % redact(type(exc).__name__))
+    else:
+        try:
+            checks = doctor_checks(ctx)
+            lines += ["- %s: %s" % (c["name"], c["status"]) for c in checks]
+        except Exception as exc:  # noqa: BLE001 - the report must still be written
+            lines.append("- doctor could not run: %s" % redact(type(exc).__name__))
     rec = load_session(project).get("graph_selftest")
     lines += ["", "## Graph plugin self-test",
               ("- %s at %s (kit %s, %s mode)%s" % ("passed" if rec.get("ok") else "FAILED", rec.get("time"),
@@ -748,6 +753,7 @@ def cmd_problems(ctx, a):
         raise UakError("--kind and --text go with --add TITLE: nothing was filed and no file was written",
                        EXIT_USAGE, hint='uak problems --add "short title" --kind missed-link --text "what happened, why"')
     p = ctx.project()
+    lock_path = os.path.join(p.local_dir, PROBLEMS_LOCK_FILE)
     if a.add is not None:
         title = " ".join(str(a.add).split())
         text = (a.text or "").strip()
@@ -756,39 +762,51 @@ def cmd_problems(ctx, a):
                            hint='uak problems --add "short title" --kind missed-link --text "what happened, why"')
         if a.kind not in REPORT_KINDS:
             raise UakError("--kind must be one of %s" % ", ".join(REPORT_KINDS), EXIT_USAGE)
-        # above every number in the file and every number already reported, even after the file was emptied
-        number = max([n for n, _t, _x in _feedback_items(p)] + [int(_report_state(p).get("last_item") or 0)]) + 1
         path = os.path.join(p.local_dir, FEEDBACK_FILE)
-        if not OUT.dry_run:
-            ensure_dir(p.local_dir)
-            with open(path, "a", encoding="utf-8") as f:
-                f.write("### %d. %s\n- Kind: %s\n- Added: %s (kit %s)\n\n%s\n\n" % (
-                    number, title, a.kind, iso_now(), UAK_VERSION, _no_headings(text[:4000])))
+        if OUT.dry_run:
+            number = max([n for n, _t, _x in _feedback_items(p)] + [int(_report_state(p).get("last_item") or 0)]) + 1
+        else:
+            with _LocalLock(lock_path, timeout=10.0):
+                # above every number in the file and every number already reported, even after the file was emptied
+                number = max([n for n, _t, _x in _feedback_items(p)] +
+                             [int(_report_state(p).get("last_item") or 0)]) + 1
+                ensure_dir(p.local_dir)
+                with open(path, "a", encoding="utf-8") as f:
+                    f.write("### %d. %s\n- Kind: %s\n- Added: %s (kit %s)\n\n%s\n\n" % (
+                        number, title, a.kind, iso_now(), UAK_VERSION, _no_headings(text[:4000])))
         OUT.text("Filed item %d for the next kit problems file: %s" % (number, title))
         return EXIT_OK
+    # Run slow probe and doctor checks OUTSIDE problems.lock (also avoids nesting problems.lock -> session.lock).
     probe = None if a.show else report_scan_probe(p)
-    text, items, groups = _report_markdown(p, ctx, probe)
+    checks, checks_err = None, None
+    try:
+        checks = doctor_checks(ctx)
+    except Exception as exc:  # noqa: BLE001 - the report must still be written
+        checks_err = type(exc).__name__
     if a.show or OUT.dry_run:
+        text, items, groups = _report_markdown(p, ctx, probe, checks=checks, checks_err=checks_err)
         OUT.text(text.rstrip())
         return EXIT_OK
-    out_dir = os.path.join(p.local_dir, "problems")
-    ensure_dir(out_dir)
-    base = os.path.join(out_dir, "kit-problems-%s" % time.strftime("%Y%m%d"))
-    path, n = base + ".md", 2
-    while os.path.exists(path):
-        path = "%s-%d.md" % (base, n)
-        n += 1
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(text)
-    state = _report_state(p)
-    state["groups"] = sorted(set(state.get("groups") or []) | set(groups))
-    state["last_item"] = max([int(state.get("last_item") or 0)] + [it[0] for it in items])
-    state["stamp"] = iso_now()
-    write_json_atomic(os.path.join(p.local_dir, REPORT_STATE_FILE), state)
+    with _LocalLock(lock_path, timeout=10.0):
+        text, items, groups = _report_markdown(p, ctx, probe, checks=checks, checks_err=checks_err)
+        out_dir = os.path.join(p.local_dir, "problems")
+        ensure_dir(out_dir)
+        base = os.path.join(out_dir, "kit-problems-%s" % time.strftime("%Y%m%d"))
+        path, n = base + ".md", 2
+        while os.path.exists(path):
+            path = "%s-%d.md" % (base, n)
+            n += 1
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        state = _report_state(p)
+        state["groups"] = sorted(set(state.get("groups") or []) | set(groups))
+        state["last_item"] = max([int(state.get("last_item") or 0)] + [it[0] for it in items])
+        state["stamp"] = iso_now()
+        write_json_atomic(os.path.join(p.local_dir, REPORT_STATE_FILE), state)
+        left = unreported_counts(p)[0]
     OUT.text("Kit problems written: %s" % path)
     OUT.text("Read the items at the top, then give the file to the kit maintainer (the session that updates "
              "AgentKit). It holds %d new item(s) and %d new error group(s)." % (len(items), len(groups)))
-    left = unreported_counts(p)[0]
     if left:
         OUT.text("%d more error group(s) did not fit: run `uak problems` again after you pass this one on." % left)
     return EXIT_OK
