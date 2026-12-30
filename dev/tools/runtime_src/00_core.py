@@ -1,0 +1,663 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""uak - the UE AgentKit runtime command line.
+
+One shared, dependency-free CLI that every coding agent uses to build, test and run
+an Unreal project. Python 3.7+ standard library only. This file is copied verbatim to
+<Project>/AgentKit/tools/uak.py and finds the project from its own location (two
+levels up). Launchers: AgentKit/tools/uak (POSIX sh / Git Bash) and uak.cmd (Windows).
+
+Commands (see `uak --help`):
+  info, build, gen-project-files, clangdb, test, editor, py, console, server, clients,
+  package, logs, jobs, doctor, touched, backup, start, cl, handoff, impact, report, hook,
+  graph-selftest, mcp-proxy
+Global flags: --dry-run (print commands, run nothing), --json (machine-readable output).
+
+Exit codes:
+  0    success
+  1    the operation ran and failed (compile errors, failing tests, tool error)
+  2    usage error, or refused (e.g. a full editor build while the editor runs)
+  3    environment problem (project/engine/binary not found, editor MCP unreachable)
+  124  timed out
+  130  interrupted
+  141  whatever read the output stopped reading (`uak touched | head -1`; 1 on Windows)
+
+Environment overrides (CI and tests):
+  UAK_PROJECT_DIR    project directory (instead of locating it from this file)
+  UAK_ENGINE_ROOT    engine root (instead of machine.json / detection)
+  UAK_EDITOR_STATE   running|stopped (skip editor process detection)
+  UAK_DRY_RUN=1      same as --dry-run
+"""
+
+import argparse
+import errno
+import fnmatch
+import glob
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+
+
+
+class _Later(object):
+    """A module that is loaded when it is first used (6.8). Loading urllib takes about a quarter of a whole `uak`
+    start, and only the calls that talk to the editor need it; a hook does not."""
+
+    def __init__(self, name):
+        self._name, self._module = name, None
+
+    def __getattr__(self, attr):
+        if self._module is None:
+            import importlib
+            self._module = importlib.import_module(self._name)
+        return getattr(self._module, attr)
+
+
+_urlreq = _Later("urllib.request")
+_urlerr = _Later("urllib.error")
+
+
+class _rx(object):
+    """A regular expression that is compiled when it is first used (6.8). The program names more than a hundred;
+    compiling them all took a quarter of every start, and one `uak` call (a hook, say) uses a handful. It is used
+    like a compiled pattern: NAME.search(text), NAME.sub(...), NAME.pattern. Not handed to re.search(NAME, ...)."""
+    __slots__ = ("_args", "_made")
+
+    def __init__(self, pattern, flags=0):
+        self._args, self._made = (pattern, flags), None
+
+    def __getattr__(self, name):
+        made = self._made
+        if made is None:
+            made = self._made = re.compile(*self._args)
+        return getattr(made, name)
+
+    def __repr__(self):
+        return "_rx(%r, %r)" % self._args
+
+try:
+    from html import unescape as _html_unescape
+except ImportError:  # pragma: no cover
+    def _html_unescape(s):
+        return s
+
+UAK_VERSION = "10.51"
+# The newest Unreal Engine this kit was checked against (the same value as CHECKED_ENGINE in setup's
+# agentkit/__init__.py). On a newer engine everything still runs, but what the kit says about the editor link (how its
+# MCP server starts, tool names, Python) describes this version: `uak doctor` and setup say so.
+CHECKED_ENGINE = (5, 8)
+# The newest engine whose editor link the kit's text describes from Epic's documentation alone (UE 5.9: the preview
+# pages on Unreal MCP; nothing was tried in a 5.9 editor). The same value as DOCS_ENGINE in setup's agentkit/__init__.py.
+DOCS_ENGINE = (5, 9)
+MCP_PROTOCOL_VERSION = "2025-06-18"
+
+EXIT_OK = 0
+EXIT_FAIL = 1
+EXIT_USAGE = 2
+EXIT_ENV = 3
+EXIT_TIMEOUT = 124
+EXIT_INTERRUPTED = 130
+
+IS_WINDOWS = sys.platform.startswith("win")
+IS_MAC = sys.platform == "darwin"
+IS_LINUX = not IS_WINDOWS and not IS_MAC
+
+# Windows process creation flags
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+DETACHED_PROCESS = 0x00000008
+CREATE_NO_WINDOW = 0x08000000
+
+TARGET_TYPES = ("editor", "game", "server", "client")
+TARGET_SUFFIX = {"editor": "Editor", "game": "", "server": "Server", "client": "Client"}
+
+# Fallback packet-loss/lag presets (command-line Pkt* settings parsed by UNetDriver::InitBase).
+# "average" and "bad" mirror [PacketSimulationProfile.*] in Engine/Config/BaseEngine.ini.
+NET_PRESETS = {
+    "average": (("PktLagMin", 30), ("PktLagMax", 60), ("PktLoss", 1),
+                ("PktIncomingLagMin", 30), ("PktIncomingLagMax", 60), ("PktIncomingLoss", 1)),
+    "bad": (("PktLagMin", 100), ("PktLagMax", 200), ("PktLoss", 5),
+            ("PktIncomingLagMin", 100), ("PktIncomingLagMax", 200), ("PktIncomingLoss", 5)),
+    "terrible": (("PktLagMin", 200), ("PktLagMax", 400), ("PktLoss", 10),
+                 ("PktIncomingLagMin", 200), ("PktIncomingLagMax", 400), ("PktIncomingLoss", 10),
+                 ("PktDup", 2), ("PktOrder", 1)),
+}
+
+ERROR_LINE_RX = _rx(
+    r": (Error|Fatal)[: ]|Fatal error|Ensure condition failed|Assertion failed|"
+    r"\berror [A-Z]+\d+\s*:|Unhandled Exception|=== Critical error: ===|\): error ")
+# Blueprint problems Unreal logs as warnings, which `uak logs --errors` shows too: every LogScript warning (the
+# Blueprint VM: "Accessed None trying to read property X", "Script Msg: Divide by zero ...", "Script Msg: Attempted to
+# access index ...", "Attempted to access X via property Y, but X is pending kill"), Blueprint compile warnings
+# (LogBlueprint), and any "Accessed None" or "Blueprint Runtime Error" line whatever its category (PIE, LogScriptCore).
+# Ordinary warnings (LogTemp, LogNet, LogStreaming, ...) and Print String output (LogBlueprintUserMessages) are not.
+SCRIPT_PROBLEM_RX = _rx(
+    r"\bLog(?:Script|ScriptCore|Blueprint): Warning:|\bAccessed None\b|\bBlueprint Runtime Error\b")
+# a line that continues the message above it (a script call stack, the Blueprint object and function under an
+# Accessed None warning): it starts with white space, not with a "[date][frame]Category:" prefix
+_LOG_CONTINUATION_RX = _rx(r"^[ \t]+\S")
+ERROR_CONTINUATION_MAX = 8
+
+
+# the "[2025.05.05-12.00.02:000][101]" time and frame a log line starts with
+_LOG_TIME_RX = _rx(r"^\[([^\]]*)\]\[\s*\d+\]")
+
+
+def error_log_entries(lines):
+    """The messages `uak logs --errors` shows, as [(lines, is an error)]: errors, fatal errors, ensures and assertions
+    (ERROR_LINE_RX, is an error), the Blueprint problems logged as warnings (SCRIPT_PROBLEM_RX), each with up to
+    ERROR_CONTINUATION_MAX indented lines that continue it (the call stack, the Blueprint and function an Accessed
+    None names)."""
+    out, more = [], 0
+    for line in lines:
+        error = ERROR_LINE_RX.search(line) is not None
+        if error or SCRIPT_PROBLEM_RX.search(line):
+            out.append(([line], error))
+            more = ERROR_CONTINUATION_MAX
+        elif more and _LOG_CONTINUATION_RX.match(line):
+            out[-1][0].append(line)
+            more -= 1
+        else:
+            more = 0
+    return out
+
+
+def fold_log_entries(entries):
+    """Repeated messages folded into one: the same text after the time and frame, with the same indented lines (an
+    Accessed None in Tick logs one every frame). Each kept message stands where it last appeared, and a repeated one
+    ends with how often it came and when last."""
+    seen = {}                                       # in insertion order (Python 3.7 and later)
+    for index, (lines, error) in enumerate(entries):
+        m = _LOG_TIME_RX.match(lines[0])
+        key = (lines[0][m.end():] if m else lines[0],) + tuple(lines[1:])
+        if key in seen:
+            seen[key]["count"] += 1
+            seen[key].update(index=index, lines=lines, when=m.group(1) if m else "")
+        else:
+            seen[key] = {"count": 1, "index": index, "lines": lines, "error": error, "when": m.group(1) if m else ""}
+    out = []
+    for item in sorted(seen.values(), key=lambda x: x["index"]):
+        lines = list(item["lines"])
+        if item["count"] > 1:
+            lines[0] += "   [repeated %d times%s]" % (item["count"], ", last at " + item["when"] if item["when"] else "")
+        out.append((lines, item["error"]))
+    return out
+
+
+def limit_log_entries(entries, count):
+    """(lines, lines left out) of at most `count` lines of whole messages: the newest errors, ensures and assertions
+    first, then the newest Blueprint warnings in the room left, shown in log order. A message is never cut; one message
+    longer than `count` is still shown whole."""
+    keep, room = set(), count
+    for want in (True, False):
+        for index in range(len(entries) - 1, -1, -1):
+            lines, error = entries[index]
+            if error != want:
+                continue
+            if len(lines) > room and (keep or room < count):
+                break
+            keep.add(index)
+            room -= len(lines)
+    shown = [line for index, (lines, _e) in enumerate(entries) if index in keep for line in lines]
+    return shown, sum(len(lines) for lines, _e in entries) - len(shown)
+
+
+def error_log_lines(lines, count=None):
+    """The lines `uak logs --errors` shows (error_log_entries, repeats folded), and how many lines `count` left out."""
+    entries = fold_log_entries(error_log_entries(lines))
+    if count is None:
+        return [line for lines_, _e in entries for line in lines_], 0
+    return limit_log_entries(entries, count)
+
+
+# ---------------------------------------------------------------------------
+# errors and output
+# ---------------------------------------------------------------------------
+
+class UakError(Exception):
+    """A user-facing error with an exit code and an optional hint."""
+
+    def __init__(self, message, code=EXIT_ENV, hint=None):
+        Exception.__init__(self, message)
+        self.message = message
+        self.code = code
+        self.hint = hint
+
+
+class Output(object):
+    """Progress lines go to stdout, or to stderr when --json keeps stdout machine-readable."""
+
+    def __init__(self):
+        self.json_mode = False
+        self.dry_run = False
+
+    def _info_stream(self):
+        return sys.stderr if self.json_mode else sys.stdout
+
+    def info(self, msg=""):
+        stream = self._info_stream()
+        stream.write(msg + "\n")
+        stream.flush()
+
+    def warn(self, msg):
+        sys.stderr.write("uak: warning: %s\n" % msg)
+        sys.stderr.flush()
+
+    def error(self, msg):
+        sys.stderr.write("uak: error: %s\n" % msg)
+        sys.stderr.flush()
+
+    def result(self, obj):
+        sys.stdout.write(json.dumps(obj, indent=2, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+    def text(self, msg):
+        """Command payload (always stdout)."""
+        sys.stdout.write(msg + ("" if msg.endswith("\n") else "\n"))
+        sys.stdout.flush()
+
+
+OUT = Output()
+
+
+def _setup_streams():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
+
+
+def quote_cmd(cmd):
+    cmd = [str(c) for c in cmd]
+    if IS_WINDOWS:
+        return subprocess.list2cmdline(cmd)
+    import shlex
+    return " ".join(shlex.quote(c) for c in cmd)
+
+
+def announce(cmd, cwd=None):
+    """Print what is about to run (every command does this)."""
+    OUT.info(("[dry-run] " if OUT.dry_run else ">> ") + quote_cmd(cmd))
+
+
+def announce_mcp(url, method, detail=""):
+    OUT.info(("[dry-run] " if OUT.dry_run else ">> ") + "MCP %s %s%s" % (url, method, (" " + detail) if detail else ""))
+
+
+# ---------------------------------------------------------------------------
+# small helpers
+# ---------------------------------------------------------------------------
+
+def host_platform():
+    if IS_WINDOWS:
+        return "Win64"
+    if IS_MAC:
+        return "Mac"
+    return "Linux"
+
+
+def ensure_dir(path):
+    if path and not os.path.isdir(path):
+        os.makedirs(path, exist_ok=True)        # another run may make it at the same moment
+
+
+def read_text(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    if data.startswith(b"\xff\xfe") or data.startswith(b"\xfe\xff"):
+        return data.decode("utf-16", "replace")
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    return data.decode("utf-8", "replace")
+
+
+def read_json(path):
+    return json.loads(read_text(path))
+
+
+def load_json_or(path, default):
+    try:
+        return read_json(path)
+    except (OSError, IOError, ValueError):
+        return default
+
+
+def write_json_atomic(path, obj):
+    ensure_dir(os.path.dirname(path))
+    tmp = "%s.tmp%d" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2)
+        f.write("\n")
+    for attempt in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except OSError:
+            if attempt == 19:
+                raise
+            time.sleep(0.05)
+
+
+def tail_lines(path, count):
+    try:
+        lines = read_text(path).splitlines()
+    except (OSError, IOError):
+        return []
+    return lines[-count:] if count > 0 else lines
+
+
+def glob_in(folder, *pattern):
+    """glob.glob of `pattern` (path parts, wildcards allowed) inside `folder`, a literal path: a project or engine
+    folder named like 'Game [v2]' must not be read as a character class."""
+    return glob.glob(os.path.join(glob.escape(folder), *pattern))
+
+
+def norm_user_path(path):
+    """Absolute path from a user argument; accepts Git Bash paths (/c/..., /tmp/...) on Windows.
+
+    The sh launcher turns off MSYS argument rewriting (it would mangle /Game/... map paths),
+    so POSIX-style file arguments are translated here instead.
+    """
+    if IS_WINDOWS and path and path.startswith("/") and not path.startswith("//"):
+        m = re.match(r"^/([a-zA-Z])(/.*)?$", path)
+        if m:
+            path = m.group(1).upper() + ":" + (m.group(2) or "/")
+        elif which("cygpath"):
+            rc, out = capture([which("cygpath"), "-w", path], timeout=10)
+            if rc == 0 and out.strip():
+                path = out.strip().splitlines()[0]
+    return os.path.abspath(os.path.expanduser(path))
+
+
+def norm_for_compare(path):
+    p = str(path or "").strip().replace("\\", "/")
+    if p.startswith("//?/"):
+        p = p[4:]
+    p = p.rstrip("/")
+    return p.lower() if IS_WINDOWS or IS_MAC else p
+
+
+def timestamp():
+    return time.strftime("%Y%m%d-%H%M%S")
+
+
+def iso_now():
+    return time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _start_task_clock(session):
+    """Start the task timer: `task_started` (to the second, as before) and `task_started_ts` (seconds since 1970 to
+    the millisecond). 7.0: the task undo tells a snapshot or a change made in the same second as the task's start,
+    before it, from one made after it by the precise time (lines from before 7.0 have none: the second decides)."""
+    session["task_started"] = iso_now()
+    session["task_started_ts"] = round(time.time(), 3)
+
+
+def which(name):
+    return shutil.which(name)
+
+
+_CONSOLE_WINDOW = []       # [True/False] once asked: does this process have a console window (Windows)
+
+
+def _has_console_window():
+    """Windows: True when this process owns a console window (it was started in a terminal). False when it was
+    started by a program without one (the overlay window, an agent program that hides its helpers)."""
+    if not _CONSOLE_WINDOW:
+        try:
+            import ctypes
+            _CONSOLE_WINDOW.append(bool(ctypes.windll.kernel32.GetConsoleWindow()))
+        except Exception:
+            _CONSOLE_WINDOW.append(True)        # cannot tell: change nothing
+    return _CONSOLE_WINDOW[0]
+
+
+def window_flags(flags=0, windows=None, has_window=None):
+    """The Windows creation flags for a helper program (tasklist, powershell, wmic, git, p4, the build tools). 7.1:
+    when uak itself has no console window, a console program it starts would open a terminal window of its own for a
+    moment (the owner saw them flash all the time while the overlay window asked `uak` for the state every few
+    seconds): CREATE_NO_WINDOW gives the helper a console that shows nothing. With a terminal, nothing changes: the
+    helper uses that terminal. A program started DETACHED keeps that flag (the two cannot be combined)."""
+    windows = IS_WINDOWS if windows is None else windows
+    if not windows or flags & DETACHED_PROCESS:
+        return flags
+    has_window = _has_console_window() if has_window is None else has_window
+    return flags if has_window else flags | CREATE_NO_WINDOW
+
+
+def _quiet(kw):
+    """kw for subprocess with window_flags applied (only on Windows; elsewhere kw is returned as it is)."""
+    if IS_WINDOWS:
+        flags = window_flags(kw.get("creationflags", 0))
+        if flags:
+            kw["creationflags"] = flags
+    return kw
+
+
+def capture(cmd, timeout=20, cwd=None, env=None):
+    """Run quietly; return (exit code, decoded stdout) or (None, '') if it could not start."""
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           stdin=subprocess.DEVNULL, timeout=timeout, cwd=cwd, env=env, **_quiet({}))
+    except (OSError, subprocess.SubprocessError):
+        return None, ""
+    return p.returncode, p.stdout.decode("utf-8", "replace")
+
+
+def cfg_get(cfg, dotted, default=None):
+    """Read 'a.b' from project.json: flat dotted keys, nested objects, or the answers block."""
+    if not isinstance(cfg, dict):
+        return default
+    containers = [cfg]
+    for extra in ("answers", "facts", "profile"):
+        if isinstance(cfg.get(extra), dict):
+            containers.append(cfg[extra])
+    for container in containers:
+        if dotted in container and not isinstance(container[dotted], dict):
+            return container[dotted]
+        cur = container
+        found = True
+        for part in dotted.split("."):
+            if isinstance(cur, dict) and part in cur:
+                cur = cur[part]
+            else:
+                found = False
+                break
+        if found and cur is not None and not isinstance(cur, dict):
+            return cur
+        flat = dotted.replace(".", "_")
+        if container is not cfg and flat in container and not isinstance(container[flat], dict):
+            return container[flat]
+    return default
+
+
+def exit_code_of(rc):
+    """Map a child exit status to a portable 0..255 code (Windows returns e.g. 4294967295 for -1)."""
+    if rc is None:
+        return EXIT_FAIL
+    if 0 <= rc <= 255:
+        return rc
+    return EXIT_FAIL
+
+
+# ---------------------------------------------------------------------------
+# process helpers
+# ---------------------------------------------------------------------------
+
+_CMD_SPECIAL = _rx(r'[\s&|<>^()"]')
+
+
+def _cmd_quote(arg):
+    if arg == "" or _CMD_SPECIAL.search(arg):
+        return '"%s"' % arg.replace('"', '""')
+    return arg
+
+
+def _popen(cmd, **kw):
+    """Popen that runs Windows .bat/.cmd files through cmd.exe /s /c with robust quoting."""
+    cmd = [str(c) for c in cmd]
+    if IS_WINDOWS and cmd and cmd[0].lower().endswith((".bat", ".cmd")):
+        comspec = os.environ.get("COMSPEC") or "cmd.exe"
+        line = '"%s" /d /s /c "%s"' % (comspec, " ".join(_cmd_quote(c) for c in cmd))
+        return subprocess.Popen(line, **_quiet(kw))
+    return subprocess.Popen(cmd, **_quiet(kw))
+
+
+def kill_tree(proc):
+    if proc.poll() is not None:
+        return
+    if IS_WINDOWS:
+        subprocess.call(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_quiet({}))
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            for _ in range(50):
+                if proc.poll() is not None:
+                    return
+                time.sleep(0.1)
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (OSError, AttributeError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+
+def run_foreground(cmd, cwd=None, env=None):
+    """Run with inherited stdio; returns the child's exit status (0 in dry-run)."""
+    announce(cmd)
+    if OUT.dry_run:
+        return 0
+    try:
+        proc = _popen(cmd, cwd=cwd, env=env)
+    except OSError as e:
+        raise UakError("could not start %s: %s" % (cmd[0], e), EXIT_ENV)
+    try:
+        return proc.wait()
+    except KeyboardInterrupt:
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            kill_tree(proc)
+        raise
+
+
+def run_logged(cmd, log_path, cwd=None, echo=None, timeout=None):
+    """Run with output captured to log_path; lines for which echo(line) is true are printed.
+
+    Returns (exit status, timed_out). The process tree is killed on timeout or Ctrl+C.
+    """
+    announce(cmd)
+    OUT.info("   log: %s" % log_path)
+    if OUT.dry_run:
+        return 0, False
+    ensure_dir(os.path.dirname(log_path))
+    kw = {}
+    if IS_WINDOWS:
+        kw["creationflags"] = CREATE_NEW_PROCESS_GROUP
+    else:
+        kw["start_new_session"] = True
+    logf = open(log_path, "wb")
+    try:
+        try:
+            proc = _popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          stdin=subprocess.DEVNULL, **kw)
+        except OSError as e:
+            raise UakError("could not start %s: %s" % (cmd[0], e), EXIT_ENV)
+
+        def pump():
+            for raw in iter(proc.stdout.readline, b""):
+                logf.write(raw)
+                if echo is not None:
+                    line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                    try:
+                        if echo(line):
+                            OUT.info(line)
+                    except Exception:
+                        pass
+            logf.flush()
+
+        reader = threading.Thread(target=pump)
+        reader.daemon = True
+        reader.start()
+        timed_out = False
+        deadline = (time.time() + timeout) if timeout else None
+        try:
+            while proc.poll() is None:
+                if deadline is not None and time.time() > deadline:
+                    timed_out = True
+                    kill_tree(proc)
+                    break
+                time.sleep(0.2)
+        except KeyboardInterrupt:
+            kill_tree(proc)
+            raise
+        proc.wait()
+        reader.join(10)
+        return proc.returncode, timed_out
+    finally:
+        logf.close()
+
+
+def entry_script():
+    """The file to start for another `uak` of this project: AgentKit/tools/uak.py, which starts this program fast
+    (6.8, uak_start.py); this file itself where there is none (the kit's source tree, a project of 6.7 or older)."""
+    return globals().get("__uak_entry__") or os.path.abspath(__file__)
+
+
+def spawn_detached(cmd, cwd=None, log_path=None, hidden_console=False, quiet=False):
+    """Start a process that outlives uak. Returns its pid (None in dry-run)."""
+    if not quiet:
+        announce(cmd)
+    if OUT.dry_run:
+        return None
+    kw = {"cwd": cwd, "stdin": subprocess.DEVNULL, "close_fds": True}
+    out = None
+    if log_path:
+        ensure_dir(os.path.dirname(log_path))
+        out = open(log_path, "ab")
+        kw["stdout"] = out
+        kw["stderr"] = subprocess.STDOUT
+    else:
+        kw["stdout"] = subprocess.DEVNULL
+        kw["stderr"] = subprocess.DEVNULL
+    if IS_WINDOWS:
+        kw["creationflags"] = CREATE_NEW_PROCESS_GROUP | (CREATE_NO_WINDOW if hidden_console else DETACHED_PROCESS)
+    else:
+        kw["start_new_session"] = True
+    try:
+        proc = _popen(cmd, **kw)
+    except OSError as e:
+        raise UakError("could not start %s: %s" % (cmd[0], e), EXIT_ENV)
+    finally:
+        if out is not None:
+            out.close()
+    return proc.pid
+
+
+def pid_alive(pid):
+    if not pid:
+        return False
+    if IS_WINDOWS:
+        rc, out = capture(["tasklist", "/FI", "PID eq %d" % int(pid), "/FO", "CSV", "/NH"])
+        return rc == 0 and ('"%d"' % int(pid)) in out
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError as e:
+        return e.errno == errno.EPERM
+
+

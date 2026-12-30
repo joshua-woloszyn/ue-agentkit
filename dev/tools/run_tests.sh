@@ -95,6 +95,7 @@ if [ -z "${UAK_TOOLS_COPY:-}" ] && { ! safe_path "$HERE" || ! safe_path "$FIX"; 
   rm -rf "$C" && mkdir -p "$C/fixtures" && cp "$HERE"/*.py "$HERE"/*.sh "$HERE"/*.txt "$C/" && cp -R "$FIX/." "$C/fixtures/" || { echo "run_tests: cannot copy the tools into $C"; exit 2; }
   [ -d "$HERE/art" ] && { cp -R "$HERE/art" "$C/" || { echo "run_tests: cannot copy art/ into $C"; exit 2; }; }
   [ -d "$HERE/installer" ] && { cp -R "$HERE/installer" "$C/" || { echo "run_tests: cannot copy installer/ into $C"; exit 2; }; }
+  [ -d "$HERE/runtime_src" ] && { cp -R "$HERE/runtime_src" "$C/" || { echo "run_tests: cannot copy runtime_src/ into $C"; exit 2; }; }
   echo "The tools folder's path has a space, a quote or another special character, which the shell tests cannot use:"
   echo "running a copy of it from the scratch folder ($C)."
   export UAK_TEST_WORK="$WROOT" UAK_TOOLS_COPY=1 UAK_MADE_ROOT=$MADE_ROOT UAK_DOCS="$(abspath "${UAK_DOCS:-$RELEASE}")"
@@ -159,6 +160,9 @@ run() {   # run NAME COMMAND...: the command's output goes to logs/NAME.log
 # ---- build and round trip
 BUNDLE="$WROOT/build/ue_agentkit_setup.cmd"
 build_check() {
+  if [ -d "$HERE/runtime_src" ] && [ -f "$HERE/build_uak.py" ] && [ -z "${UAK_SETUP:-}" ]; then
+    "$PY" -I "$HERE/build_uak.py" --tree "$TREE" --src "$HERE/runtime_src" --check || return 1
+  fi
   "$PY" -I "$HERE/bundle.py" "$TREE" "$BUNDLE" --no-record || return 1
   echo "PASS  bundle builds"
   rm -rf "$WROOT/build/rt" && mkdir -p "$WROOT/build/rt"

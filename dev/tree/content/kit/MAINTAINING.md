@@ -169,7 +169,7 @@ most intense suggestion/bug issues/highest priority, and 1 is cosmetic/ low prio
 Edit only these places by hand. Many "5.x" strings in the kit are Unreal Engine versions (5.4, 5.7, 5.8, 5.9, ...):
 never search-and-replace a version number. The kit's version is its own number, not an engine version.
 - `src/agentkit/__init__.py`: `VERSION` (the bundler reads this one and writes it into the setup file's header).
-- `content/runtime/uak.py`: `UAK_VERSION`.
+- `content/runtime/uak.py`: `UAK_VERSION` (assembled from `tools/runtime_src/00_core.py` via `python3 -I tools/build_uak.py`; edit `tools/runtime_src/00_core.py` and rebuild).
 - `content/bridge_plugin/Content/Python/agentkit_bridge/settings.py`: `BRIDGE_VERSION`.
 - `content/bridge_plugin/AgentKitBridge.uplugin`: `"VersionName"`, and `"Version"` goes up by one with it.
 - `content/graph_plugin/AgentKitGraph.uplugin`: `"VersionName"`, and `"Version"` goes up by one with it.
@@ -376,7 +376,7 @@ The setup file is a bundle of `src/agentkit/*.py` (the setup program) and `conte
 - `graph_plugin/`: AgentKitGraph, a small C++ editor plugin for Blueprint graph text, layout and screenshots.
 - `kit/`: this file. Never written into a project.
 
-`content/runtime/uak.py` main parts, in file order: errors and output; helpers; process helpers; plugin resolution;
+`content/runtime/uak.py` is assembled byte-for-byte from 12 concatenated source slices in `tools/runtime_src/` via `python3 -I tools/build_uak.py` (sharing one flat module namespace; use `--locate <line>` to map tracebacks back to a slice). Its main parts, in file order: errors and output; helpers; process helpers; plugin resolution;
 project; engine detection; running-editor detection; the MCP client; jobs; automation reports; the commands (build,
 test, editor, py, logs, package and the rest); the AgentKitGraph self-test; `doctor`; `mcp-proxy`; `backup`; the
 hooks (session state, crash watch, the policy engine for every agent); the task (`start`, `cl`, `handoff`); `impact`
@@ -572,6 +572,7 @@ failure. One that is set to a path that does not exist is a `FAIL`, and nothing 
 
 **What each file covers:**
 - `run_tests.sh`: runs everything below and sums it up.
+- `build_uak.py`: assembles `content/runtime/uak.py` byte-for-byte from the 12 concatenated slices in `tools/runtime_src/` (checks AST syntax, `<top>` and class duplicate definitions, and `BUILT_SHA256` clobber guard; `--check` runs in `build_check()`, `--locate <line>` maps tracebacks back to a slice).
 - `testpaths.py`: where the tests find fixtures, scratch space, docs and old releases (both layouts), the settings
   check, and `copy_fixture()`.
 - `validate_content.py`: renders every role, rule and skill in strict mode (unknown template names fail) for four

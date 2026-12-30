@@ -177,6 +177,10 @@ mkdir -p "$STAGE/tools/art" && for f in "$HERE"/art/*.py; do cp "$f" "$STAGE/too
 if [ -d "$HERE/installer" ]; then
   mkdir -p "$STAGE/tools/installer" && for f in "$HERE"/installer/*; do cp "$f" "$STAGE/tools/installer/" || exit 1; done
 fi
+# source slices of content/runtime/uak.py (built by tools/build_uak.py)
+if [ -d "$HERE/runtime_src" ]; then
+  mkdir -p "$STAGE/tools/runtime_src" && for f in "$HERE"/runtime_src/*; do cp "$f" "$STAGE/tools/runtime_src/" || exit 1; done
+fi
 cp -R "$FIX/." "$STAGE/tools/fixtures/" || exit 1
 find "$STAGE" \( -name __pycache__ -o -name '*.pyc' -o -name .uak-test-work \) -prune -exec rm -rf {} + 2> /dev/null
 chmod +x "$STAGE"/tools/*.sh "$STAGE/tools/fixtures/fakebin/p4" "$STAGE"/tools/fixtures/UE_5.*/Engine/Binaries/Linux/* 2> /dev/null
