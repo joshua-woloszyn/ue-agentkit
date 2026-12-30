@@ -114,6 +114,7 @@ planned report from it{% endif %}. Same template; only these parts change:
   `shown unaffected: uak impact Class::Member`, `not inspected (binary)`, `not compiled (over the cap of 25)` or
   `dismissed: REASON`.
 - **Mistakes:** only when one already happened while planning.
+- **Multiple plan options:** attach each option separately using `{{ paths.uak }} report --plan --option "Option A"`, `{{ paths.uak }} report --plan --option "Option B"`, etc. (include `(Recommended)` in the `Task:` line if recommending one) so the overlay shows separate option tabs and a side-by-side Compare view. Once one option is chosen, run `{{ paths.uak }} report --plan` without `--option` to replace drafts with the final plan.
 
 ## 6. Example
 ```

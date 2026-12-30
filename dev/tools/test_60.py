@@ -21955,6 +21955,216 @@ def t_wave5_readonly_editor_mcp():
           (rc_br, rc_off2, pj_off2.get("answers")))
 
 
+def t_plan_options():
+    """Multiple plan options: plan_options() splits multi-option Markdown plans cleanly; uak report --plan --option
+    attaches separate options without overwriting; hooks emit plan_options; overlay PLAN box shows clickable option
+    tabs and Planned Report popup supports individual tabs plus side-by-side Compare all."""
+    print("\n== multi-option plans")
+    uak = load("uak_plan_opts", os.path.join(SRC, "content", "runtime", "uak.py"))
+    ov = load("ov_plan_opts", os.path.join(SRC, "content", "runtime", "overlay.py"))
+
+    # PO-1: plan_options() parser splits multi-option Markdown cleanly and leaves single plans alone
+    single = ("# Plan: Lock the vault door\n\n## Goal\nRequire the red key.\n\n## Steps\n"
+              "1. `gameplay-engineer`: Add key check - `Source/MyGame/Private/DoorActor.cpp`\n"
+              "2. `blueprint-engineer`: Wire Blueprint - `/Game/Blueprints/BP_VaultDoor`\n")
+    multi_h = ("# Plan: Vault door lock options\n\n"
+               "## Option A: Direct C++ component (Recommended)\n"
+               "### Steps\n"
+               "1. `gameplay-engineer`: Add `Source/MyGame/Public/KeyLockComponent.h` (new)\n"
+               "2. `gameplay-engineer`: Wire check in `Source/MyGame/Private/DoorActor.cpp`\n\n"
+               "## Option B: Blueprint interface wrapper\n"
+               "### Steps\n"
+               "1. `blueprint-engineer`: Create `/Game/Blueprints/BPI_Lockable` (new)\n"
+               "2. `blueprint-engineer`: Update `/Game/Blueprints/BP_VaultDoor`\n"
+               "3. `qa-engineer`: Add test in `Source/MyGame/Private/Tests/DoorLockTest.cpp` (new)\n\n"
+               "## Affected (not changed)\n"
+               "- `/Game/Blueprints/BP_CellDoor` - inherits from DoorActor; compile at the gate\n")
+    multi_bold = ("**Plan 1: Minimal config tweak**\n"
+                  "1. Edit `Config/DefaultGame.ini`\n\n"
+                  "**Plan 2: Data Asset registry**\n"
+                  "1. Create `Source/MyGame/Public/LockDataAsset.h` (new)\n"
+                  "2. Edit `Source/MyGame/Private/DoorActor.cpp`\n")
+    opts_h = uak.plan_options(multi_h, "/proj")
+    opts_b = uak.plan_options(multi_bold, "/proj")
+    check("PO-1 plan_options() splits multi-option plans separately (with shared Affected), supports bold headers, and "
+          "returns [] for normal single plans",
+          uak.plan_options(single, "/proj") == [] and
+          len(opts_h) == 2 and opts_h[0]["label"] == "Option A" and opts_h[0]["recommended"] is True and
+          len(opts_h[0]["steps"]) == 2 and "KeyLockComponent.h" in opts_h[0]["report"] and
+          "BPI_Lockable" not in opts_h[0]["report"] and "BP_CellDoor" in opts_h[0]["report"] and
+          opts_h[1]["label"] == "Option B" and opts_h[1]["recommended"] is False and
+          len(opts_h[1]["steps"]) == 3 and "BPI_Lockable" in opts_h[1]["report"] and
+          "KeyLockComponent.h" not in opts_h[1]["report"] and "BP_CellDoor" in opts_h[1]["report"] and
+          len(opts_b) == 2 and [o["label"] for o in opts_b] == ["Plan 1", "Plan 2"],
+          (opts_h, opts_b))
+
+    # PO-2: CLI `uak report --plan --option` attaches separate options, updates in place, shows all/one, and resets on plain --plan
+    proj, env = new_project("p_plan_opts")
+    rc0, out0 = setup(proj, env, ["--yes", "--agents", "claude", "--overlay"], engine=E57)
+    uak_sh = os.path.join(proj, "AgentKit", "tools", "uak")
+    renv = dict(env, UAK_SESSION="sess_po", UAK_OVERLAY_NO_SPAWN="1")
+    rep_a = ("Task: Option A: Direct C++ component (Recommended) | plan, nothing changed yet\n\n"
+             "What I will do and why\n"
+             "1. gameplay-engineer: add KeyLockComponent so doors share lock logic.\n"
+             "2. gameplay-engineer: wire key check in DoorActor.\n\n"
+             "Project files\n"
+             "will create | Source/MyGame/Public/KeyLockComponent.h | reusable key lock component\n"
+             "will edit | Source/MyGame/Private/DoorActor.cpp | check red key on open\n\n"
+             "Affected (not changed, checked)\n"
+             "compile at the gate | /Game/Blueprints/BP_CellDoor | child Blueprint of DoorActor\n")
+    rep_b = ("Task: Option B: Blueprint interface wrapper | plan, nothing changed yet\n\n"
+             "What I will do and why\n"
+             "1. blueprint-engineer: create BPI_Lockable interface.\n"
+             "2. blueprint-engineer: wire BP_VaultDoor to BPI_Lockable.\n"
+             "3. qa-engineer: add PIE door lock test.\n\n"
+             "Project files\n"
+             "will create | /Game/Blueprints/BPI_Lockable | Blueprint lock interface\n"
+             "will edit | /Game/Blueprints/BP_VaultDoor | implement BPI_Lockable\n"
+             "will create | Source/MyGame/Private/Tests/DoorLockTest.cpp | PIE test\n")
+
+    def run_rep(args, stdin_text=None):
+        r = subprocess.run([uak_sh, "report"] + args, cwd=proj, env=renv,
+                           input=stdin_text.encode("utf-8") if stdin_text is not None else None,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return r.returncode, r.stdout.decode("utf-8", "replace")
+
+    rc_bad, out_bad = run_rep(["--option", "Option A"], rep_a)
+    rc_a, out_a = run_rep(["--plan", "--option", "Option A", "--json"], rep_a)
+    rc_b, out_b = run_rep(["--plan", "--option", "Option B", "--json"], rep_b)
+    rc_show_all, out_show_all = run_rep(["--show", "--plan", "--json"])
+    rc_show_b, out_show_b = run_rep(["--show", "--plan", "--option", "Option B", "--json"])
+    rc_show_txt, out_show_txt = run_rep(["--show", "--plan"])
+    data_all = json.loads(out_show_all) if rc_show_all == 0 else {}
+    data_b = json.loads(out_show_b) if rc_show_b == 0 else {}
+    # Now replace options with a single final plan (no --option)
+    rc_one, _ = run_rep(["--plan"], rep_a)
+    rc_after, out_after = run_rep(["--show", "--plan", "--json"])
+    data_after = json.loads(out_after) if rc_after == 0 else {}
+    check("PO-2 `uak report --plan --option` attaches separate options without overwriting, supports --show [--option] "
+          "[--json], refuses --option without --plan, and resets when --plan runs without --option",
+          rc0 == 0 and rc_bad != 0 and "--option is only used with --plan" in out_bad and
+          rc_a == 0 and rc_b == 0 and json.loads(out_a).get("option") == "Option A" and
+          json.loads(out_b).get("option") == "Option B" and
+          len(data_all.get("options") or []) == 2 and
+          [o["label"] for o in data_all["options"]] == ["Option A", "Option B"] and
+          data_all["options"][0]["recommended"] is True and
+          data_b.get("option") == "Option B" and "BPI_Lockable" in (data_b.get("body") or "") and
+          "=== Option A (Recommended) ===" in out_show_txt and "=== Option B ===" in out_show_txt and
+          rc_one == 0 and (data_after.get("options") or []) == [],
+          (rc_bad, out_bad, data_all, data_b, data_after))
+
+    # PO-3: ExitPlanMode hook on a multi-option plan writes separate options to planned-report.json and activity.jsonl
+    act_p = os.path.join(proj, "AgentKit", ".local", "activity.jsonl")
+    if os.path.exists(act_p):
+        os.remove(act_p)
+    hook_in = json.dumps({"session_id": "sess_hook_po", "cwd": proj, "hook_event_name": "PreToolUse",
+                          "tool_name": "ExitPlanMode", "tool_input": {"plan": multi_h}})
+    rh = subprocess.run([uak_sh, "hook", "activity", "--agent", "claude"], cwd=proj, env=renv,
+                        input=hook_in.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    pr_doc = json.loads(read(os.path.join(proj, "AgentKit", ".local", "planned-report.json")))
+    act_lines = [json.loads(ln) for ln in read(act_p).splitlines() if ln.strip()]
+    rep_ev = next((e for e in act_lines if e.get("kind") == "report" and e.get("planned")), None)
+    wait_ev = next((e for e in act_lines if e.get("kind") == "wait"), None)
+    check("PO-3 ExitPlanMode hook on a multi-option plan stores separate options in planned-report.json and emits "
+          "plan_options on the report and wait activity lines",
+          rh.returncode == 0 and len(pr_doc.get("options") or []) == 2 and
+          rep_ev is not None and len(rep_ev.get("plan_options") or []) == 2 and
+          wait_ev is not None and len(wait_ev.get("plan_options") or []) == 2,
+          (rh.returncode, pr_doc.get("options"), rep_ev, wait_ev))
+
+    # PO-4: Feed, snapshot, carry_lines, and Board._adopt preserve multi-option plans and switch/reset cleanly
+    board = ov.Board([])
+    for ev in act_lines:
+        board.add(ev)
+    f0 = board.front()
+    opts_loaded = f0.active_plan_options()
+    steps_a = [p["text"] for p in f0.plan]
+    f0.select_plan_option(1)
+    steps_b = [p["text"] for p in f0.plan]
+    snap = f0.snapshot()
+    # Log rotation carry preserves plan_options
+    carry_evs = uak.carry_lines(act_p, begins=True)
+    f_carry = ov.Feed([])
+    for ce in carry_evs:
+        f_carry.add(ce)
+    # Session clear adopts plan_options into new session
+    board.add({"kind": "session", "source": "clear", "session": "sess_hook_po_2", "ts": time.time() + 1})
+    f_adopted = board.feeds["sess_hook_po_2"]
+    # Real non-borrowed TodoWrite takes over PLAN box from draft options
+    f0.add({"kind": "plan", "what": "Planning the steps", "ts": time.time() + 2,
+            "todos": [{"id": "1", "text": "Implementing Option B", "status": "in_progress"}]})
+    check("PO-4 Feed, snapshot, _carry_lines, and Board._adopt preserve multi-option plans; select_plan_option switches "
+          "steps; real TodoWrite replaces draft option pills cleanly",
+          len(opts_loaded) == 2 and len(steps_a) == 2 and len(steps_b) == 3 and steps_a != steps_b and
+          len(snap.plan_options) == 2 and len(f_carry.plan_options) == 2 and
+          len(f_adopted.plan_options) == 2 and f0.active_plan_options() == [] and
+          len(f0.plan) == 1 and f0.plan[0]["text"] == "Implementing Option B",
+          (len(opts_loaded), steps_a, steps_b, len(snap.plan_options), len(f_carry.plan_options),
+           len(f_adopted.plan_options), f0.active_plan_options()))
+
+    # PO-5: Live Xvfb Overlay renders clickable option pills in PLAN and individual tabs + Compare all in popup
+    if os.environ.get("DISPLAY") or shutil.which("Xvfb"):
+        code_po5 = r"""
+import importlib.util, json, os, sys, time, tkinter as tk
+from tkinter import font as tkfont
+spec = importlib.util.spec_from_file_location("ov", sys.argv[1])
+ov = importlib.util.module_from_spec(spec); spec.loader.exec_module(ov)
+act_p = sys.argv[2]
+local_dir = os.path.dirname(act_p)
+root = tk.Tk()
+feed = ov.Board(["uak-gameplay-engineer", "uak-blueprint-engineer", "uak-qa-engineer"])
+for ln in open(act_p, encoding="utf-8"):
+    if ln.strip():
+        feed.add(json.loads(ln))
+w = ov.Overlay(root, tk, tkfont, feed, "MyGame", local_dir, framed=True)
+w.geo = [40, 40, 480, 420]
+w.root.geometry("480x420+40+40")
+w.sync_list()
+w.draw()
+root.update_idletasks(); root.update()
+zones_a = [z[4] for z in w.zones]
+cnt_a = w.planned_count()
+steps_a = [p["text"] for p in w.df.plan]
+w.select_plan_option(1)
+root.update_idletasks(); root.update()
+cnt_b = w.planned_count()
+steps_b = [p["text"] for p in w.df.plan]
+w.open_list()
+root.update_idletasks(); root.update()
+single_title = w.list_words()
+single_has_tabs = bool(w.list_tab_bar and w.list_tab_bar.winfo_manager())
+w.open_list_compare()
+root.update_idletasks(); root.update()
+cmp_title = w.list_words()
+cmp_cols = len(w.list_cmp_rules)
+w.close_list()
+root.destroy()
+print(json.dumps({"zones_a": zones_a, "cnt_a": cnt_a, "cnt_b": cnt_b, "steps_a": len(steps_a), "steps_b": len(steps_b),
+                  "single_title": single_title, "single_has_tabs": single_has_tabs, "cmp_title": cmp_title,
+                  "cmp_cols": cmp_cols}))
+"""
+        cmd_po5 = [sys.executable, "-I", "-B", "-c", code_po5, os.path.join(SRC, "content", "runtime", "overlay.py"), act_p]
+        if not os.environ.get("DISPLAY") and shutil.which("xvfb-run"):
+            cmd_po5 = ["xvfb-run", "-a"] + cmd_po5
+        rp = subprocess.run(cmd_po5, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+        res_out = rp.stdout.decode("utf-8", "replace").strip()
+        try:
+            res = json.loads(res_out.splitlines()[-1]) if res_out else {}
+        except ValueError:
+            res = {}
+        check("PO-5 live Overlay renders clickable planopt:0/1/cmp pills, switches step list & file count per option, "
+              "and opens Planned Report popup with individual tabs + side-by-side Compare all columns",
+              rp.returncode == 0 and "planopt:0" in (res.get("zones_a") or []) and
+              "planopt:1" in (res.get("zones_a") or []) and "planopt:cmp" in (res.get("zones_a") or []) and
+              res.get("cnt_a") == 2 and res.get("cnt_b") == 3 and
+              res.get("steps_a") == 2 and res.get("steps_b") == 3 and
+              res.get("single_has_tabs") is True and "Option B" in str(res.get("single_title")) and
+              res.get("cmp_cols") == 2 and "Compare plan options (2)" == res.get("cmp_title"),
+              (rp.returncode, res_out[-600:]))
+    else:
+        testpaths.skip("test_60 PO-5: live Overlay multi-option UI check needs DISPLAY or Xvfb")
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -21998,7 +22208,7 @@ def main():
                t_1046_antigravity_and_ephemeral, t_1047_antigravity_hardening, t_1049_kit_problems,
                t_1050_codex_astra, t_ue5_skills, t_prompt_facts_and_role_refs,
                t_wave2_runtime_and_backup, t_wave3_setup_json_hooks, t_wave4_rules_and_overlay,
-               t_wave5_readonly_editor_mcp):
+               t_wave5_readonly_editor_mcp, t_plan_options):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

@@ -125,6 +125,7 @@ Use these exact headings whenever presenting a plan in chat or writing a plan-mo
 ```
 - Keep these exact headings: the overlay reads checklist items from `## Steps` and routes `## Affected (not changed)` to Affected.
 - Start each `## Steps` item with the owning specialist{% if !delegation_strict %} (or `Director` for a solo step){% endif %}, list concrete paths, and mark new files `(new)` and removals `delete`. Put post-feedback changes under `## Revision notes`, never inside `## Steps`.
+- **Multiple plan options:** when the human asks for options, put each under its own `## Option A: <title>` (add `(Recommended)` if one is preferred), `## Option B: <title>`, ... heading with its own `### Steps` and file paths (plus a shared `## Affected (not changed)` at the bottom if common), so the overlay displays each option separately with a Compare view.
 
 ## Task brief (send exactly this shape)
 ```

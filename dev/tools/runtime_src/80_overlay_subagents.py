@@ -404,7 +404,29 @@ def carry_lines(path, begins=True, now=None):
                 st["tasks"] = todos
         if kind in ("report", "list"):
             if e.get("planned"):
-                st["planned"] = dict((k, e[k]) for k in ("ts", "steps", "report", "agent") if k in e)
+                if isinstance(e.get("plan_options"), list) and e["plan_options"]:
+                    st["planned"] = dict((k, e[k]) for k in ("ts", "steps", "report", "agent", "plan_options")
+                                         if k in e)
+                elif isinstance(e.get("option"), str) and e["option"].strip():
+                    prev_p = st["planned"] if isinstance(st.get("planned"), dict) else {}
+                    opts = [dict(o) for o in (prev_p.get("plan_options") if isinstance(prev_p.get("plan_options"), list)
+                                              else []) if isinstance(o, dict)]
+                    lbl = e["option"].strip()
+                    item = {"label": lbl, "title": str(e.get("option_title") or lbl),
+                            "recommended": bool(e.get("recommended")),
+                            "steps": list(e["steps"]) if isinstance(e.get("steps"), list) else []}
+                    if isinstance(e.get("report"), str) and e["report"].strip():
+                        item["report"] = e["report"]
+                    idx = next((i for i, o in enumerate(opts) if str(o.get("label") or "").lower() == lbl.lower()),
+                               None)
+                    if idx is not None:
+                        opts[idx] = item
+                    elif len(opts) < 8:
+                        opts.append(item)
+                    st["planned"] = dict((k, e[k]) for k in ("ts", "steps", "report", "agent") if k in e)
+                    st["planned"]["plan_options"] = opts
+                else:
+                    st["planned"] = dict((k, e[k]) for k in ("ts", "steps", "report", "agent") if k in e)
             else:
                 st["planned"], st["plan"] = None, []
     out = []
@@ -1304,19 +1326,13 @@ def describe_call(call, project):
             review = inp.get("PathsToReview") if isinstance(inp.get("PathsToReview"), list) else []
             plan_p = next((p for p in review if isinstance(p, str) and is_agent_plan_file(p)), "")
             if plan_p:
-                steps = plan_steps(plan_text({"path": plan_p}), project.dir)
-                if steps:
+                if _attach_plan_todos(out, plan_text({"path": plan_p}), project.dir):
                     out["what"] = "Waiting for you to approve the plan"
-                    out["todos"] = [{"text": _plain(s, 90), "status": "pending"} for s in steps[:40]]
-                    out["from_plan"] = True
             return out
         return {"kind": "think", "what": _plain(msg, 80) if msg.strip() else "Updating you", "detail": ""}
     if low == "exitplanmode":
         out = {"kind": "wait", "what": "Waiting for you to approve the plan", "detail": ""}
-        steps = plan_steps(plan_text(inp), project.dir)
-        if steps:       # 7.9: the plan's steps in the window's PLAN box until the agent makes its own list
-            out["todos"] = [{"text": _plain(s, 90), "status": "pending"} for s in steps[:40]]
-            out["from_plan"] = True
+        _attach_plan_todos(out, plan_text(inp), project.dir)
         return out
     if low in ("skill", "lookup_skill", "lookup_skills", "get_skill_resources"):
         detail = text("skill", "skill_name", "name")
@@ -1342,10 +1358,8 @@ def describe_call(call, project):
         out = {"kind": "plan", "what": "Writing the plan", "detail": _file_name(call.paths[0])}
         raw_plan = next((inp[k] for k in ("Content", "CodeContent", "content", "plan")
                          if isinstance(inp.get(k), str) and "\n" in inp[k]), "")
-        steps = plan_steps(raw_plan, project.dir) if raw_plan else []
-        if steps:
-            out["todos"] = [{"text": _plain(s, 90), "status": "pending"} for s in steps[:40]]
-            out["from_plan"] = True
+        if raw_plan:
+            _attach_plan_todos(out, raw_plan, project.dir)
         return out
     if call.format == "antigravity" and call.kind == "edit" and call.paths and \
             all(is_antigravity_brain_file(x) for x in call.paths):
@@ -2213,6 +2227,196 @@ def plan_to_report(text, project_dir, task=""):
     return "\n".join(out).strip() + "\n"
 
 
+_PLAN_OPT_HEAD_RX = re.compile(
+    r"^(?:\*\*)?(option|plan|approach|proposal|alternative)\s+([A-Za-z]|\d+)"
+    r"(?:\s*(?:[:.\-\u2013\u2014]|\*\*)?\s*(.*))?$",
+    re.I,
+)
+_PLAN_OPT_BOLD_RX = re.compile(
+    r"^\s{0,3}\*\*(option|plan|approach|proposal|alternative)\s+([A-Za-z]|\d+)(?:\s*[:.\-\u2013\u2014]?\s*([^*]+))?\*\*\s*:?\s*$",
+    re.I,
+)
+PLAN_OPTIONS_MAX = 8
+
+
+def _opt_label_title(word, ident, rest, raw_head):
+    tag = word[:1].upper() + word[1:].lower()
+    key = ident.upper() if ident.isalpha() else ident
+    label = _plain("%s %s" % (tag, key), 24)
+    title = _plain(raw_head.replace("**", "").replace("__", "").replace("`", "").strip(" :-\u2013\u2014"), 120) or label
+    rec = bool(re.search(r"\brecommended\b", raw_head, re.I))
+    return label, title, rec
+
+
+def plan_options(text, project_dir="", task=""):
+    """Split a multi-option Markdown plan (e.g. `## Option A: ...` / `## Option B: ...`, `## Plan 1: ...` /
+    `## Plan 2: ...`, `## Approach A: ...`) into separate option dicts, each with its own label, title, recommended
+    flag, steps, and planned report. Returns [] for a normal single-plan document so single plans behave unchanged."""
+    lines = str(text or "").splitlines()
+    if not lines:
+        return []
+    # Pass 1: look for Markdown headings (#..####) matching _PLAN_OPT_HEAD_RX outside _PLAN_SKIP_RX sections.
+    stack = []
+    by_level = {}
+    all_heads = []  # (line_idx, level, head_text, under_skip)
+    for idx, line in enumerate(lines):
+        m = _PLAN_HEAD_RX.match(line)
+        if not m:
+            continue
+        level, head = len(m.group(1)), m.group(2).strip()
+        while stack and stack[-1][0] >= level:
+            stack.pop()
+        above = any(_PLAN_SKIP_RX.search(t) for _l, t in stack)
+        all_heads.append((idx, level, head, above))
+        if not above:
+            om = _PLAN_OPT_HEAD_RX.match(head.replace("`", ""))
+            if om:
+                by_level.setdefault(level, []).append((idx, om, head))
+        stack.append((level, head))
+    opt_level = next((lv for lv in sorted(by_level) if len(by_level[lv]) >= 2), None)
+    raw_blocks = []
+    shared_aside = []
+    if opt_level is not None:
+        opt_starts = by_level[opt_level]
+        opt_idx_set = set(x[0] for x in opt_starts)
+        # Collect shared top-level Affected/Not-changed sections outside option blocks.
+        top_heads = [(idx, lv, hd) for idx, lv, hd, _ab in all_heads if lv <= opt_level]
+        for pos, (h_idx, lv, hd) in enumerate(top_heads):
+            end = top_heads[pos + 1][0] if pos + 1 < len(top_heads) else len(lines)
+            if h_idx not in opt_idx_set and _PLAN_ASIDE_RX.search(hd):
+                shared_aside.append("\n".join(lines[h_idx:end]))
+        for pos, (h_idx, om, hd) in enumerate(opt_starts):
+            # Stop at the next heading at level <= opt_level (another option or a shared trailing section).
+            end = next((x[0] for x in all_heads if x[0] > h_idx and x[1] <= opt_level), len(lines))
+            label, title, rec = _opt_label_title(om.group(1), om.group(2), om.group(3) or "", hd)
+            raw_blocks.append((label, title, rec, "\n".join(lines[h_idx + 1:end])))
+    else:
+        # Pass 2 fallback: standalone bold option headers (`**Option A: ...**`) when no Markdown # option headings exist.
+        bold_starts = []
+        for idx, line in enumerate(lines):
+            bm = _PLAN_OPT_BOLD_RX.match(line)
+            if bm:
+                bold_starts.append((idx, bm, line.strip().strip("*").strip()))
+        if len(bold_starts) >= 2:
+            for pos, (h_idx, bm, hd) in enumerate(bold_starts):
+                end = bold_starts[pos + 1][0] if pos + 1 < len(bold_starts) else len(lines)
+                label, title, rec = _opt_label_title(bm.group(1), bm.group(2), bm.group(3) or "", hd)
+                raw_blocks.append((label, title, rec, "\n".join(lines[h_idx + 1:end])))
+    if len(raw_blocks) < 2:
+        return []
+    shared_text = ("\n\n" + "\n\n".join(shared_aside)) if shared_aside else ""
+    out = []
+    seen_labels = set()
+    for label, title, rec, body_md in raw_blocks[:PLAN_OPTIONS_MAX]:
+        base = label
+        n = 2
+        while label.lower() in seen_labels:
+            label = _plain("%s (%d)" % (base, n), 24)
+            n += 1
+        seen_labels.add(label.lower())
+        steps = plan_steps(body_md, project_dir)
+        has_aside = any(_PLAN_ASIDE_RX.search(x) for x in body_md.splitlines() if _PLAN_HEAD_RX.match(x))
+        full_md = "# %s\n%s%s" % (title, body_md, "" if has_aside else shared_text)
+        report_body = plan_to_report(full_md, project_dir, task=title)
+        if not steps and not report_body:
+            continue
+        out.append({
+            "label": label,
+            "title": title,
+            "recommended": rec,
+            "steps": [_plain(s, 90) for s in steps[:40]],
+            "report": report_body,
+        })
+    return out if len(out) >= 2 else []
+
+
+def _default_option_index(options):
+    for i, opt in enumerate(options):
+        if opt.get("recommended"):
+            return i
+    return 0
+
+
+def _attach_plan_todos(out, raw_plan, project_dir):
+    """Attach plan steps (and compact plan_options metadata when 2+ options exist) onto a tool activity event."""
+    if not raw_plan:
+        return False
+    opts = plan_options(raw_plan, project_dir)
+    if opts:
+        di = _default_option_index(opts)
+        out["plan_options"] = [
+            {"label": o["label"], "title": o["title"], "recommended": bool(o.get("recommended")),
+             "steps": list(o.get("steps") or [])}
+            for o in opts
+        ]
+        if not out.get("detail"):
+            out["detail"] = "%d plan options" % len(opts)
+        steps = opts[di].get("steps") or []
+        if steps:
+            out["todos"] = [{"text": _plain(s, 90), "status": "pending"} for s in steps[:40]]
+            out["from_plan"] = True
+        return True
+    steps = plan_steps(raw_plan, project_dir)
+    if steps:
+        out["todos"] = [{"text": _plain(s, 90), "status": "pending"} for s in steps[:40]]
+        out["from_plan"] = True
+        return True
+    return False
+
+
+def attach_plan_options(project, options, agent="", session="", dedupe=False):
+    """Store multiple plan options separately in planned-report.json and emit one activity line carrying them."""
+    if not options:
+        return 0.0
+    ensure_dir(project.local_dir)
+    if not session:
+        sid = os.environ.get(SESSION_ENV, "") or _infer_session(project)
+        if sid and re.match(r"^[A-Za-z0-9_.:-]{1,100}$", sid):
+            session = sid
+    norm = []
+    for o in options[:PLAN_OPTIONS_MAX]:
+        body = str(o.get("report") or o.get("body") or "")
+        steps = [_plain(s, 90) for s in (o.get("steps") or report_steps(body))[:40] if str(s).strip()]
+        norm.append({
+            "label": _plain(o.get("label") or ("Option %d" % (len(norm) + 1)), 24),
+            "title": _plain(o.get("title") or o.get("label") or "", 120),
+            "recommended": bool(o.get("recommended")),
+            "steps": steps,
+            "body": body,
+        })
+    if not norm:
+        return 0.0
+    path = os.path.join(project.local_dir, PLANNED_REPORT_FILE_NAME)
+    if dedupe:
+        try:
+            doc = read_json(path)
+            if isinstance(doc, dict) and doc.get("session") == session and doc.get("options") == norm:
+                return float(doc.get("ts") or 0.0)
+        except (OSError, IOError, ValueError, TypeError, AttributeError):
+            pass
+    ts = round(time.time(), 2)
+    di = _default_option_index(norm)
+    task_started = load_session(project).get("task_started") or ""
+    write_json_atomic(path, {
+        "ts": ts, "format": "report", "body": norm[di]["body"], "agent": agent, "session": session,
+        "task_started": task_started, "planned": True, "options": norm,
+    })
+    inline_ok = sum(len(o["body"]) for o in norm) <= REPORT_INLINE * 2
+    ev_opts = []
+    for o in norm:
+        item = {"label": o["label"], "title": o["title"], "recommended": o["recommended"], "steps": o["steps"]}
+        if inline_ok and o["body"]:
+            item["report"] = o["body"]
+        ev_opts.append(item)
+    line = {"kind": "report", "ts": ts, "planned": True, "agent": agent, "session": session, "plan_options": ev_opts}
+    if norm[di]["steps"]:
+        line["steps"] = norm[di]["steps"]
+    if inline_ok and norm[di]["body"] and len(norm[di]["body"]) <= REPORT_INLINE:
+        line["report"] = norm[di]["body"]
+    append_activity(project, line)
+    return ts
+
+
 def plan_approved(project, call):
     """7.99: the human said yes to the plan (ExitPlanMode's PostToolUse; its answer carries the plan: docs, hooks,
     "Read tool_response.plan for the plan content"). An "approved" line with the plan's steps for the PLAN box, and
@@ -2225,15 +2429,31 @@ def plan_approved(project, call):
         resp = call.payload.get("tool_response")
         resp = resp if isinstance(resp, dict) else {}
         text = plan_text(resp) or plan_text(call.input)
-        steps = plan_steps(text, project.dir) if text else []
+        task_name = load_session(project).get("task_name") or ""
+        opts = plan_options(text, project.dir, task_name) if text else []
         line = {"kind": "approved", "what": "The plan was approved", "agent": call.agent, "session": call.session}
+        if opts:
+            di = _default_option_index(opts)
+            line["plan_options"] = [
+                {"label": o["label"], "title": o["title"], "recommended": bool(o.get("recommended")),
+                 "steps": list(o.get("steps") or [])}
+                for o in opts
+            ]
+            if opts[di].get("steps"):
+                line["todos"] = [{"text": _plain(x, 90), "status": "pending"} for x in opts[di]["steps"][:40]]
+                line["from_plan"] = True
+            attach_plan_options(project, opts, agent=call.agent, session=call.session, dedupe=True)
+            append_activity(project, line)
+            return
+        steps = plan_steps(text, project.dir) if text else []
         if steps:
             line["todos"] = [{"text": _plain(x, 90), "status": "pending"} for x in steps[:40]]
             line["from_plan"] = True
-        body = plan_to_report(text, project.dir, load_session(project).get("task_name") or "") if text else ""
+        body = plan_to_report(text, project.dir, task_name) if text else ""
         try:
             doc = read_json(os.path.join(project.local_dir, PLANNED_REPORT_FILE_NAME))
-            same = isinstance(doc, dict) and doc.get("body") == body and doc.get("session") == call.session
+            same = isinstance(doc, dict) and doc.get("body") == body and doc.get("session") == call.session and \
+                not doc.get("options")
         except (OSError, IOError, ValueError, TypeError, AttributeError):
             same = False
         if body and not same:               # this plan's planned report is not attached yet
@@ -2250,13 +2470,20 @@ def plan_report(project, call, dedupe=False):
     try:
         if not overlay_on(project):
             return
-        body = plan_to_report(plan_text(call.input), project.dir, load_session(project).get("task_name") or "")
+        raw = plan_text(call.input)
+        task_name = load_session(project).get("task_name") or ""
+        opts = plan_options(raw, project.dir, task_name) if raw else []
+        if opts:
+            attach_plan_options(project, opts, agent=call.agent, session=call.session, dedupe=dedupe)
+            return
+        body = plan_to_report(raw, project.dir, task_name)
         if body:
             same = False
             if dedupe:
                 try:
                     doc = read_json(os.path.join(project.local_dir, PLANNED_REPORT_FILE_NAME))
-                    same = isinstance(doc, dict) and doc.get("body") == body and doc.get("session") == call.session
+                    same = isinstance(doc, dict) and doc.get("body") == body and doc.get("session") == call.session and \
+                        not doc.get("options")
                 except (OSError, IOError, ValueError, TypeError, AttributeError):
                     same = False
             if not same:
@@ -2278,17 +2505,60 @@ def report_steps(body):
     return out[:15]
 
 
-def attach_report(project, body, planned=False, agent="", session=""):
-    """Keep the report (or the planned report) for the task and tell the overlay: its file, and a `report` line."""
+def _report_title(body, fallback=""):
+    first = str(body or "").split("\n", 1)[0].strip()
+    m = re.match(r"(?i)^task:\s*([^|]+)", first)
+    return _plain(m.group(1), 120) if m and m.group(1).strip() else _plain(fallback, 120)
+
+
+def attach_report(project, body, planned=False, agent="", session="", option=None):
+    """Keep the report (or the planned report) for the task and tell the overlay: its file, and a `report` line.
+    With planned=True and option set, stores/updates that named plan option separately without overwriting others."""
     ensure_dir(project.local_dir)
     ts = round(time.time(), 2)
     if not session:
         sid = os.environ.get(SESSION_ENV, "") or _infer_session(project)
         if sid and re.match(r"^[A-Za-z0-9_.:-]{1,100}$", sid):
             session = sid
+    task_started = load_session(project).get("task_started") or ""
+    opt_label = _plain(option, 24) if (planned and option) else ""
+    if opt_label:
+        path = os.path.join(project.local_dir, PLANNED_REPORT_FILE_NAME)
+        prev = load_json_or(path, None)
+        fin = load_json_or(os.path.join(project.local_dir, REPORT_FILE_NAME), None)
+        fin_ts = float(fin.get("ts") or 0.0) if isinstance(fin, dict) else 0.0
+        options = []
+        if isinstance(prev, dict) and prev.get("session") == session and \
+                (prev.get("task_started") or "") == task_started and float(prev.get("ts") or 0.0) >= fin_ts and \
+                isinstance(prev.get("options"), list):
+            options = [dict(o) for o in prev["options"] if isinstance(o, dict) and o.get("label")]
+        first_line = body.split("\n", 1)[0]
+        title = _report_title(body, opt_label)
+        rec = bool(re.search(r"\brecommended\b", first_line + " " + opt_label, re.I))
+        steps = report_steps(body)
+        entry = {"label": opt_label, "title": title, "recommended": rec, "steps": steps, "body": body}
+        idx = next((i for i, o in enumerate(options) if str(o.get("label") or "").lower() == opt_label.lower()), None)
+        if idx is not None:
+            options[idx] = entry
+        elif len(options) < PLAN_OPTIONS_MAX:
+            options.append(entry)
+        else:
+            options[-1] = entry
+        write_json_atomic(path, {
+            "ts": ts, "format": "report", "body": body, "agent": agent, "session": session,
+            "task_started": task_started, "planned": True, "options": options,
+        })
+        line = {"kind": "report", "ts": ts, "planned": True, "agent": agent, "session": session,
+                "option": opt_label, "option_title": title, "recommended": rec}
+        if steps:
+            line["steps"] = steps
+        if len(body) <= REPORT_INLINE:
+            line["report"] = body
+        append_activity(project, line)
+        return ts
     write_json_atomic(os.path.join(project.local_dir, PLANNED_REPORT_FILE_NAME if planned else REPORT_FILE_NAME),
                       {"ts": ts, "format": "report", "body": body, "agent": agent, "session": session,
-                       "planned": bool(planned)})
+                       "task_started": task_started, "planned": bool(planned)})
     line = {"kind": "report", "ts": ts, "agent": agent, "session": session}
     if planned:
         line["planned"] = True
@@ -2381,27 +2651,55 @@ def report_facts(ctx, project, as_json=False):
 
 def cmd_report(ctx, a):
     """7.8: the report of the task (the `report` skill), attached to the task in the overlay window, never written into
-    the chat: `uak report` reads it from stdin or --file (`--plan`: the planned report); `--facts` prints what it is
-    built from; `--show` prints the last one."""
+    the chat: `uak report` reads it from stdin or --file (`--plan`: the planned report, `--option`: one plan option);
+    `--facts` prints what it is built from; `--show` prints the last one."""
     p = ctx.project()
+    opt = _plain(getattr(a, "option", None) or "", 24)
+    if opt and not a.plan:
+        raise UakError("--option is only used with --plan", EXIT_USAGE)
     if a.facts:
         return report_facts(ctx, p, as_json=bool(a.json))
     if a.show:
         doc = load_json_or(os.path.join(p.local_dir, PLANNED_REPORT_FILE_NAME if a.plan else REPORT_FILE_NAME), None)
-        if not isinstance(doc, dict) or not isinstance(doc.get("body"), str):
+        if not isinstance(doc, dict) or not (isinstance(doc.get("body"), str) or isinstance(doc.get("options"), list)):
             if a.json:
-                OUT.result({"ok": True, "plan": bool(a.plan), "present": False, "body": None})
+                OUT.result({"ok": True, "plan": bool(a.plan), "present": False, "body": None,
+                            "option": opt or None, "options": []})
             else:
                 OUT.text("No %s attached yet." % ("planned report" if a.plan else "report"))
             return EXIT_OK
+        opts = [o for o in (doc.get("options") if isinstance(doc.get("options"), list) else []) if isinstance(o, dict)]
+        if opt:
+            hit = next((o for o in opts if str(o.get("label") or "").lower() == opt.lower()), None)
+            if not hit:
+                if a.json:
+                    OUT.result({"ok": True, "plan": True, "present": False, "option": opt, "body": None,
+                                "options": [o.get("label") for o in opts]})
+                else:
+                    OUT.text("No planned report option named %r." % opt)
+                return EXIT_OK
+            if a.json:
+                OUT.result({"ok": True, "plan": True, "present": True, "option": hit.get("label"),
+                            "title": hit.get("title"), "recommended": bool(hit.get("recommended")),
+                            "body": hit.get("body"), "steps": hit.get("steps") or [],
+                            "time": doc.get("time"), "session": doc.get("session")})
+            else:
+                OUT.text(hit.get("body") or "")
+            return EXIT_OK
         if a.json:
-            OUT.result({"ok": True, "plan": bool(a.plan), "present": True, "body": doc["body"],
-                        "time": doc.get("time"), "session": doc.get("session")})
+            OUT.result({"ok": True, "plan": bool(a.plan), "present": True, "body": doc.get("body"),
+                        "options": opts, "time": doc.get("time"), "session": doc.get("session")})
+        elif opts:
+            parts = []
+            for o in opts:
+                hdr = "=== %s%s ===" % (o.get("label") or "Option", " (Recommended)" if o.get("recommended") else "")
+                parts.append(hdr + "\n" + str(o.get("body") or "").strip())
+            OUT.text("\n\n".join(parts))
         else:
             OUT.text(doc["body"])
         return EXIT_OK
     body = _read_report_input(a)
-    what = "planned report" if a.plan else "report"
+    what = ("planned report (%s)" % opt) if opt else ("planned report" if a.plan else "report")
     if not body:
         raise UakError("the %s is empty: nothing was attached" % what, EXIT_USAGE)
     if len(body) > REPORT_MAX:
@@ -2412,14 +2710,15 @@ def cmd_report(ctx, a):
                        "nothing was attached" % what, EXIT_USAGE)
     if OUT.dry_run:
         if a.json:
-            OUT.result({"ok": True, "dry_run": True, "plan": bool(a.plan), "lines": body.count("\n") + 1})
+            OUT.result({"ok": True, "dry_run": True, "plan": bool(a.plan), "option": opt or None,
+                        "lines": body.count("\n") + 1})
         else:
             OUT.text("would attach the %s (%d lines) to the task in the overlay window" % (what, body.count("\n") + 1))
         return EXIT_OK
-    attach_report(p, body, planned=a.plan, session=os.environ.get(SESSION_ENV, ""))
+    attach_report(p, body, planned=a.plan, session=os.environ.get(SESSION_ENV, ""), option=opt or None)
     if a.json:
-        OUT.result({"ok": True, "plan": bool(a.plan), "attached": True, "lines": body.count("\n") + 1,
-                    "overlay_on": bool(overlay_on(p))})
+        OUT.result({"ok": True, "plan": bool(a.plan), "option": opt or None, "attached": True,
+                    "lines": body.count("\n") + 1, "overlay_on": bool(overlay_on(p))})
         return EXIT_OK
     OUT.text("The %s is attached to the task in the overlay window. Do not repeat it in the chat." % what)
     if not overlay_on(p):
@@ -3022,8 +3321,13 @@ def activity_text(project, count=12):
             text = "A new session began%s" % (" (after clearing the conversation)" if e.get("source") == "clear"
                                               else "")
         elif e["kind"] in ("list", "report"):       # 7.8: "report" (attached with `uak report`); "list" until 7.7
-            text = ("Sending the planned report" if e.get("planned") else "Sending the report") if e.get("mark") else \
-                ("Attached the planned report" if e.get("planned") else "Attached the report")
+            if e.get("planned") and isinstance(e.get("plan_options"), list) and len(e["plan_options"]) >= 2:
+                text = "Attached %d plan options" % len(e["plan_options"])
+            elif e.get("planned") and e.get("option"):
+                text = "Attached planned report (%s)" % e["option"]
+            else:
+                text = ("Sending the planned report" if e.get("planned") else "Sending the report") if e.get("mark") else \
+                    ("Attached the planned report" if e.get("planned") else "Attached the report")
         else:
             text = "%s%s" % (e.get("what", e["kind"]), ("  [%s]" % e["detail"]) if e.get("detail") else "")
         out.append("%s  %-12s %s" % (when, who, text))

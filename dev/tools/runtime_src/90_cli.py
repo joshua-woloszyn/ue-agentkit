@@ -1102,6 +1102,8 @@ def build_parser(json_errors=False):
     p = add("report", cmd_report, "the task's report (the `report` skill): attach it to the task in the overlay "
                                   "window (its text on stdin or --file), never in the chat")
     p.add_argument("--plan", action="store_true", help="the planned report (with a plan, before anything changes)")
+    p.add_argument("--option", default=None, metavar="LABEL",
+                   help="with --plan: attach or show one named plan option separately (e.g. 'Option A')")
     p.add_argument("--file", default=None, metavar="PATH", help="read the report from this file instead of stdin")
     p.add_argument("--facts", action="store_true",
                    help="print what the report is built from: the task, its time and runs, the files the hooks "
