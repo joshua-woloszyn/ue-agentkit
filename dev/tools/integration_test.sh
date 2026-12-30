@@ -244,7 +244,7 @@ check "A session-start gives additionalContext" "grep -q 'additionalContext' '$A
 hook pre-tool '{"session_id":"s1","cwd":"'"$A"'","agent_id":"b1","agent_type":"uak-build-tools-engineer","tool_name":"Edit","tool_input":{"file_path":"'"$A"'/Plugins/AgentKitGraph/Source/AgentKitGraph/Private/AgentKitGraphLibrary.cpp"}}'
 check "A hook denies editing the graph plugin" "grep -q 'deny' '$A/hook.out' && grep -q 'AgentKitGraph' '$A/hook.out'"
 # --- review-fix checks ---
-check "A hook commands use sh prefix" "grep -q 'sh \\\\\"\${CLAUDE_PROJECT_DIR}/AgentKit/tools/uak\\\\\" hook pre-tool' '$A/.claude/settings.json' && grep -q 'sh \\\\\"\${GEMINI_PROJECT_DIR}/AgentKit/tools/uak\\\\\" hook' '$A/.gemini/settings.json'"
+check "A hook commands use sh prefix" "grep -q '\${CLAUDE_PROJECT_DIR}.*exec sh \\\\\"\$d/AgentKit/tools/uak\\\\\" hook pre-tool' '$A/.claude/settings.json' && grep -q '\${GEMINI_PROJECT_DIR}.*exec sh \\\\\"\$d/AgentKit/tools/uak\\\\\" hook' '$A/.gemini/settings.json'"
 check "A launchers executable" "test -x '$A/AgentKit/tools/uak' && test -x '$A/AgentKit/agentkit'"
 check "A settings.json denies its own edit" "grep -q 'Edit(.claude/settings.json)' '$A/.claude/settings.json'"
 hook pre-tool '{"session_id":"s1","cwd":"'"$A"'","tool_name":"Bash","tool_input":{"command":"git status; cp /tmp/x.uasset Content/Hacked.uasset && git push"}}'

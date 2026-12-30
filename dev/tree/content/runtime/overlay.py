@@ -8115,7 +8115,8 @@ class Overlay(object):
             return                  # 9.0: a tab of the app that was closed: no more rounds
         fading, busy, away, moving, wait_pulse = False, False, False, False, False
         try:
-            if not self.embedded and not self.demo and self.frozen is None and self.local:
+            if not getattr(self, "embedded", False) and not getattr(self, "demo", None) and \
+                    getattr(self, "frozen", None) is None and getattr(self, "local", None):
                 if os.path.isdir(self.local):
                     self._local_seen = True
                     self._local_missing = 0

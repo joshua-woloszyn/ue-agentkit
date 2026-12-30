@@ -6328,22 +6328,28 @@ def t_major_version():
         proj3, env3 = new_project("mv_from_prev")
         rc, out = setup(proj3, env3, BRIDGE + ["--agents", "claude,codex"], engine=E57, bundle=prev)
         edited = (".claude/agents/uak-gameplay-engineer.md", "AGENTS.md", "AgentKit/custom/notes.md")
+        changed_file = "Plugins/AgentKitBridge/Content/Python/agentkit_bridge/settings.py"
         for rel in edited:
             with open(os.path.join(proj3, rel), "a", encoding="utf-8") as f:
                 f.write("\n" + OWNER_MARK)
+        with open(os.path.join(proj3, changed_file), "a", encoding="utf-8") as f:
+            f.write("\n# " + OWNER_MARK + "\n")
         mcp = json.loads(read(os.path.join(proj3, ".mcp.json")))
         mcp["mcpServers"]["team-docs"] = {"type": "http", "url": "http://127.0.0.1:9911/mcp"}
         write(os.path.join(proj3, ".mcp.json"), json.dumps(mcp, indent=2) + "\n")
         notes_before = files_of(proj3).get("AgentKit/custom/notes.md")
         rc1, out1 = setup(proj3, env3, ["--yes"], engine=E57)
         after1 = files_of(proj3)
-        kept = [rel for rel in edited if OWNER_MARK in read(os.path.join(proj3, rel))]
-        check("M-4 a project %s set up, with the owner's edits, updates to %s: every edit is kept (a generated agent "
-              "file with AgentKit's own copy next to it, the owner's part of AGENTS.md, custom notes, an MCP server "
-              "of the team's), and the state files name %s" % (prev_v, version, version),
-              rc == 0 and rc1 == 0 and kept == list(edited) and
+        kept = [rel for rel in edited + (changed_file,) if OWNER_MARK in read(os.path.join(proj3, rel))]
+        role_new = ".claude/agents/uak-gameplay-engineer.md.agentkit-new"
+        role_ok = (role_new in after1) or ("you modified it; kept yours (generated file unchanged)" in out1)
+        check("M-4 a project %s set up, with the owner's edits, updates to %s: every edit is kept (a changed "
+              "generated file gets AgentKit's own copy next to it, an unchanged role file is kept without a redundant "
+              "copy, plus the owner's part of AGENTS.md, custom notes, and an MCP server of the team's), and the "
+              "state files name %s" % (prev_v, version, version),
+              rc == 0 and rc1 == 0 and kept == list(edited) + [changed_file] and
               "team-docs" in (servers_of(proj3) or {}) and after1.get("AgentKit/custom/notes.md") == notes_before and
-              ".claude/agents/uak-gameplay-engineer.md.agentkit-new" in after1 and
+              (changed_file + ".agentkit-new") in after1 and role_ok and
               "you modified it; kept yours" in out1 and generated_by(proj3) == version and
               json.loads(read(os.path.join(proj3, "AgentKit", "project.json"))).get("generator_version") == version,
               (kept, out1[-800:]))
