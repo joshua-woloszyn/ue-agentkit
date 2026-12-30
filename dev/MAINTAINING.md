@@ -169,7 +169,7 @@ most intense suggestion/bug issues/highest priority, and 1 is cosmetic/ low prio
 Edit only these places by hand. Many "5.x" strings in the kit are Unreal Engine versions (5.4, 5.7, 5.8, 5.9, ...):
 never search-and-replace a version number. The kit's version is its own number, not an engine version.
 - `src/agentkit/__init__.py`: `VERSION` (the bundler reads this one and writes it into the setup file's header).
-- `content/runtime/uak.py`: `UAK_VERSION`.
+- `content/runtime/uak.py`: `UAK_VERSION` (assembled from `tools/runtime_src/00_core.py` via `python3 -I tools/build_uak.py`; edit `tools/runtime_src/00_core.py` and rebuild).
 - `content/bridge_plugin/Content/Python/agentkit_bridge/settings.py`: `BRIDGE_VERSION`.
 - `content/bridge_plugin/AgentKitBridge.uplugin`: `"VersionName"`, and `"Version"` goes up by one with it.
 - `content/graph_plugin/AgentKitGraph.uplugin`: `"VersionName"`, and `"Version"` goes up by one with it.
@@ -376,7 +376,7 @@ The setup file is a bundle of `src/agentkit/*.py` (the setup program) and `conte
 - `graph_plugin/`: AgentKitGraph, a small C++ editor plugin for Blueprint graph text, layout and screenshots.
 - `kit/`: this file. Never written into a project.
 
-`content/runtime/uak.py` main parts, in file order: errors and output; helpers; process helpers; plugin resolution;
+`content/runtime/uak.py` is assembled byte-for-byte from 12 concatenated source slices in `tools/runtime_src/` via `python3 -I tools/build_uak.py` (sharing one flat module namespace; use `--locate <line>` to map tracebacks back to a slice). Its main parts, in file order: errors and output; helpers; process helpers; plugin resolution;
 project; engine detection; running-editor detection; the MCP client; jobs; automation reports; the commands (build,
 test, editor, py, logs, package and the rest); the AgentKitGraph self-test; `doctor`; `mcp-proxy`; `backup`; the
 hooks (session state, crash watch, the policy engine for every agent); the task (`start`, `cl`, `handoff`); `impact`
@@ -572,6 +572,7 @@ failure. One that is set to a path that does not exist is a `FAIL`, and nothing 
 
 **What each file covers:**
 - `run_tests.sh`: runs everything below and sums it up.
+- `build_uak.py`: assembles `content/runtime/uak.py` byte-for-byte from the 12 concatenated slices in `tools/runtime_src/` (checks AST syntax, `<top>` and class duplicate definitions, and `BUILT_SHA256` clobber guard; `--check` runs in `build_check()`, `--locate <line>` maps tracebacks back to a slice).
 - `testpaths.py`: where the tests find fixtures, scratch space, docs and old releases (both layouts), the settings
   check, and `copy_fixture()`.
 - `validate_content.py`: renders every role, rule and skill in strict mode (unknown template names fail) for four
@@ -962,7 +963,7 @@ questions waiting for the owner, what is not tested, and ideas not done. Replace
 the history.
 
 ## Current state
-- **Work:** finished: 10.51 is released (`UE_AgentKit_v10.51`). The public repository is
+- **Work:** finished: 10.52 is released (`UE_AgentKit_v10.52`). The public repository is
   https://github.com/joshua-woloszyn/ue-agentkit (no dash at the end since 10.4): its `AGENTS.md` holds the
   authoritative standing maintainer rules, its `releases/` folder holds the published version (`latest.json` says
   which), and its `dev/` folder holds this tree (`dev/tree/`), the tools and fixtures (`dev/tools/`) and the docs.
@@ -970,24 +971,29 @@ the history.
   (two decimal places, or more when the owner asks) on push/ship/publish. Use Branch + PR with squash merge (one clean
   commit per release), the owner's GitHub no-reply email, no AI attribution lines, and placeholder names (`devuser`,
   `DevPC`, `Dev_Main`).
-- **Version:** 10.51 (after 10.50; the next one is 10.52). Only bump `+0.01` with two decimal places on push / ship /
-  publish (`10.41` -> `10.42` -> ... -> `10.50` -> `10.51` -> `10.52`; `11.00` -> `11.01`). Larger minor bumps
+- **Version:** 10.52 (after 10.51; the next one is 10.53). Only bump `+0.01` with two decimal places on push / ship /
+  publish (`10.41` -> `10.42` -> ... -> `10.51` -> `10.52` -> `10.53`; `11.00` -> `11.01`). Larger minor bumps
   require `--owner-approved-bump`, and major bumps (`X.00`) are always the owner's decision
   (`BUNDLE_FLAGS=--owner-approved-major`) with no breaking change to project updates. The kit's version is its own
   number, not an engine version: `CHECKED_ENGINE` is still 5.8.
-- **What changed in 10.51:**
-  - **25 new UE5 operational skills & feature auto-detection (`content/skills/`, `detect.py`, `profile.py`, `generate.py`, `AGENTS.root.md`, `test_60.py` `t_ue5_skills`):**
-    - Adds 25 UE5 skills (plus companion `references/`) covering Priorities 5–2 plus Gameplay Cameras and Sequencer/MRG, auto-detects `animation`, `game_features`, `localization`, and `sequencer`, adds live-editor crash guards (`uak-editor`) and Visual Logger / Gameplay Debugger guidance (`uak-logs`), and adds `skills_short` root `AGENTS.md` compaction so all 43 game skills fit cleanly within `ROOT_BUDGET`.
-  - **Agent File Standards, automated linter & runtime size checks (`dev/AGENT_FILE_STANDARDS.md`, `dev/tools/lint_agent_files.py`, `run_tests.sh`, `uak.py`, `doctor.py`):**
-    - Documents standards for roles, rules, skills, references, instructions, configs, hooks, and memory across all 21 agents, adds `lint_agent_files.py` (`--strict`, `--audit`, registered in `run_tests.sh`), adds runtime size/budget checks in `uak doctor`/`uak tidy`/`setup --doctor`, and cleans up bloat across existing skills/roles/rules.
-  - **Centralized `prompt_facts()`, split core prompts & semantic contract tests (`generate.py`, `profile.py`, `roster.py`, `content/roles/`, `content/rules/`, `test_60.py` `t_prompt_facts_and_role_refs`):**
-    - Centralizes repeated dynamic hook, attribution, Goose, VCS, editor-link, and Kit Doctor lines in `generate.prompt_facts()` (recomputed in `_unprefixed()`), adds companion role reference files (`content/roles/<id>/*.md`), moves lookup tables into `roles/kit-doctor/checklist.md` and `skills/uak-editor/references/toolsets-and-python.md`, cuts rendered sizes of `director.md`, `kit-doctor.md`, `ue-editor-link.md`, and `agent-safety.md` by 41–74%, and converts brittle verbatim-prose test assertions in `test_60.py`, `test_hooks58.py`, `test54_r3tx.py`, `test54_r2a.py`, and `test54_w4.py` to semantic contracts.
-  - Earlier maintainer handoff notes (releases 6.1 through 10.3) are archived in `dev/HISTORY.md`; 10.41–10.50 details are in `dev/CHANGELOG.md`.
-- **Fixed:** none known (feature, standards, and architecture release; no shipped-release bugs closed from `OPEN_BUGS.md`).
+- **What changed in 10.52:**
+  - **Wave 1 (`dev/tools/runtime_src/`, `dev/tools/build_uak.py`, `run_tests.sh`, `package.sh`):** splits `uak.py` into 12 ordered source slices assembled deterministically into `dev/tree/content/runtime/uak.py` (`build_uak.py --check` enforced in tests and packaging).
+  - **Wave 2 (`runtime_src/`, `test_60.py` `t_wave2_runtime_and_backup`):** `.local/` mtime retention, hardened `pid_alive` + race-free `load_jobs`, binary file locks, portable `uak backup` (`dest_rel`), and safe POSIX `+x` restore.
+  - **Wave 3 (`writer.py`, `adapters.py`, `runtime_src/`, `test_60.py` `t_wave3_setup_json_hooks`):** `.agentkit-new` `offered_sha` dedupe + stale cleanup, complete `uak --json` output across commands, walk-up alternate-folder / UE 5.9 hook launchers, path-based `start_folder_note()`, and `_is_hook_out()` / `text_hook_lines()` fixes.
+  - **Wave 4 (`app.py`, `hookrules.py`, `overlay.py`, `runtime_src/`, `test_60.py` `t_wave4_rules_and_overlay`, `test_90_app.py` `t_wave4_app_rules_and_fade`):** Project Rules keyboard isolation, in-place updates + draft retention, `hooks.json` warnings + invalid-entry preservation + tightened `clean_entry()`, moved-folder guard, synced ambiguity-safe case-insensitive switch lookup, `_fade_poll()` idle stop, `_fit_view()` unmaximize clamping, settled-wait (`wait_settled`) zero-animation static 2px amber overlay border after 30s, multi-project standalone cascade offset (`overlay-windows.json`), corrupt-timestamp guards, and `.local`-vanish auto-close (verified with Xvfb screenshots).
+  - **Wave 5 (`cli.py`, `state.py`, `generate.py`, `adapters.py`, `editorlink.py`, `doctor.py`, `runtime_src/`, `agent_footer.md`, `code-reviewer.md`, `CLAUDE.md`, `kit-doctor/checklist.md`, `test_60.py` `t_wave5_readonly_editor_mcp`):** always-on longest-prefix-first `_resolve_editor_mcp` closing underscore MCP server-name spoofing while preserving CamelCase, plus opt-in `--readonly-editor-mcp` / `--no-readonly-editor-mcp` (default off; statically read-only tools only across `claude`, `copilot`, `gemini`, `devin`, `kiro`, threading kept proxy names like `unreal-mcp-proxy`, keeping `call_tool` denied, and checked in `uak doctor` / `setup --doctor`).
+  - Earlier maintainer handoff notes (releases 6.1 through 10.3) are archived in `dev/HISTORY.md`; 10.41–10.51 details are in `dev/CHANGELOG.md`.
+- **Fixed:**
+  - [4] Underscore MCP server-name prefix spoofing on Gemini/Antigravity - `75_hooks_policy.py` (`_resolve_editor_mcp`, `W5-1`) - resolves project and user editor MCP servers longest-prefix-first while preserving CamelCase so `mcp_ue_get_update_all` is never misread as `get_update_all`
+  - [3] Redundant `.agentkit-new` offers and stale `.agentkit-new` files - `writer.py` (`W3-1`) - tracks `offered_sha` in `manifest.json` and removes stale `.agentkit-new` copies once reconciled
+  - [3] Alternate-folder hook launchers and Windows exec-form hook detection - `adapters.py`, `writer.py`, `75_hooks_policy.py` (`W3-2`, `W3-4`) - switches POSIX/PowerShell/cmd launchers to walk-up resolvers, adds path-based `start_folder_note()`, and fixes `_is_hook_out()` / `text_hook_lines()`
+  - [3] `.local/` retention by prefix, `load_jobs()` races, and text-mode locks - `runtime_src/` (`W2-1..3`) - enforces mtime retention, hardens `pid_alive` + race-free `load_jobs`, and switches locks to binary `"a+b"` + `seek(0)`
+  - [3] Idle/waiting overlay 30 FPS burn and idle `_fade_poll()` polling - `overlay.py`, `app.py` (`W4-2`, `W4-APP-1`) - settles waiting overlays after 30s into a static 2px amber border with zero animations and stops `_fade_poll()` when fade is off
+  - [2] Project Rules page keyboard isolation, full-page rebuild dropping drafts, hidden `hooks.json` issues, moved-folder recreation, and POSIX case-variant switch mismatch - `app.py`, `hookrules.py`, `75_hooks_policy.py` (`W4-1`, `W4-APP-2..4`) - closed from `OPEN_BUGS.md` with in-place updates, draft retention, `hooks.json` warnings, moved-folder guard, and ambiguity-safe switch lookup
 - **Open bugs:** kept in their own file, `OPEN_BUGS.md` next to this one (in the tree:
   `tree/content/kit/OPEN_BUGS.md`), as a severity list. A bug that is fixed moves from there to "Fixed" above.
 - **Questions for the owner:** none open (the 6.0 report answers are archived in `dev/HISTORY.md`).
-- **Not tested:** full 23-suite `run_tests.sh` pass (including `lint_agent_files`) ran and passed via `package.sh` for 10.51. Still untested are everything under "Known limits": real Windows 10/11 PC (installer, desktop app, frameless main/Plan/File Inspect windows, live mouse drag-and-dock / border resize / Home drag-to-reorder visually on Windows DPI scaling, taskbar preview/button, `PassThrough`, `Get-CimInstance`, `uak.cmd`, PowerShell hooks including Codex `commandWindows`, real Git Bash + Perforce), real macOS, real Perforce server, real Unreal Editor (4.26–5.9, `AgentKitGraph` C++ compilation, Unreal Assistant panel), and real Antigravity, Claude Code, Codex CLI 0.179+ / GPT-6.3 Astra, Qwen Code, Factory Droid, and Goose sessions (tested with stand-ins and Xvfb on Linux; per-release details in `dev/HISTORY.md`).
+- **Not tested:** full `run_tests.sh` pass (including `build_uak.py --check` and `lint_agent_files`) ran and passed via `package.sh` for 10.52. Still untested are everything under "Known limits": real Windows 10/11 PC (installer, desktop app, frameless windows, live mouse drag-and-dock / border resize / Home drag-to-reorder visually on Windows DPI scaling, taskbar preview/button, `PassThrough`, `Get-CimInstance`, `uak.cmd`, PowerShell hooks including Codex `commandWindows`, real Git Bash + Perforce), real macOS, real Perforce server, real Unreal Editor (4.26–5.9, `AgentKitGraph` C++ compilation, Unreal Assistant panel), and real Antigravity, Claude Code, Codex CLI 0.179+ / GPT-6.3 Astra, Qwen Code, Factory Droid, and Goose sessions (tested with stand-ins and Xvfb on Linux; per-release details in `dev/HISTORY.md`).
 - **Ideas not done:** try the tests on a Mac, in WSL and in Git Bash; a check that every Python file in the tree
   compiles on the oldest supported Python (3.8); one shared hook line that both `sh` and cmd.exe can run for
   Antigravity, and one for Gemini CLI that bash and PowerShell can both run (each needs a Windows PC to try);

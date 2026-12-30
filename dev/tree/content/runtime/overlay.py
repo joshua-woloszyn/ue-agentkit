@@ -25,6 +25,7 @@ import sys
 from html.parser import HTMLParser
 import threading
 import time
+import uuid
 import zlib
 
 ACTIVITY = "activity.jsonl"
@@ -304,6 +305,179 @@ def _save_shared_settings(doc):
         os.replace(tmp, path)
     except (OSError, ValueError, TypeError):
         pass
+
+
+WAIT_SETTLE_AFTER = 30.0
+_LIVE_OVERLAY_IDS = set()
+
+
+def _safe_ts(raw, fallback=None):
+    """Sanitize a timestamp from activity/report JSON against NaN, Inf, negative, or overflow values."""
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        v = 0.0
+    if not math.isfinite(v) or v <= 0.0 or v > 4102444800.0:
+        return time.time() if fallback is None else float(fallback)
+    return v
+
+
+def _overlay_pid_alive(pid):
+    """Zero-subprocess PID liveness check for pruning stale standalone overlay registry entries."""
+    if isinstance(pid, bool):
+        return False
+    try:
+        n = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if n <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+            k32.GetExitCodeProcess.restype = ctypes.c_int
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = ctypes.c_int
+            h = k32.OpenProcess(0x1000, 0, n)
+            if not h:
+                return ctypes.get_last_error() == 5
+            try:
+                code = ctypes.c_uint32(0)
+                if k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return code.value == 259
+                return True
+            finally:
+                k32.CloseHandle(h)
+        except Exception:  # noqa: BLE001
+            return False
+    try:
+        os.kill(n, 0)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    if sys.platform.startswith("linux") and os.path.exists("/proc/self/stat"):
+        try:
+            with open("/proc/%d/stat" % n, encoding="utf-8", errors="replace") as f:
+                stat_txt = f.read()
+            rp = stat_txt.rfind(")")
+            if rp >= 0:
+                fields = stat_txt[rp + 1:].split()
+                if fields and fields[0] in ("Z", "X", "x"):
+                    return False
+        except FileNotFoundError:
+            return False
+        except OSError:
+            pass
+    return True
+
+
+class _OverlayFileLock(object):
+    """Self-contained binary file lock for overlay-windows.json (never unlinks lockfile)."""
+
+    def __init__(self, path, timeout=2.0):
+        self.path, self.timeout = path, float(timeout)
+        self.f = None
+        self.locked = False
+
+    def __enter__(self):
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            self.f = open(self.path, "a+b")
+            self.f.seek(0, os.SEEK_END)
+            if self.f.tell() == 0:
+                self.f.write(b"0")
+                self.f.flush()
+        except OSError:
+            self.f = None
+            return self
+        deadline = time.time() + self.timeout
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    self.f.seek(0)
+                    msvcrt.locking(self.f.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self.f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.locked = True
+                return self
+            except OSError:
+                if time.time() >= deadline:
+                    return self
+                time.sleep(0.02)
+
+    def __exit__(self, *_a):
+        if self.f is not None:
+            if self.locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        self.f.seek(0)
+                        msvcrt.locking(self.f.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(self.f.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                self.locked = False
+            try:
+                self.f.close()
+            except OSError:
+                pass
+            self.f = None
+
+
+def _overlay_windows_path():
+    return os.path.join(os.path.dirname(_shared_settings_path()), "overlay-windows.json")
+
+
+def _overlay_registry_update(fn):
+    """Under file lock, load & prune live standalone windows, invoke fn(windows), and atomically replace."""
+    path = _overlay_windows_path()
+    try:
+        with _OverlayFileLock(path + ".lock"):
+            doc = {}
+            try:
+                with open(path, encoding="utf-8") as f:
+                    raw = json.load(f)
+                if isinstance(raw, dict) and isinstance(raw.get("windows"), dict):
+                    doc = raw["windows"]
+            except (OSError, ValueError, TypeError):
+                doc = {}
+            me = os.getpid()
+            live = {}
+            for iid, rec in doc.items():
+                if not isinstance(rec, dict):
+                    continue
+                pid = rec.get("pid")
+                if pid == me:
+                    if iid not in _LIVE_OVERLAY_IDS:
+                        continue
+                elif not _overlay_pid_alive(pid):
+                    continue
+                try:
+                    live[str(iid)] = {
+                        "pid": int(pid), "local": str(rec.get("local") or ""),
+                        "x": int(rec["x"]), "y": int(rec["y"]),
+                        "w": int(rec.get("w") or 0), "h": int(rec.get("h") or 0),
+                    }
+                except (KeyError, TypeError, ValueError):
+                    continue
+            result = fn(live)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = "%s.tmp.%d.%s" % (path, me, uuid.uuid4().hex[:6])
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"windows": live}, f, indent=1)
+            os.replace(tmp, path)
+            return result
+    except (OSError, ValueError, TypeError):
+        return None
 SAME_WHY = u"\u25b2"          # 10.46: in place of a why that is the same as the one of the row above it
 YOU = "you"                 # 7.6: who the human's own words are by, as a row of a group that goes on
 WORK_GAP = 3 * 3600.0       # 7.6: words this long after the last news of unfinished work begin a group of their own
@@ -444,6 +618,8 @@ def short(text, limit):
 
 def clock(seconds):
     """A length of time as a clock: 0:07, 12:05, 1:02:30."""
+    if not isinstance(seconds, (int, float)) or not math.isfinite(seconds):
+        return "0:00"
     seconds = max(0, int(seconds))
     if seconds < 3600:
         return "%d:%02d" % (seconds // 60, seconds % 60)
@@ -1731,6 +1907,8 @@ def taller(w, h):
 
 
 def ago(seconds):
+    if not isinstance(seconds, (int, float)) or not math.isfinite(seconds):
+        return ""
     seconds = max(0, int(seconds))
     if seconds < 5:
         return "now"
@@ -2392,10 +2570,7 @@ class Feed(object):
         if not isinstance(e, dict):
             return
         kind = str(e.get("kind") or "")
-        try:
-            ts = float(e.get("ts") or 0) or time.time()
-        except (TypeError, ValueError):
-            ts = time.time()
+        ts = _safe_ts(e.get("ts"))
         who = str(e.get("who") or DIRECTOR)
         if who in ("main", "unknown", ""):
             who = DIRECTOR
@@ -3030,10 +3205,7 @@ class Board(object):
         within five minutes of a plan's approval after which the old session did nothing more (the approval that
         clears the context starts a new session; Claude Code's docs do not say which lines come then). Until 7.98
         the plan stayed behind with the old session. The PLAN box, the step words and the planned report go over."""
-        try:
-            ts = float(e.get("ts") or 0) or time.time()
-        except (TypeError, ValueError):
-            ts = time.time()
+        ts = _safe_ts(e.get("ts"))
         donors = [f for f in self.feeds.values() if f is not feed]
         if not donors:
             return
@@ -5588,6 +5760,13 @@ class Overlay(object):
         saved = parse_geometry(self.state.get("geometry")) if not (frozen or self.embedded) else None
         if saved and not self.on_screen(saved[2], saved[3], saved[0]):
             saved = None        # where it was is not on any screen now (a monitor that is gone): start over
+        self._win_id = None
+        self._local_seen = bool(self.local and os.path.isdir(self.local))
+        self._local_missing = 0
+        self._last_anim = 0.0
+        self._wait_settled = False
+        self._resting_draw = False
+        self._past_draw = False
         if saved:
             w, h, x, y = saved
             if abs(self.grow - 1.0) > 0.01:
@@ -5620,7 +5799,13 @@ class Overlay(object):
             if box:
                 w, h = fit_size(w, h, box[2] - box[0], box[3] - box[1])
             x, y = (40, 40) if frozen else (0, 0) if self.embedded else self.corner(w, h)
-        self.geo = [x, y, max(self.MIN_W, w), self._bar_h(h) if self.view == "bar" else max(self.MIN_H, h)]
+        gw, gh = max(self.MIN_W, w), (self._bar_h(h) if self.view == "bar" else max(self.MIN_H, h))
+        if not self.embedded and not demo and frozen is None:
+            if not saved:
+                x, y = self._offset_standalone(x, y, gw, gh, box or self.screen_box(x, y, gw, gh))
+            else:
+                self._register_window(x, y, gw, gh)
+        self.geo = [x, y, gw, gh]
         self.c = tk.Canvas(host.frame if self.embedded else root, bg=BG, highlightthickness=0, bd=0)
         self.c.pack(fill="both", expand=True)
         if self.split:
@@ -5659,6 +5844,8 @@ class Overlay(object):
             # 7.1: back from the taskbar or dock; and closing the minimized window there keeps its settings
             root.bind("<Map>", self._mapped, add="+")
             root.bind("<Unmap>", self._unmapped, add="+")      # 8.2: minimized by a click on its taskbar button
+            root.bind("<Destroy>", lambda e: self._unregister_window() if getattr(e, "widget", None) is self.root
+                      else None, add="+")
             root.protocol("WM_DELETE_WINDOW", self.close)
         except tk.TclError:
             pass
@@ -6025,6 +6212,61 @@ class Overlay(object):
         except Exception:  # noqa: BLE001
             return (0, 0, r.winfo_screenwidth(), r.winfo_screenheight())
 
+    def _ensure_win_id(self):
+        if not getattr(self, "_win_id", None):
+            self._win_id = "%d-%s" % (os.getpid(), uuid.uuid4().hex[:10])
+        _LIVE_OVERLAY_IDS.add(self._win_id)
+        return self._win_id
+
+    def _offset_standalone(self, x, y, w, h, box):
+        """Cascade a new standalone overlay up-left when another live project overlay already occupies (x, y)."""
+        iid = self._ensure_win_id()
+        d = getattr(self, "dpi", 1.0) or 1.0
+        step = max(20, int(round(36 * d)))
+        tol = max(12, step // 2)
+        norm_local = os.path.normcase(os.path.abspath(self.local)) if self.local else ""
+
+        def pick(live):
+            cx, cy = int(x), int(y)
+            others = [rec for k, rec in live.items() if k != iid]
+            for _ in range(12):
+                if not any(abs(o["x"] - cx) < tol and abs(o["y"] - cy) < tol for o in others):
+                    break
+                nx, ny = fit_place(cx - step, cy - step, w, h, box)
+                if (nx, ny) == (cx, cy):
+                    break
+                cx, cy = nx, ny
+            live[iid] = {"pid": os.getpid(), "local": norm_local, "x": cx, "y": cy, "w": int(w), "h": int(h)}
+            return cx, cy
+
+        res = _overlay_registry_update(pick)
+        return res if res is not None else (int(x), int(y))
+
+    def _register_window(self, x, y, w, h):
+        iid = self._ensure_win_id()
+        norm_local = os.path.normcase(os.path.abspath(self.local)) if self.local else ""
+
+        def put(live):
+            live[iid] = {"pid": os.getpid(), "local": norm_local, "x": int(x), "y": int(y), "w": int(w), "h": int(h)}
+
+        _overlay_registry_update(put)
+
+    def _update_window_pos(self):
+        if getattr(self, "embedded", False) or getattr(self, "demo", False) or getattr(self, "frozen", None) is not None:
+            return
+        if not getattr(self, "_win_id", None):
+            return
+        x, y, w, h = self.geo
+        self._register_window(x, y, w, h)
+
+    def _unregister_window(self):
+        iid = getattr(self, "_win_id", None)
+        if not iid:
+            return
+        self._win_id = None
+        _LIVE_OVERLAY_IDS.discard(iid)
+        _overlay_registry_update(lambda live: live.pop(iid, None))
+
     def to_corner(self):
         """Back to the first place (the menu, and `uak overlay --reset` for a window nobody can see)."""
         w, h = self.geo[2], self.geo[3]
@@ -6034,6 +6276,7 @@ class Overlay(object):
         self.geo = [x, y, max(self.MIN_W, w), max(self.MIN_H, h)]
         self.place()
         self._save_state()
+        self._update_window_pos()
 
     def shown(self, section):
         return section not in self.hidden
@@ -6972,6 +7215,7 @@ class Overlay(object):
                 self._show_body(False)          # 7.9: the corner was pulled all the way up: the bar stays
             self._sync_zoom()
             self._save_state()
+            self._update_window_pos()
 
     def toggle_view(self):
         """The next view: the arrows in the top bar and a double click on the window. 7.9, the owner: they "cycle
@@ -7762,12 +8006,40 @@ class Overlay(object):
             self._tip_hide()
             self.host.close_tab(self)       # 9.0: the tab closes, the app stays
             return
+        self._unregister_window()
         if getattr(self, "button", None) is not None:   # 8.1: the taskbar button's badge, bar and style
             self.button.destroy()
             self.button = None
         if getattr(self, "through", None) is not None:
             self.through.close()
         self.root.destroy()
+
+    def _wait_state(self, now, lv=None, others=None):
+        """(wait_pulse, wait_settled) for waiting/blocked overlays with no non-waiting work.
+        First WAIT_SETTLE_AFTER (30s): wait_pulse=True (throttled pulse). After 30s: wait_settled=True (static)."""
+        v = self.feed.view(now) if lv is None else lv
+        kind = v["kind"]
+        others_w = self.others_waiting(now) if others is None else others
+        if kind not in ("wait", "blocked", "idle", "done", "quiet"):
+            return False, False
+        if kind in ("wait", "blocked"):
+            head_key = v.get("key") or v.get("who")
+            if hasattr(self.feed, "others_at_work"):
+                for _ok, oline in self.feed.others_at_work(head_key):
+                    if oline.get("kind") not in ("wait", "blocked"):
+                        return False, False
+            since = float(v.get("since") or 0.0)
+            age = (now - since) if since > 0 else 0.0
+            if age >= WAIT_SETTLE_AFTER:
+                if any(now - float(f.view(now).get("since") or 0.0) < WAIT_SETTLE_AFTER for f in others_w):
+                    return True, False
+                return False, True
+            return True, False
+        if others_w:
+            if any(now - float(f.view(now).get("since") or 0.0) < WAIT_SETTLE_AFTER for f in others_w):
+                return True, False
+            return False, True
+        return False, False
 
     def ask_status(self, busy):
         """Start one `uak overlay --state` in the background when the last answer is old enough (every 12 seconds
@@ -7841,8 +8113,18 @@ class Overlay(object):
         comes (6.8: one line nobody could read used to stop the window for good)."""
         if getattr(self, "tab_closed", False):
             return                  # 9.0: a tab of the app that was closed: no more rounds
-        fading, busy, away, moving = False, False, False, False
+        fading, busy, away, moving, wait_pulse = False, False, False, False, False
         try:
+            if not getattr(self, "embedded", False) and not getattr(self, "demo", None) and \
+                    getattr(self, "frozen", None) is None and getattr(self, "local", None):
+                if os.path.isdir(self.local):
+                    self._local_seen = True
+                    self._local_missing = 0
+                elif getattr(self, "_local_seen", False):
+                    self._local_missing = getattr(self, "_local_missing", 0) + 1
+                    if self._local_missing >= 3:
+                        self.close()
+                        return
             self._feed()
             self._replay_tick()
             if self.embedded:
@@ -7854,7 +8136,8 @@ class Overlay(object):
                 self._away_if_minimized()       # 8.2: Windows minimized it (a click on its taskbar button)
                 away = self.minimized
             now = self.now()
-            asks_else = bool(self.others_waiting(now))      # 7.1: another session waits for the human's yes
+            others_w = self.others_waiting(now)
+            asks_else = bool(others_w)      # 7.1: another session waits for the human's yes
             if away:
                 # 7.1: in the taskbar or dock there is nothing to draw: the news is read, the taskbar's name kept
                 # right, and the window looked for (the human may have brought it back)
@@ -7862,11 +8145,13 @@ class Overlay(object):
                     self._back_if_shown()
             else:
                 fading = self.hover()
-                busy = self.feed.view(now)["kind"] not in ("idle", "quiet")
+                lv = self.feed.view(now)
+                wait_pulse, wait_settled = self._wait_state(now, lv=lv, others=others_w)
+                busy = lv["kind"] not in ("idle", "done", "quiet") and not wait_settled
                 # 6.9: an idle window draws once a second (its timers), not four times: drawing is most of what it
                 # costs, and that grew with a long history. A click, the wheel and news still draw at once (redraw).
                 blinking = bool(self.list_new and time.time() - self.list_new < 12) or bool(self.clearing) or \
-                    self.archive.reading or self.page or asks_else
+                    self.archive.reading or self.page or (asks_else and not wait_settled)
                 # 7.2: while an agent works the whole window is drawn twice a second (its timers and rows) and
                 # only the parts that move in between (animate), smoothly; the idle window as before
                 # an idle window whose last news is more than two minutes old shows nothing that changes by the
@@ -7876,12 +8161,16 @@ class Overlay(object):
                 every = 0.24 if blinking else (0.5 if busy else (1.0 if quiet_for < 120 or self.sel is not None
                                                                  else 10.0))
                 changed = (self.geo[2], self.geo[3]) != getattr(self, "_drawn_size", None) or \
-                    self.status != getattr(self, "_drawn_status", None)
+                    self.status != getattr(self, "_drawn_status", None) or \
+                    wait_settled != getattr(self, "_wait_settled", False)
                 if time.time() - self.drawn >= every or changed or self._news_since_draw():
                     self.draw()
                     self.drawn = time.time()
+                    self._last_anim = self.drawn
                 elif getattr(self, "anims", None) and self.frozen is None:
-                    self.animate()
+                    if not wait_pulse or time.time() - getattr(self, "_last_anim", 0.0) >= 0.35:
+                        self.animate()
+                        self._last_anim = time.time()
                 moving = bool(getattr(self, "anims", None)) and self.frozen is None
                 self._tip_update()
             self._name_window(asks_else or bool(self.feed.asks(now)))
@@ -7909,9 +8198,12 @@ class Overlay(object):
             # (7.1: a minimized window looks for news 4 times a second, whatever the agents do)
             # 7.98: up to 20 steps a second; 8.1: and while scrubbing
             playing = bool(getattr(self, "rp", None) and (self.rp.get("playing") or self.rp.get("scrub")))
-            self.root.after(250 if away else (33 if (fading or playing) else (int(1000 / FPS_MOVING) if moving else
-                                                                   (66 if busy else (90 if self.fade else 250)))),
-                            self.tick)
+            delay = (250 if away else
+                     (33 if (fading or playing) else
+                      ((90 if self.fade else 350) if (wait_pulse and moving) else
+                       (int(1000 / FPS_MOVING) if moving else
+                        (66 if busy else (90 if self.fade else 250))))))
+            self.root.after(delay, self.tick)
         except self.tk.TclError:
             pass
 
@@ -8302,7 +8594,12 @@ class Overlay(object):
                 len(blocks), "" if len(blocks) == 1 else "s", added, "" if added == 1 else "s", removed), ("sum",))
         for b in blocks:
             text.insert("end", b.get("label") or role_label(b["who"]), ("who",))
-            text.insert("end", "   " + time.strftime("%H:%M:%S", time.localtime(b["ts"])) + "\n", ("when",))
+            try:
+                bts = _safe_ts(b.get("ts"), 0.0)
+                bt = time.strftime("%H:%M:%S", time.localtime(bts)) if bts > 0 else "--:--:--"
+            except (OSError, OverflowError, ValueError, TypeError):
+                bt = "--:--:--"
+            text.insert("end", "   " + bt + "\n", ("when",))
             text.insert("end", "What: %s\n" % b["what"], ("what",))
             why = " ".join(str(b["why"]).split())
             if why:
@@ -8478,7 +8775,11 @@ class Overlay(object):
             text.window_create("end", window=line, align="center")
             text.insert("end", "\n", ("rule",))
 
-        when = time.localtime(doc["ts"]) if doc["ts"] else None
+        try:
+            dts = _safe_ts(doc.get("ts"), 0.0)
+            when = time.localtime(dts) if dts > 0 else None
+        except (OSError, OverflowError, ValueError, TypeError):
+            when = None
         if when:
             day = "today" if time.strftime("%Y%m%d", when) == time.strftime("%Y%m%d") else \
                 time.strftime("%d %b" if when.tm_year == time.localtime().tm_year else "%d %b %Y", when)
@@ -8947,16 +9248,24 @@ class Overlay(object):
         hh = self.head_h()
         self.zones, self.tips, self.targets = [], [], {}
         self.helps = []
+        others_w = self.others_waiting(now)
+        _wp, wait_settled = self._wait_state(now, lv=lv, others=others_w)
+        self._wait_settled = wait_settled
+        self._past_draw = past
+        self._resting_draw = lv["kind"] in ("idle", "done", "quiet") or wait_settled or past
         # the frame: a hairline; while an agent waits for the human (or a rule stopped it) it glows in that colour
         acol = col
-        if not alert and self.others_waiting(now):
+        if not alert and others_w:
             # 7.1: another session waits for the human's yes: the amber frame, whatever the session in front does
             alert, acol = True, KIND_COLORS["wait"]
         for cv in ((hc,) if bc is hc else (hc, bc)):
             _rect(cv, 0, 0, W - 1, H - 1, outline=LINE, width=1)
             if alert:
-                self.moving(cv, lambda c, tt: c.create_rectangle(0, 0, W - 1, H - 1, width=2,
-                                                                 outline=mix(LINE, acol, 0.35 + 0.65 * wave(tt, 4))))
+                if wait_settled:
+                    _rect(cv, 0, 0, W - 1, H - 1, outline=acol, width=2)
+                else:
+                    self.moving(cv, lambda c, tt: c.create_rectangle(0, 0, W - 1, H - 1, width=2,
+                                                                     outline=mix(LINE, acol, 0.35 + 0.65 * wave(tt, 4))))
         if self.view == "bar":
             # 7.8: the bar view: the top bar alone, with who is at work, what and why
             try:
@@ -8976,7 +9285,7 @@ class Overlay(object):
         else:
             _rect(c, 1, 1, W - 2, hh - 1, fill=PANEL, outline="")
         _line(c, 1, hh - 1, W - 1, hh - 1, fill=LINE)
-        busy = lv["kind"] not in ("idle", "done", "quiet")
+        busy = lv["kind"] not in ("idle", "done", "quiet") and not wait_settled
         tab = self.embedded
         # 9.1, the owner: "make the top bar collapse to be a part of the tabs bar": in a tab of the app its left part
         # is the app's tabs (the project's name and dot are on its tab), laid over the top bar by the app
@@ -9095,7 +9404,7 @@ class Overlay(object):
         else:
             _rect(c, 1, 1, W - 2, hh - 1, fill=PANEL, outline="")
         kind = v["kind"]
-        busy = kind not in ("idle", "done", "quiet")
+        busy = kind not in ("idle", "done", "quiet") and not getattr(self, "_wait_settled", False)
         ox, r = 13 * s, 4 * s
         if busy:
             def orb(cc, tt):
@@ -9373,7 +9682,7 @@ class Overlay(object):
             # line that would be cut
             isz = max(34 * s, H - top - 6 * s)
         ix0 = 12 * s
-        moves = kind not in ("idle", "done", "quiet") and not past
+        moves = kind not in ("idle", "done", "quiet") and not past and not getattr(self, "_wait_settled", False)
         if not self._art_tile(c, kind, ix0, top, isz, t, moves):    # 7.3: the pre-rendered animation
             self._icon_72(c, kind, ix0, top, isz, t, moves, col, s)         # where it cannot be shown: 7.2's
         tx = ix0 + isz + 12 * s
@@ -9587,7 +9896,7 @@ class Overlay(object):
             owho = line.get("who") or df.base_role(okey)
             row(yy, owho, line.get("kind", "think"), line["what"], line.get("why"),
                 ago(now - line["ts"]) if self.shown("timers") else "", ("at work", okey, line["what"]),
-                pulse=True, rkey=okey)
+                pulse=not getattr(self, "_wait_settled", False), rkey=okey)
             yy += row_h
             rem -= 1
         above = set((k, line["what"]) for k, line in others)
@@ -9753,7 +10062,7 @@ class Overlay(object):
             pill(c, px, cy - 8 * s, px + wch, cy + 8 * s, fill=mix(col, BG, 0.86) if col != FAINT else CARD,
                  outline="")
             dx = px + 9 * s
-            if col == red:
+            if col == red and not getattr(self, "_resting_draw", False):
                 self.moving(c, lambda cc, tt, dx=dx, col=col: _oval(cc,
                     dx - 3 * s, cy - 3 * s, dx + 3 * s, cy + 3 * s, fill=mix(col, BG, 0.75 * (1 - wave(tt, 6))),
                     outline=col))
@@ -9843,10 +10152,14 @@ class Overlay(object):
             elif state == "in_progress":
                 rrect(c, bx, cy - b / 2, bx + b, cy + b / 2, 3 * s, fill=mix(TEXT, CARD, 0.88), outline=TEXT,
                       width=max(1, s))
-                self.moving(c, lambda cc, tt, bx=bx, cy=cy, b=b: _oval(cc,
-                    bx + b / 2 - b * (0.18 + 0.1 * wave(tt, 5)), cy - b * (0.18 + 0.1 * wave(tt, 5)),
-                    bx + b / 2 + b * (0.18 + 0.1 * wave(tt, 5)), cy + b * (0.18 + 0.1 * wave(tt, 5)),
-                    fill=TEXT, outline=""))
+                if getattr(self, "_resting_draw", False):
+                    _oval(c, bx + b / 2 - b * 0.22, cy - b * 0.22, bx + b / 2 + b * 0.22, cy + b * 0.22,
+                          fill=TEXT, outline="")
+                else:
+                    self.moving(c, lambda cc, tt, bx=bx, cy=cy, b=b: _oval(cc,
+                        bx + b / 2 - b * (0.18 + 0.1 * wave(tt, 5)), cy - b * (0.18 + 0.1 * wave(tt, 5)),
+                        bx + b / 2 + b * (0.18 + 0.1 * wave(tt, 5)), cy + b * (0.18 + 0.1 * wave(tt, 5)),
+                        fill=TEXT, outline=""))
                 col = TEXT
             else:
                 rrect(c, bx, cy - b / 2, bx + b, cy + b / 2, 3 * s, fill="", outline=FAINT, width=max(1, s))
@@ -10035,11 +10348,13 @@ class Overlay(object):
             return (q ** 3 * p0[0] + 3 * q * q * u * p1[0] + 3 * q * u * u * p2[0] + u ** 3 * p3[0],
                     q ** 3 * p0[1] + 3 * q * q * u * p1[1] + 3 * q * u * u * p2[1] + u ** 3 * p3[1])
 
+        still = resting or getattr(self, "_wait_settled", False) or getattr(self, "_past_draw", False)
+
         def draw_link(px, py, rad, col, on):
             pts = curve(px, py, rad)
             _line(c, *_flat(samples(pts)), fill=mix(col, CARD, 0.25) if on else LINE,
                   width=max(1, (1.8 if on else 1) * s), capstyle="round", joinstyle="round")
-            if on:
+            if on and not still:
                 def comet(cc, tt, pts=pts, col=col):
                     u = (tt * 0.75) % 1.0
                     for k, (back, rad_c, mixk) in enumerate(((0.08, 2.6, 0.55), (0.04, 2.2, 0.3), (0.0, 2.0, 0.0))):
@@ -10056,7 +10371,7 @@ class Overlay(object):
         for ek, (epx, epy) in eph_spots.items():
             draw_link(epx, epy, eph_er, self.role_color(ek), ek in active)
         # the Director
-        if director_on:
+        if director_on and not still:
             self.moving(c, lambda cc, tt: _oval(cc,
                 dx - r - (2 + 2.5 * wave(tt, 4)) * s, dy - r - (2 + 2.5 * wave(tt, 4)) * s,
                 dx + r + (2 + 2.5 * wave(tt, 4)) * s, dy + r + (2 + 2.5 * wave(tt, 4)) * s,
@@ -10069,7 +10384,7 @@ class Overlay(object):
         for ek, (epx, epy) in eph_spots.items():
             col = self.role_color(ek)
             on = ek in active
-            if on:
+            if on and not still:
                 self.moving(c, lambda cc, tt, px=epx, py=epy, col=col, er=eph_er: _oval(cc,
                     px - er - (2.4 + 2.2 * wave(tt, 4)) * s, py - er - (2.4 + 2.2 * wave(tt, 4)) * s,
                     px + er + (2.4 + 2.2 * wave(tt, 4)) * s, py + er + (2.4 + 2.2 * wave(tt, 4)) * s,
@@ -10099,7 +10414,7 @@ class Overlay(object):
         for who, (px, py) in spots.items():
             col = self.role_color(who)
             on, did = who in active, who in df.worked
-            if on:
+            if on and not still:
                 self.moving(c, lambda cc, tt, px=px, py=py, col=col: _oval(cc,
                     px - rr - (2 + 2.5 * wave(tt, 4)) * s, py - rr - (2 + 2.5 * wave(tt, 4)) * s,
                     px + rr + (2 + 2.5 * wave(tt, 4)) * s, py + rr + (2 + 2.5 * wave(tt, 4)) * s,
@@ -10174,7 +10489,7 @@ class Overlay(object):
                     else:
                         rrect(c, px, yy, px + sq, yy + sq, 2.2 * s, fill=mix(col, CARD, 0.85), outline=col,
                               width=max(1, s))
-                    if now - f["ts"] < 2.5:
+                    if now - f["ts"] < 2.5 and not getattr(self, "_resting_draw", False):
                         # a file that was just touched flashes
                         self.moving(c, lambda cc, tt, px=px, yy=yy: rrect(
                             cc, px - 1.5 * s, yy - 1.5 * s, px + sq + 1.5 * s, yy + sq + 1.5 * s, 3 * s, fill="",

@@ -120,6 +120,14 @@ def parse_args(argv):
                              "kept for later runs")
     ro_mcp.add_argument("--no-readonly-mcp", dest="readonly_mcp", action="store_const", const="",
                         help="the read-only roles use no MCP server of their own again (the default)")
+    ro_ed = p.add_mutually_exclusive_group()
+    ro_ed.add_argument("--readonly-editor-mcp", dest="readonly_editor_mcp", action="store_true", default=None,
+                       help="opt-in: let read-only roles (code reviewer, Kit Doctor) use the editor MCP server's "
+                            "statically read-only tools only (meta discovery tools on native UE MCP, never call_tool; "
+                            "read-only ue_* tools on AgentKitBridge) on agents with per-tool allowlists "
+                            "(Claude Code, Copilot, Gemini CLI, Devin, Kiro); kept for later runs")
+    ro_ed.add_argument("--no-readonly-editor-mcp", dest="readonly_editor_mcp", action="store_false",
+                       help="turn off --readonly-editor-mcp (the default)")
     p.add_argument(ACCEPT_OPTION, action="store_true",
                    help="you looked at the files in AgentKit/custom/ that replace the kit's program, its hooks or a "
                         "read-only role (setup names them) and want them used. Without this option a run without "
@@ -477,6 +485,10 @@ class Session(object):
             answers["readonly_mcp"] = editorlink.parse_readonly_mcp(self.args.readonly_mcp)
         if not answers.get("readonly_mcp"):
             answers.pop("readonly_mcp", None)       # none: project.json is then as it was without the option
+        if self.args.readonly_editor_mcp is not None:
+            answers["readonly_editor_mcp"] = bool(self.args.readonly_editor_mcp)
+        if not answers.get("readonly_editor_mcp"):
+            answers.pop("readonly_editor_mcp", None)  # off by default: project.json stays unchanged without the option
         self.saved_vcs_files = (saved or {}).get("vcs_files")
         self.first_run = saved is None
         # 6.4: where this run's delegation came from, for the note (delegation_note)
@@ -649,6 +661,8 @@ class Session(object):
             "on" if answers.get("overlay") is True else "off"))
         if answers.get("readonly_mcp"):
             c.say("  MCP servers the read-only roles may use to read: %s" % ", ".join(answers["readonly_mcp"]))
+        if answers.get("readonly_editor_mcp"):
+            c.say("  read-only roles editor MCP: on (statically read-only tools only; native call_tool stays denied)")
         files = profile.vcs_files(self.det, answers)
         if files != "none":
             name = wizard.VCS_NAMES.get(self.det.vcs, self.det.vcs)
@@ -1185,7 +1199,7 @@ class Session(object):
                                     % (", ".join(refused), "It resolves" if len(refused) == 1 else "They resolve",
                                        workspace))
         ro_plan = result.facts.get("readonly_mcp") or {}
-        kept = editorlink.readonly_mcp_kept(ro_plan, enabled, plan.actions) if ro_plan and not uninstall else {}
+        kept = editorlink.readonly_mcp_kept(ro_plan, enabled, plan.actions, workspace=workspace) if ro_plan and not uninstall else {}
         if kept:
             # 6.1: a read-only role file setup kept as the owner's own copy gives none of the allowed servers; the
             # notes say so instead of naming it among the files that got them
@@ -2203,7 +2217,7 @@ def dispatch(s, args, prompter, answers, first_run):
     flags_only = bool(args.agents is not None or args.add_agent or args.remove_agent or args.delegation or
                       args.spawn_agents or args.hooks is not None or args.bridge_activation or
                       args.graph_plugin is not None or args.vcs_files or args.readonly_mcp is not None or
-                      args.overlay is not None or args.editor_port is not None)
+                      args.readonly_editor_mcp is not None or args.overlay is not None or args.editor_port is not None)
     if not args.yes and not flags_only and prompter.interactive:
         if first_run:
             answers = s.quick_wizard(answers)

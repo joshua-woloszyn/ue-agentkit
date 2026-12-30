@@ -61,20 +61,9 @@ Keeping this file up to date (in the tree: `tree/content/kit/OPEN_BUGS.md`):
 - [2] the Housekeeper's shell deletes skip the owner's lists - `_decide_housekeeper` - its `rm` of a file in its own
   area (a leftover `*.agentkit-new`, a scratch file) is allowed also where a never-touch entry names it; its edit
   tool is refused there (review of 10.2)
-- [2] with the Project rules page open, the arrow keys and Enter act on the hidden list of projects - `app.py`
-  (`ProjectList` keeps the keyboard) - another project gets picked or opened (review of 10.2)
-- [2] every click on the Project rules page builds the page again - `RulesPage.fill` - text half typed in another
-  line is lost and the keyboard leaves the line; slow with hundreds of entries (review of 10.2)
-- [2] the Project rules page does not show what the hook leaves out of a hand-edited `hooks.json` - `hookrules.py`
-  (`lists_of`) - an entry that is too long or no text is not shown and is dropped at the next Add; `uak doctor`
-  names it (review of 10.2)
-- [2] a project folder moved while its Project rules page is open - `hookrules._write` - Add makes the old folder
-  again and says "Saved" (review of 10.2)
 - [2] "Open a project's overlay by itself: off" does not hold for a project still on 10.1 - `app.py` (`_request`)
   - its hook sends a request the app cannot tell from the owner's own; the new-user help still says "opens by
   itself"; tabs from the last run open again at the app's start (review of 10.2)
-- [2] on Linux and macOS a switch file in another letter case (`Binary-Assets.json`) is Off on the page and on for
-  the hook - `hook_rule_states`, `read_switches` (review of 10.2)
 - [2] some tests of 10.2 call the page's functions and not its buttons, and two only look at the source text -
   `test_90_app.py` P102-*, `test_60.py` H102-2 (review of 10.2)
 - [2] an allowed MCP entry that reaches the editor through a name only the owner's network knows is not seen -

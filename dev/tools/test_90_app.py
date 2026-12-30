@@ -3015,11 +3015,173 @@ def t_1050_overlay_launch_mode():
         xproc.kill()
 
 
+PROBE_WAVE4 = r'''
+import json, os, sys, time
+src, apphome, docs = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.path.insert(0, os.path.join(src, "src"))
+import tkinter as tk, tkinter.font as tkfont
+from agentkit import app as appmod, hookrules, projects
+
+ovmod = appmod.load_overlay(apphome)
+appmod.use_palette(ovmod)
+root = tk.Tk()
+settings = projects.load_settings(apphome)
+settings["folders"] = [docs]
+projects.save_settings(apphome, settings)
+A = appmod.App(root, tk, tkfont, ovmod, apphome, settings, [sys.executable], "")
+
+def pump(sec=0.25):
+    end = time.time() + sec
+    while time.time() < end:
+        root.update()
+        time.sleep(0.02)
+
+pump(0.8)
+out = {}
+# 1) _fade_poll is NOT scheduled when fade is False, and restarts when set_fade(True)
+out["fade_idle_none"] = (A.fade is False and A._fade_job is None)
+A.set_fade(True)
+pump(0.1)
+fade_on_job = A._fade_job is not None
+A.set_fade(False)
+pump(0.2)
+fade_off_job = A._fade_job is None
+out["fade_cycle"] = [fade_on_job, fade_off_job]
+
+# 2) Open RulesPage; test keyboard focus isolation on ProjectList
+by = dict((p.name, p) for p in A.projects)
+A.selected = by["Alpha"]
+A._details()
+sel_before = A.selected.name
+A.do_rules()
+pump(0.3)
+R = A.rules_page
+A.plist.move(1)
+A.plist._open_key()
+pump(0.1)
+out["focus_isolated"] = [A.page is R.page, A.selected.name == sel_before, len(A.tabs) == 0]
+
+# 3) Draft retention + smooth in-place toggle/add/remove via real button .invoke()
+draft_entry = R.entries["ask_first"]
+draft_entry.insert(0, "Config/MyDraft.ini")
+entry_id_before = str(draft_entry)
+btn_mcp = R.rows["mcp-servers"]
+btn_mcp.invoke()
+pump(0.15)
+same_widget_toggle = (str(R.entries["ask_first"]) == entry_id_before and
+                      R.entries["ask_first"].get() == "Config/MyDraft.ini" and
+                      btn_mcp.cget("text") == "Off")
+# Add via Entry + button invoke (keeps other draft intact in place)
+R.entries["never_touch"].insert(0, "Content/Core")
+add_btn = next(c for c in R.entries["never_touch"].master.winfo_children()
+               if c.winfo_class() == "Button" and c.cget("text") == "Add")
+add_btn.invoke()
+pump(0.15)
+same_widget_add = (str(R.entries["ask_first"]) == entry_id_before and
+                   R.entries["ask_first"].get() == "Config/MyDraft.ini" and
+                   R.entries["never_touch"].get() == "" and
+                   "Content/Core" in R.lists["never_touch"])
+# Also check draft survives a full fill() (e.g. Set All On)
+R.set_all(True)
+pump(0.15)
+draft_after_fill = R.entries["ask_first"].get()
+out["inplace_and_draft"] = [same_widget_toggle, same_widget_add, draft_after_fill == "Config/MyDraft.ini"]
+
+# 4) Hand-edited hooks.json warning appears on RulesPage without breaking accept/diff/undo
+hpath = hookrules.custom_path(by["Alpha"].dir)
+with open(hpath, "w", encoding="utf-8") as f:
+    json.dump({"never_touch": ["Content/Core", 12345], "bogus_list": ["x"]}, f)
+R.fill()
+pump(0.15)
+def all_labels(w):
+    res = []
+    for c in w.winfo_children():
+        if c.winfo_class() == "Label":
+            res.append(c.cget("text"))
+        res.extend(all_labels(c))
+    return res
+lbls = all_labels(R.body)
+out["custom_warns"] = [len(R.lists_warnings) >= 2,
+                       any("bogus_list" in t for t in lbls),
+                       any("unreadable or blank" in t for t in lbls)]
+
+# 5) _fit_view clamps oversized coordinates into screen work area
+A.rules_done(R)
+pump(0.15)
+root.geometry("600x400+9999+9999")
+pump(0.15)
+A.shrunk = True
+A.full_h = 500
+A._fit_view()
+pump(0.2)
+sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+out["fit_view_clamped"] = [root.winfo_x() + root.winfo_width() <= sw + 2,
+                           root.winfo_y() + root.winfo_height() <= sh + 2]
+
+print(json.dumps(out))
+A.quit()
+'''
+
+
+def t_wave4_app_rules_and_fade():
+    """Wave 4 [3c]+[2c]: RulesPage in-place updates, draft retention, focus isolation, custom warnings, _fade_poll & _fit_view."""
+    print("\n== Wave 4: RulesPage polish, _fade_poll idle stop, and _fit_view clamp")
+    tkpy = tk_python()
+    xvfb = shutil.which("Xvfb")
+    if os.name == "nt" or not tkpy or not xvfb:
+        testpaths.skip("test_90_app Wave 4: needs tkinter + Xvfb")
+        return
+    setup = bundle()
+    home = os.path.join(WORK, "home_w4")
+    docs = os.path.join(home, "Unreal Projects")
+    os.makedirs(docs, exist_ok=True)
+    engine = os.path.join(testpaths.FIXTURES, "UE_5.7")
+    for name in ("Alpha", "Beta"):
+        proj = os.path.join(docs, name)
+        testpaths.copy_fixture(os.path.join(testpaths.FIXTURES, "proj_template"), proj)
+        os.rename(os.path.join(proj, "MyGame.uproject"), os.path.join(proj, name + ".uproject"))
+        subprocess.run([sys.executable, "-I", "-X", "utf8", setup, "--project", proj, "--engine", engine, "--yes",
+                        "--agents", "claude", "--editor-link", "none", "--delegation", "flexible"],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       env=dict(os.environ, HOME=home, UAK_NO_APP="1"), timeout=180)
+    apphome = os.path.join(home, "apphome")
+    os.makedirs(apphome, exist_ok=True)
+    display = ":96"
+    xproc = subprocess.Popen([xvfb, display, "-screen", "0", "1280x900x24", "-nolisten", "tcp"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(1.0)
+        probe = os.path.join(WORK, "probe_wave4.py")
+        write(probe, PROBE_WAVE4)
+        env = dict(os.environ, DISPLAY=display, HOME=home, XDG_CONFIG_HOME=os.path.join(home, ".config"),
+                   UAK_NO_UPDATE_CHECK="1", XDG_DATA_HOME=os.path.join(home, ".local", "share"), UAK_NO_APP="1",
+                   UAK_APP_FRAMELESS="1")
+        p = subprocess.run([tkpy, "-I", probe, SRC, apphome, docs], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           env=env, timeout=120)
+        try:
+            r = json.loads(p.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            r = {}
+        err = p.stderr.decode("utf-8", "replace")[-1200:]
+        check("W4-APP-1 _fade_poll stays idle when fade is off and restarts cleanly on set_fade(True)",
+              r.get("fade_idle_none") is True and r.get("fade_cycle") == [True, True],
+              (r.get("fade_idle_none"), r.get("fade_cycle"), err))
+        check("W4-APP-2 ProjectList keyboard navigation and Return are ignored while RulesPage is open",
+              r.get("focus_isolated") == [True, True, True], (r.get("focus_isolated"), err))
+        check("W4-APP-3 RulesPage updates toggle/add in place via real button invokes and retains drafts across fill()",
+              r.get("inplace_and_draft") == [True, True, True], (r.get("inplace_and_draft"), err))
+        check("W4-APP-4 hand-edited hooks.json warnings surface on RulesPage and _fit_view clamps off-screen coords",
+              r.get("custom_warns") == [True, True, True] and r.get("fit_view_clamped") == [True, True],
+              (r.get("custom_warns"), r.get("fit_view_clamped"), err))
+    finally:
+        xproc.kill()
+
+
 def main():
     print("tree under test: %s" % SRC)
     for fn in (t_detect, t_files, t_uak_route, t_pipe, t_window, t_replace_retry, t_updates, t_companion,
                t_installer, t_1043_multitab_home_layout, t_1045_multisession_reopen, t_1046_spawn_agents_rules_page,
-               t_1047_chat_auto_open, t_1050_overlay_launch_mode):
+               t_1047_chat_auto_open, t_1050_overlay_launch_mode, t_wave4_app_rules_and_fade):
         try:
             fn()
         except Exception as e:  # noqa: BLE001

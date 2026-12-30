@@ -57,6 +57,11 @@ READONLY_EDITOR_TOOLS = {
                "ue_graph_list", "ue_graph_nodes", "ue_graph_export"],
     "native": [],
 }
+# Epic's native UE MCP statically read-only discovery/status tools (never call_tool). Opt-in only via
+# --readonly-editor-mcp; synced with uak.py EDITOR_META_READ_TOOLS.
+EDITOR_META_READ_TOOLS = [
+    "list_toolsets", "describe_toolset", "describe_toolsets", "describe_tools", "unreal_mcp_status",
+]
 # Where "readonly_fields" is a denylist (Claude's disallowedTools), a read-only role keeps every MCP tool unless they
 # are named: a "readonly_editor" grant with "deny": true names the editor link's other tools, per link. Bridge: every
 # tool its tools.py does not mark readOnlyHint (test_hooks58.py checks this list against tools.py). Native 5.8: the
@@ -83,6 +88,77 @@ READONLY_MCP_FORMS = {"claude": "mcp__{server}__*", "copilot": "{server}/*", "ge
 def claude_server_spelling(name):
     """An MCP server's name as Claude Code writes it in its tool names (uak.py has the same function)."""
     return re.sub(r"[^A-Za-z0-9_-]", "_", str(name or ""))
+
+
+EMPTY_JSON_FORMATS = ("antigravity", "gemini")
+
+
+def _posix_walk_up(env_var, agent, extra="", missing_json=""):
+    """Build a POSIX sh hook command that starts from ${env_var} (converting Windows drive/UNC paths for Git Bash
+    without disturbing POSIX paths containing literal backslashes), walks up to find {uak}, falls back to $PWD if
+    not found, and exits cleanly with host-appropriate output when launched outside any AgentKit workspace."""
+    if env_var:
+        init = (
+            'd="${{%s}}"; [ -n "$d" ] || d="$PWD"; '
+            'case "$d" in [A-Za-z]:\\\\*|\\\\\\\\*) '
+            'd="$(cygpath -u "$d" 2>/dev/null || printf \'%%s\' "$d" | tr \'\\\\\' \'/\')" ;; esac; '
+            % env_var
+        )
+        fallback = (
+            'if [ ! -f "$d/{uak}" ]; then d="$PWD"; '
+            'while [ ! -f "$d/{uak}" ] && [ "$d" != "${{d%/*}}" ]; do d="${{d%/*}}"; done; fi; '
+        )
+    else:
+        init = 'd="$PWD"; '
+        fallback = ''
+    if missing_json:
+        # missing_json is pre-escaped for str.format (e.g. "{{}}" or '{{"continue": true}}')
+        miss = "{{ printf '%s\\n'; exit 0; }}" % missing_json
+    else:
+        miss = "exit 0"
+    return (
+        init +
+        'while [ ! -f "$d/{uak}" ] && [ "$d" != "${{d%/*}}" ]; do d="${{d%/*}}"; done; ' +
+        fallback +
+        '[ -f "$d/{uak}" ] || %s; ' % miss +
+        'exec sh "$d/{uak}" hook {event} --agent %s%s' % (agent, extra)
+    )
+
+
+def _win_py_walk_up(env_var, missing_json=""):
+    """Single-line Python -c launcher that resolves uak.py by checking sys.argv[1] first, then walking up from
+    env_var and os.getcwd() (deduplicated). Uses zero double quotes, $, backticks or newlines so it also embeds
+    safely inside PowerShell single quotes. Literal braces are doubled for str.format()."""
+    miss = "(print('%s'),sys.exit(0))" % missing_json if missing_json else "sys.exit(0)"
+    code = (
+        "import os,sys,runpy;"
+        "r=sys.argv[1];"
+        "e=os.environ.get('%s','');"
+        "q=r[len(e):].lstrip('/\\\\') if e and r.lower().startswith(e.lower()) "
+        "else (r.split('}/',1)[1] if r.startswith('${') and '}/' in r else r.lstrip('/\\\\'));"
+        "a=lambda d:[d]+(a(os.path.dirname(d)) if os.path.dirname(d)!=d else []);"
+        "f=next((p for p in [r]+[os.path.join(d,q) for s in dict.fromkeys((e,os.getcwd())) if s "
+        "for d in a(os.path.abspath(s))] if os.path.isfile(p)),None);"
+        "%s if not f else None;"
+        "sys.argv=[f]+sys.argv[2:];runpy.run_path(f,run_name='__main__')"
+    ) % (env_var, miss)
+    return code.replace("{", "{{").replace("}", "}}")
+
+
+def _ps_single_literal(text):
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+def _antigravity_cmd_chain(levels=8):
+    """Build an 8-level quote-free cmd.exe walk-up chain (. through 7 parent folders) with `else (echo {})`."""
+    parts = []
+    for depth in range(levels):
+        prefix = "..\\" * depth
+        p = prefix + "{uak_cmd}"
+        head = "if exist" if depth == 0 else "else if exist"
+        parts.append("%s %s (%s hook {event} --agent antigravity)" % (head, p, p))
+    parts.append("else (echo {{}})")
+    return " ".join(parts)
 
 
 BUILTIN = [
@@ -124,17 +200,16 @@ BUILTIN = [
         # launcher path as that folder sees it: a session started next to the .uproject has the walls too.
         # .claude/settings.local.json (local files) is read from the git repository's root when Claude Code starts in
         # a subfolder (2.1.211 or newer, not on Windows), while $CLAUDE_PROJECT_DIR is still the start folder: the
-        # local-files line ("command_local") therefore looks for the launcher in the start folder and then in each
-        # folder above it, so it works from any folder of the repository.
+        # hook lines therefore look for the launcher in the start folder, walk up to the workspace, fall back to $PWD,
+        # and exit 0 cleanly if no launcher exists.
         # The variable is spelled "${CLAUDE_PROJECT_DIR}" inside double quotes, as the hooks page asks for a shell-form
         # line ("Reference scripts by path"): `sh` reads it like the bare spelling 5.8 wrote, and it is the one
         # spelling Claude Code rewrites for PowerShell.
         "hooks": {"path": ".claude/settings.json", "key": ["hooks"], "format": "claude", "project_copy": True,
-                  "command": "sh \"${{CLAUDE_PROJECT_DIR}}/{uak}\" hook {event} --agent claude", "attribution": True,
-                  "command_local": "d=\"${{CLAUDE_PROJECT_DIR}}\"; while [ ! -f \"$d/{uak}\" ] && [ \"$d\" != \"${{d%/*}}\" ]; "
-                                   "do d=\"${{d%/*}}\"; done; sh \"$d/{uak}\" hook {event} --agent claude",
-                  "command_exec": ["{python}", "-X", "utf8", "${{CLAUDE_PROJECT_DIR}}/{uak}.py", "hook", "{event}",
-                                   "--agent", "claude"],
+                  "command": _posix_walk_up("CLAUDE_PROJECT_DIR", "claude"), "attribution": True,
+                  "command_local": _posix_walk_up("CLAUDE_PROJECT_DIR", "claude"),
+                  "command_exec": ["{python}", "-X", "utf8", "-c", _win_py_walk_up("CLAUDE_PROJECT_DIR"),
+                                   "${{CLAUDE_PROJECT_DIR}}/{uak}.py", "hook", "{event}", "--agent", "claude"],
                   "events": [{"name": "PreToolUse", "event": "pre-tool",
                               "matcher": "Edit|Write|NotebookEdit|Bash|PowerShell|Monitor", "timeout": 20},
                              {"name": "PreToolUse", "event": "pre-tool", "matcher": CLAUDE_MCP_MATCHER,
@@ -327,7 +402,9 @@ BUILTIN = [
         # afterShellExecution feed the touched-files log. Cursor's "ask" is not reliably enforced, so uak answers
         # deny with instructions instead (HUMAN_OK_MARKER). $CURSOR_PROJECT_DIR is set for hook processes.
         "hooks": {"path": ".cursor/hooks.json", "key": ["hooks"], "format": "cursor",
-                  "command": "sh \"$CURSOR_PROJECT_DIR/{uak}\" hook {event} --agent cursor --cursor-event {name}",
+                  "command": _posix_walk_up("CURSOR_PROJECT_DIR", "cursor", extra=" --cursor-event {name}"),
+                  "command_prompt": _posix_walk_up("CURSOR_PROJECT_DIR", "cursor", extra=" --cursor-event {name}",
+                                                   missing_json='{{"continue": true}}'),
                   "events": [{"name": "preToolUse", "event": "pre-tool", "timeout": 20},
                              {"name": "afterFileEdit", "event": "post-tool", "timeout": 20},
                              {"name": "afterShellExecution", "event": "post-tool", "timeout": 20},
@@ -397,9 +474,10 @@ BUILTIN = [
         # was denied. The line now reads the real variable inside double quotes (the ${...} spelling, which the text
         # replace does not touch), so the whole launcher path is one word whatever it holds.
         "hooks": {"path": ".gemini/settings.json", "key": ["hooks"], "format": "gemini", "project_copy": True,
-                  "command": "sh \"${{GEMINI_PROJECT_DIR}}/{uak}\" hook {event} --agent gemini",
-                  "command_powershell": "& {python_ps} -X utf8 \"$env:GEMINI_PROJECT_DIR/{uak_ps}.py\" hook {event} "
-                                        "--agent gemini",
+                  "command": _posix_walk_up("GEMINI_PROJECT_DIR", "gemini", missing_json="{{}}"),
+                  "command_powershell": "& {python_ps} -X utf8 -c " +
+                                        _ps_single_literal(_win_py_walk_up("GEMINI_PROJECT_DIR", missing_json="{}")) +
+                                        " \"$env:GEMINI_PROJECT_DIR/{uak_ps}.py\" hook {event} --agent gemini",
                   "events": [{"name": "BeforeTool", "event": "pre-tool", "matcher": "write_file|replace|run_shell_command",
                               "timeout": 20},
                              {"name": "AfterTool", "event": "post-tool", "matcher": "write_file|replace|run_shell_command",
@@ -475,10 +553,8 @@ BUILTIN = [
         # PostToolUse.result, so uak attributes subagent calls and counts specialist runs.
         "hooks": {"path": ".agents/hooks.json", "key": [ANTIGRAVITY_HOOK_NAME], "format": "antigravity",
                   "project_copy": "non_git", "attribution": True, "counts_runs": True,
-                  "command": "d=\"$PWD\"; while [ ! -f \"$d/{uak}\" ] && [ \"$d\" != \"${{d%/*}}\" ]; "
-                             "do d=\"${{d%/*}}\"; done; sh \"$d/{uak}\" hook {event} --agent antigravity",
-                  "command_cmd": "if exist ..\\{uak_cmd} (..\\{uak_cmd} hook {event} --agent antigravity) else "
-                                 "({uak_cmd} hook {event} --agent antigravity)",
+                  "command": _posix_walk_up("", "antigravity", missing_json="{{}}"),
+                  "command_cmd": _antigravity_cmd_chain(8),
                   "events": [{"name": "PreToolUse", "event": "pre-tool", "matcher": "", "timeout": 20},
                              {"name": "PostToolUse", "event": "post-tool", "matcher": "", "timeout": 20},
                              {"name": "SessionStart", "event": "session-start", "timeout": 30},
@@ -579,8 +655,7 @@ BUILTIN = [
         # A launcher that is not there ends the line with 0 (no hooks), never with sh's own 2, which Droid reads as
         # "block" for every call. "project_copy": Droid started next to the .uproject reads that folder's file.
         "hooks": {"path": ".factory/hooks.json", "key": ["hooks"], "format": "claude", "project_copy": True,
-                  "command": "f=\"${{FACTORY_PROJECT_DIR}}/{uak}\"; [ -f \"$f\" ] || exit 0; "
-                             "exec sh \"$f\" hook {event} --agent factory",
+                  "command": _posix_walk_up("FACTORY_PROJECT_DIR", "factory"),
                   "events": [{"name": "PreToolUse", "event": "pre-tool", "timeout": 20},
                              {"name": "PostToolUse", "event": "post-tool",
                               "matcher": "Execute|Create|Edit|MultiEdit|ApplyPatch", "timeout": 20},
@@ -690,15 +765,12 @@ BUILTIN = [
         # at its first start in the folder).
         "hooks": {"path": ".qwen/settings.json", "key": ["hooks"], "format": "claude", "project_copy": True,
                   "attribution": True,
-                  "command": "f=\"${{QWEN_PROJECT_DIR}}/{uak}\"; [ -f \"$f\" ] || exit 0; "
-                             "exec sh \"$f\" hook {event} --agent qwen",
+                  "command": _posix_walk_up("QWEN_PROJECT_DIR", "qwen"),
                   # Qwen Code's own field: this line is for bash, also where its default shell is another (Windows)
                   "handler_extra": {"shell": "bash"},
                   # (the exec form too ends with 0 when the launcher is not there: Python's own exit code for a
                   # file it cannot open is 2, which Qwen Code reads as "block")
-                  "command_exec": ["{python}", "-X", "utf8", "-c",
-                                   "import os,sys,runpy;f=sys.argv[1];os.path.isfile(f) or sys.exit(0);"
-                                   "sys.argv=sys.argv[1:];runpy.run_path(f,run_name='__main__')",
+                  "command_exec": ["{python}", "-X", "utf8", "-c", _win_py_walk_up("QWEN_PROJECT_DIR"),
                                    "${{QWEN_PROJECT_DIR}}/{uak}.py", "hook", "{event}", "--agent", "qwen"],
                   "events": [{"name": "PreToolUse", "event": "pre-tool", "timeout": 20},
                              {"name": "PostToolUse", "event": "post-tool",
@@ -813,9 +885,9 @@ SCHEMA_KEYS = {"id", "name", "tier", "verified_against", "detect", "nested_agent
 # 9.9: "command_windows": the line a host with a per-system field runs on Windows (Codex's commandWindows, through
 # cmd.exe); "inner_quote": the `sh` line is one single-quoted word of an outer shell (Codex starts the user's own
 # shell, which need not be a POSIX one), so a single quote in the launcher's path is closed and reopened
-HOOKS_KEYS = {"path", "key", "format", "command", "command_powershell", "command_exec", "command_local",
-              "command_cmd", "command_windows", "inner_quote", "events", "attribution", "counts_runs",
-              "project_copy", "handler_extra", "no_session_line"}
+HOOKS_KEYS = {"path", "key", "format", "command", "command_prompt", "command_powershell", "command_exec",
+              "command_local", "command_cmd", "command_windows", "inner_quote", "events", "attribution",
+              "counts_runs", "project_copy", "handler_extra", "no_session_line"}
 # "claude" is also the file form of Codex (.codex/hooks.json), Qwen Code (.qwen/settings.json) and Factory Droid
 # (.factory/hooks.json): {event: [{"matcher", "hooks": [{"type": "command", "command", "timeout" in seconds}]}]}
 HOOK_FORMATS = ("claude", "cursor", "gemini", "copilot", "antigravity", "goose")
@@ -1117,26 +1189,54 @@ def agent_dirs_emitted(enabled, exclude=None):
     return set(enabled[i].agents["dir"] for i in specialist_writers(enabled) if i != exclude)
 
 
+def editor_mcp_server(adapter, facts):
+    """The MCP server name this adapter actually uses for the editor (kept proxy name such as 'unreal-mcp-proxy'
+    when setup kept it, else SERVER_KEY 'unreal-mcp')."""
+    aid = adapter.id if hasattr(adapter, "id") else (adapter.get("id") if isinstance(adapter, dict) else "")
+    return (facts.get("editor_mcp_servers") or {}).get(aid) or SERVER_KEY
+
+
+def _readonly_editor_tools(facts):
+    """Statically read-only editor MCP tools allowed for read-only roles:
+    - bridge: the 9 readOnlyHint tools (minus ue_graph_* without AgentKitGraph);
+    - native: EDITOR_META_READ_TOOLS only when opt-in --readonly-editor-mcp is enabled (never call_tool)."""
+    if not facts.get("editor_link"):
+        return []
+    link = (facts.get("editor") or {}).get("link") or "none"
+    if link == "bridge":
+        return [t for t in READONLY_EDITOR_TOOLS["bridge"]
+                if facts.get("graph_plugin") or not t.startswith("ue_graph_")]
+    if link == "native" and facts.get("readonly_editor_mcp"):
+        return list(EDITOR_META_READ_TOOLS)
+    return []
+
+
 def readonly_editor_access(adapter, facts):
-    """How this agent's read-only role (code-reviewer) reaches the editor link where its body relies on it (a
-    Blueprint-only project with a link): "" when the spec has no "readonly_editor" key (the role keeps the parent's MCP
-    tools, so the body is unchanged), "readonly" when the spec grants the link's read-only tools, or (a "deny" grant)
-    takes away all the others (bridge only), else "none". Templates test it as `reviewer_editor`."""
+    """How this agent's read-only role (code-reviewer) reaches the editor link:
+    - "" when the spec has no "readonly_editor" key, or no editor link, or (when --readonly-editor-mcp is off) the
+      project is not Blueprint-only;
+    - "readonly" when the spec grants AgentKitBridge's read-only tools;
+    - "meta" when --readonly-editor-mcp grants Epic's read-only discovery tools (native MCP; never call_tool);
+    - "none" when the role has a tool wall and no editor tools are granted (BP-only default or grant=None)."""
     agents = adapter.get("agents") or {}
-    if "readonly_editor" not in agents or not (facts.get("bp_only") and facts.get("editor_link")):
+    if "readonly_editor" not in agents or not facts.get("editor_link"):
+        return ""
+    opt_in = bool(facts.get("readonly_editor_mcp"))
+    if not facts.get("bp_only") and not opt_in:
         return ""
     grant = agents.get("readonly_editor")
-    if isinstance(grant, dict) and grant.get("field") and READONLY_EDITOR_TOOLS.get(facts["editor"]["link"]):
-        return "readonly"
-    return "none"
+    tools = _readonly_editor_tools(facts)
+    if isinstance(grant, dict) and grant.get("field") and tools:
+        return "meta" if (facts.get("editor") or {}).get("link") == "native" else "readonly"
+    return "none" if facts.get("bp_only") else ""
 
 
-def readonly_live_editor(agents, access, facts):
+def readonly_live_editor(agents, access, facts, server=SERVER_KEY):
     """Footer facts for the live-editor line of a read-only role (code reviewer, Kit Doctor) in an agent other than
     Claude Code, from what this agent's file really leaves the role (the line must never contradict the file's own
     frontmatter, and never send a read-only role to `uak editor` or `uak py`):
-    - readonly_editor "tools": the role's tool list names the editor link's read-only tools (`access` is "readonly":
-      a Blueprint-only project on the bridge; Copilot, Gemini CLI, Devin, Kiro). readonly_editor_tools names them;
+    - readonly_editor "tools": the role's tool list names the editor link's statically read-only tools (`access` is
+      "readonly" on bridge or "meta" on native with --readonly-editor-mcp; Copilot, Gemini CLI, Devin, Kiro);
     - "none": the role's tool list is a list of tool names with no tool of the editor's MCP server in it, and that
       list is known to keep other tools from the role (readonly_mcp_wall says "list" or "full");
     - "": nothing in the file decides it (a read-only flag, a denylist, a preset such as Factory's "read-only", no
@@ -1152,11 +1252,12 @@ def readonly_live_editor(agents, access, facts):
         return {"readonly_editor": ""}
     if readonly_mcp_wall({"agents": agents}) not in ("list", "full"):
         return {"readonly_editor": ""}
-    if access == "readonly":
-        tools = [t for t in READONLY_EDITOR_TOOLS[facts["editor"]["link"]]
-                 if facts.get("graph_plugin") or not t.startswith("ue_graph_")]
-        return {"readonly_editor": "tools", "readonly_editor_tools": ", ".join("`%s`" % t for t in tools)}
-    return {"readonly_editor": "none"}
+    if access in ("readonly", "meta"):
+        tools = _readonly_editor_tools(facts)
+        srv = server if facts.get("readonly_editor_mcp") else SERVER_KEY
+        return {"readonly_editor": "tools", "readonly_editor_tools": ", ".join("`%s`" % t for t in tools),
+                "readonly_editor_meta": access == "meta", "readonly_editor_server": srv}
+    return {"readonly_editor": "none", "readonly_editor_meta": False, "readonly_editor_server": SERVER_KEY}
 
 
 def _is_deny_grant(grant):
@@ -1197,37 +1298,44 @@ def _add_tools(meta, field, names):
     meta[field] = ", ".join(tools) if isinstance(current, str) else tools
 
 
-def _deny_editor_tools(meta, grant, facts):
+def _deny_editor_tools(meta, grant, facts, server=SERVER_KEY):
     """Add the editor link's writer tools (EDITOR_WRITER_TOOLS) to the read-only role's denylist field, in the agent's
-    own syntax: each tool by name, and for a link without read-only tools (Epic's MCP, or no link at all) the whole
-    server and, where the grant has an "all" entry, every MCP tool of every server. Where the role has an allowlist
-    ("allow_field"), the link's read-only tools are added to it by name."""
+    own syntax: each tool by name, and for a link without read-only tools (Epic's MCP when --readonly-editor-mcp is
+    off, or no link at all) the whole server and, where the grant has an "all" entry, every MCP tool of every server.
+    Where the role has an allowlist ("allow_field"), the link's statically read-only tools are added to it by name."""
     link = facts["editor"]["link"] if facts.get("editor_link") else "none"
-    names = [grant["tool"].format(server=SERVER_KEY, tool=t) for t in EDITOR_WRITER_TOOLS.get(link, [])]
-    readers = [t for t in READONLY_EDITOR_TOOLS.get(link) or []
-               if facts.get("graph_plugin") or not t.startswith("ue_graph_")]   # the graph readers need AgentKitGraph
+    opt_in = bool(facts.get("readonly_editor_mcp"))
+    srv = claude_server_spelling(server) if (opt_in and link != "none") else SERVER_KEY
+    names = [grant["tool"].format(server=srv, tool=t) for t in EDITOR_WRITER_TOOLS.get(link, [])]
+    readers = _readonly_editor_tools(facts)
     if not readers:
         if grant.get("server"):
             names.append(grant["server"].format(server=SERVER_KEY))
         if grant.get("all"):
             names.append(grant["all"])
+    elif opt_in:
+        # --readonly-editor-mcp replaces `mcp__*` with explicit statically read-only tools on `srv`; keep every other
+        # editor MCP server explicitly denied in disallowedTools as well.
+        for extra in (facts.get("claude_editor_deny_others") or []):
+            if extra not in names:
+                names.append(extra)
     _add_tools(meta, grant["field"], names)
     if readers and grant.get("allow_field") and grant["allow_field"] in meta:
-        _add_tools(meta, grant["allow_field"], [grant["tool"].format(server=SERVER_KEY, tool=t) for t in readers])
+        _add_tools(meta, grant["allow_field"], [grant["tool"].format(server=srv, tool=t) for t in readers])
 
 
-def _grant_editor_tools(meta, grant, facts):
-    """Add the editor link's read-only tools to the read-only role's allowlist field, in the agent's own syntax."""
+def _grant_editor_tools(meta, grant, facts, server=SERVER_KEY):
+    """Add the editor link's statically read-only tools to the read-only role's allowlist field, in the agent's own
+    syntax."""
     field = grant["field"]
     current = meta.get(field)
     if isinstance(current, str):
         tools = [t.strip() for t in current.split(",") if t.strip()]
     else:
         tools = list(current or [])
-    for tool in READONLY_EDITOR_TOOLS[facts["editor"]["link"]]:
-        if tool.startswith("ue_graph_") and not facts.get("graph_plugin"):
-            continue            # the graph readers exist only with the AgentKitGraph plugin
-        name = grant.get("tool", "{server}/{tool}").format(server=SERVER_KEY, tool=tool)
+    srv = server if facts.get("readonly_editor_mcp") else SERVER_KEY
+    for tool in _readonly_editor_tools(facts):
+        name = grant.get("tool", "{server}/{tool}").format(server=srv, tool=tool)
         if name not in tools:
             tools.append(name)
     meta[field] = ", ".join(tools) if isinstance(current, str) else tools
@@ -1257,7 +1365,12 @@ def _grant_readonly_mcp(meta, adapter, facts, names):
         if isinstance(current, str) and grant.get("all"):
             meta[grant["field"]] = ", ".join(x.strip() for x in current.split(",")
                                              if x.strip() and x.strip() != grant["all"])
-        _add_tools(meta, grant["field"], list((facts.get("readonly_mcp") or {}).get("claude_deny") or []))
+        extra_deny = list((facts.get("readonly_mcp") or {}).get("claude_deny") or [])
+        if facts.get("readonly_editor_mcp") and _readonly_editor_tools(facts):
+            active = claude_server_spelling(editor_mcp_server(adapter, facts))
+            skip = set(["mcp__%s" % active, "mcp__%s__*" % active])
+            extra_deny = [d for d in extra_deny if d not in skip]
+        _add_tools(meta, grant["field"], extra_deny)
 
 
 def _readonly_body(role, ctx, access, footer_ctx=None, shell=False):
@@ -1368,10 +1481,11 @@ def adapter_outputs(adapter, ctx):
                 if role.meta.get("readonly"):
                     meta = deep_merge(meta, _fmt(OrderedDict(agents.get("readonly_fields", {})), rctx))
                     access = readonly_editor_access(adapter, facts)
+                    ed_srv = editor_mcp_server(adapter, facts)
                     if _is_deny_grant(agents.get("readonly_editor")):
-                        _deny_editor_tools(meta, agents["readonly_editor"], facts)
-                    elif access == "readonly":
-                        _grant_editor_tools(meta, agents["readonly_editor"], facts)
+                        _deny_editor_tools(meta, agents["readonly_editor"], facts, server=ed_srv)
+                    elif access in ("readonly", "meta"):
+                        _grant_editor_tools(meta, agents["readonly_editor"], facts, server=ed_srv)
                     mcp_names = readonly_mcp_names(adapter, facts)
                     if mcp_names:
                         _grant_readonly_mcp(meta, adapter, facts, mcp_names)
@@ -1379,8 +1493,16 @@ def adapter_outputs(adapter, ctx):
                             (" and " if len(mcp_names) > 1 else "") + "`%s`" % mcp_names[-1]
                 if shadow_fields:
                     meta = deep_merge(meta, _fmt(OrderedDict(shadow_fields), rctx))
-            if rctx["readonly"] and not is_director and not footer_ctx["readonly_shell"]:
-                footer_ctx.update(readonly_live_editor(agents, access, facts))
+            if rctx["readonly"] and not is_director:
+                ed_srv = editor_mcp_server(adapter, facts)
+                if footer_ctx["readonly_shell"]:
+                    footer_ctx["readonly_editor_server"] = ed_srv if facts.get("readonly_editor_mcp") else SERVER_KEY
+                    footer_ctx["readonly_editor_meta"] = bool(facts.get("readonly_editor_mcp") and
+                                                              facts.get("native_mcp") and facts.get("editor_link"))
+                    if footer_ctx["readonly_editor_meta"]:
+                        footer_ctx["readonly_editor_tools"] = ", ".join("`%s`" % t for t in EDITOR_META_READ_TOOLS)
+                else:
+                    footer_ctx.update(readonly_live_editor(agents, access, facts, server=ed_srv))
             if is_director:
                 # the Director's notes files, rendered once by generate.build for its playbook and these agent files
                 section = (ctx.footer_extra or {}).get("director_notes_section") or ""
@@ -1548,7 +1670,8 @@ def hook_outputs(adapter, hooks, facts, project_copy=False):
         for ev in hooks["events"]:
             if ev.get("needs") and not facts.get(ev["needs"]):
                 continue            # 7.7: an overlay-only line, the overlay is off
-            item = OrderedDict([("command", command(ev)), ("timeout", int(ev.get("timeout", 20))),
+            tmpl = hooks.get("command_prompt") if ev.get("event") == "prompt" and hooks.get("command_prompt") else None
+            item = OrderedDict([("command", command(ev, tmpl)), ("timeout", int(ev.get("timeout", 20))),
                                 ("failClosed", False)])
             if ev.get("matcher"):
                 item["matcher"] = ev["matcher"]
@@ -1660,7 +1783,7 @@ def _cmd_line(template, uak_cmd):
     skipped a Windows hook command that had one); a path with a space or another character cmd.exe splits on gets its
     quotes, and then needs agy 1.5.8 or newer."""
     if template and re.search(r"[^A-Za-z0-9_.\\/:~-]", uak_cmd):
-        template = template.replace("..\\{uak_cmd}", "\"..\\{uak_cmd}\"").replace("({uak_cmd}", "(\"{uak_cmd}\"")
+        template = re.sub(r'(?:(?:\.\.\\)*)\{uak_cmd\}', lambda m: '"%s"' % m.group(0), template)
     return template
 
 

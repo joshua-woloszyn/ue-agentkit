@@ -144,6 +144,13 @@ _HOOK_PS_JOIN_RUN = re.compile(
 )
 
 
+# 10.52: JSON exec-form hook entries ("args": [..., "AgentKit/tools/uak.py", "hook", "<event>", "--agent", "<agent>"]).
+_HOOK_EXEC_JSON_RUN = re.compile(
+    r'"([^"\n]*AgentKit[/\\]+tools[/\\]+uak\.py)"\s*,\s*"hook"\s*,\s*"([a-z][a-z-]*)"'
+    r'(?:\s*,\s*"--agent"\s*,\s*"([A-Za-z0-9_-]+)")?'
+)
+
+
 def hook_command_texts(item, depth=0):
     """Every command text of a hook entry of any of the hooked agents' layouts: "command" (with "args", the form that
     starts Python directly), "commandWindows" (Codex on Windows), "bash" and "powershell" (Copilot), and the handlers
@@ -196,23 +203,43 @@ def text_hook_lines(text, prefix=""):
     want = [part for part in prefix.replace("\\", "/").split("/") if part]
     body = text or ""
     covered = []
-    for rx in (_HOOK_PS_JOIN_RUN, _HOOK_VAR_RUN, _HOOK_RUN):
+    matches = []
+    for rx in (_HOOK_PS_JOIN_RUN, _HOOK_VAR_RUN, _HOOK_EXEC_JSON_RUN, _HOOK_RUN):
         for m in rx.finditer(body):
             s, e = m.span()
             if rx is _HOOK_RUN and any(cs <= s and e <= ce for cs, ce in covered):
                 continue
             if rx is not _HOOK_RUN:
                 covered.append((s, e))
-            raw = m.group(1).replace("''", "'") if rx is _HOOK_PS_JOIN_RUN else m.group(1)
-            parts = [part for part in raw.replace("\\", "/").split("/") if part]
-            before = parts[:parts.index("AgentKit")] if "AgentKit" in parts else []
-            if want:
-                # a folder name with a space is cut at the space by the pattern: compare the last word of the last part
-                mine = before[-len(want):] == want or (bool(before) and before[-1] == want[-1].split(" ")[-1])
-            else:
-                last = before[-1] if before else ""
-                mine = not last or last[0] in "$.(%" or "}" in last or ":" in last
-            count += 1 if mine else 0
+            matches.append((s, e, rx, m))
+    matches.sort(key=lambda t: t[0])
+    last_on_line = {}
+    for s, e, rx, m in matches:
+        raw = m.group(1).replace("''", "'") if rx is _HOOK_PS_JOIN_RUN else m.group(1)
+        raw = raw.replace("\\\\", "/").replace("\\", "/")
+        parts = [part for part in raw.split("/") if part]
+        before = parts[:parts.index("AgentKit")] if "AgentKit" in parts else []
+        if want:
+            # a folder name with a space is cut at the space by the pattern: compare the last word of the last part
+            mine = before[-len(want):] == want or (bool(before) and before[-1] == want[-1].split(" ")[-1])
+        else:
+            last = before[-1] if before else ""
+            mine = not last or last[0] in "$.(%" or "}" in last or ":" in last
+        if not mine:
+            continue
+        if rx is _HOOK_EXEC_JSON_RUN:
+            count += 1
+            continue
+        # Deduplicate multi-branch fallback chains (e.g. Windows cmd `if exist ... else if exist ...`) on one line
+        # that invoke the same (event, agent), while keeping separate JSON objects or chained `;` commands distinct.
+        line_no = body.count("\n", 0, s)
+        key = (line_no, m.group(2), m.group(3) or "")
+        prev_e = last_on_line.get(key)
+        if prev_e is not None and not any(ch in body[prev_e:s] for ch in ("}", ";")):
+            last_on_line[key] = e
+            continue
+        last_on_line[key] = e
+        count += 1
     return count
 
 
@@ -449,6 +476,14 @@ class Writer(object):
                      "not added)" % _posix_basename(alias))
         return note
 
+    def _maybe_delete_stale_new(self, plan, path):
+        new_path = path + NEW_SUFFIX
+        if not self.unsafe(new_path) and os.path.isfile(self._abs(new_path)):
+            plan.actions.append(Action(new_path, "delete", "stale .agentkit-new copy"))
+        elif path in plan.old_root_paths and not self.unsafe(new_path, old=True) and os.path.isfile(self._abs(new_path)):
+            plan.old_root_paths.add(new_path)
+            plan.actions.append(Action(new_path, "delete", "stale .agentkit-new copy"))
+
     def _plan_file(self, plan, path, outs, olds):
         old = next((e for e in olds if e["kind"] == "file"), None)
         fo = next((o for o in outs if isinstance(o, FileOut)), None)
@@ -456,6 +491,7 @@ class Writer(object):
         cur_text = util.decode(current)[0] if current is not None else None
         if fo is None:
             # previously generated, no longer wanted
+            self._maybe_delete_stale_new(plan, path)
             if current is None:
                 return
             if _owned(old, util.sha(cur_text)):
@@ -473,18 +509,35 @@ class Writer(object):
         entry = OrderedDict([("kind", "file"), ("path", path), ("sha", want_sha), ("owner", fo.owner)])
         if current is None:
             plan.actions.append(Action(path, "create", fo.owner, data))
+            self._maybe_delete_stale_new(plan, path)
         elif util.sha(cur_text) == want_sha:
             plan.actions.append(Action(path, "unchanged", fo.owner))
+            self._maybe_delete_stale_new(plan, path)
         elif _owned(old, util.sha(cur_text)):
             plan.actions.append(Action(path, "update", fo.owner, data))
+            self._maybe_delete_stale_new(plan, path)
         elif self.policy == "overwrite":
             plan.actions.append(Action(path, "update", "overwriting your modified copy (backed up)", data, backup=True))
+            self._maybe_delete_stale_new(plan, path)
         else:
-            why = "you modified it" if old else "a file with this name already exists"
-            plan.actions.append(Action(path, "conflict", "%s; kept yours, wrote %s" % (why, path + NEW_SUFFIX)))
-            plan.actions.append(Action(path + NEW_SUFFIX, "create", "new generated version for review", data))
-            entry["sha"] = old["sha"] if old else ""
-            entry["conflict"] = True
+            old_sha = old.get("sha") if old else ""
+            offered_sha = old.get("offered_sha") if old else ""
+            if old and want_sha in (old_sha, offered_sha):
+                plan.actions.append(Action(path, "skip", "you modified it; kept yours (generated file unchanged)"))
+                entry["sha"] = old_sha or ""
+                if old_sha and want_sha == old_sha:
+                    self._maybe_delete_stale_new(plan, path)
+                elif offered_sha:
+                    entry["offered_sha"] = offered_sha
+                if old.get("conflict"):
+                    entry["conflict"] = True
+            else:
+                why = "you modified it" if old else "a file with this name already exists"
+                plan.actions.append(Action(path, "conflict", "%s; kept yours, wrote %s" % (why, path + NEW_SUFFIX)))
+                plan.actions.append(Action(path + NEW_SUFFIX, "create", "new generated version for review", data))
+                entry["sha"] = old_sha or ""
+                entry["offered_sha"] = want_sha
+                entry["conflict"] = True
         plan.entries.append(entry)
 
     def _plan_blocks(self, plan, path, outs, olds):

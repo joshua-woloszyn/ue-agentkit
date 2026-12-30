@@ -104,7 +104,7 @@ ANSWER_TYPES = OrderedDict([
     ("workspace", "string"), ("editor_port", "port"), ("editor_consent", "bool"),
     ("exclude_platform_folders", "bool"), ("delegation", "string"), ("spawn_agents", "string"), ("hooks", "bool"),
     ("bridge_activation", "string"), ("graph_plugin", "bool"), ("vcs_files", "string"), ("readonly_mcp", "strings"),
-    ("overlay", "bool"),
+    ("readonly_editor_mcp", "bool"), ("overlay", "bool"),
 ])
 _TYPE_TEXT = {"strings": "a list of strings", "object": "an object", "string": "a string", "port": "a port number",
               "bool": "true or false"}

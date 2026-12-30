@@ -35,6 +35,7 @@ import fnmatch
 import glob
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -93,7 +94,7 @@ except ImportError:  # pragma: no cover
     def _html_unescape(s):
         return s
 
-UAK_VERSION = "10.51"
+UAK_VERSION = "10.52"
 # The newest Unreal Engine this kit was checked against (the same value as CHECKED_ENGINE in setup's
 # agentkit/__init__.py). On a newer engine everything still runs, but what the kit says about the editor link (how its
 # MCP server starts, tool names, Python) describes this version: `uak doctor` and setup say so.
@@ -537,22 +538,70 @@ def kill_tree(proc):
 
 
 def run_foreground(cmd, cwd=None, env=None):
-    """Run with inherited stdio; returns the child's exit status (0 in dry-run)."""
+    """Run with inherited stdio (or stdout routed to stderr in --json mode); returns the child's exit status (0 in dry-run)."""
     announce(cmd)
     if OUT.dry_run:
         return 0
+    if not OUT.json_mode:
+        try:
+            proc = _popen(cmd, cwd=cwd, env=env)
+        except OSError as e:
+            raise UakError("could not start %s: %s" % (cmd[0], e), EXIT_ENV)
+        try:
+            return proc.wait()
+        except KeyboardInterrupt:
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                kill_tree(proc)
+            raise
+    import codecs
+    import io
+    err = sys.stderr
+    use_pipe = False
+    stdout_target = subprocess.DEVNULL
+    if err is not None:
+        try:
+            err.fileno()
+            stdout_target = err
+        except (io.UnsupportedOperation, AttributeError, ValueError, OSError):
+            if hasattr(err, "write"):
+                stdout_target = subprocess.PIPE
+                use_pipe = True
     try:
-        proc = _popen(cmd, cwd=cwd, env=env)
+        proc = _popen(cmd, cwd=cwd, env=env, stdout=stdout_target,
+                      stderr=subprocess.STDOUT if use_pipe else stdout_target)
     except OSError as e:
         raise UakError("could not start %s: %s" % (cmd[0], e), EXIT_ENV)
     try:
+        if use_pipe:
+            dec = codecs.getincrementaldecoder("utf-8")("replace")
+            while True:
+                chunk = proc.stdout.read(4096)
+                if not chunk:
+                    break
+                text = dec.decode(chunk)
+                if text:
+                    try:
+                        err.write(text)
+                    except (OSError, IOError, ValueError):
+                        pass
+            tail = dec.decode(b"", final=True)
+            if tail:
+                try:
+                    err.write(tail)
+                except (OSError, IOError, ValueError):
+                    pass
         return proc.wait()
     except KeyboardInterrupt:
-        try:
-            proc.wait(timeout=10)
-        except Exception:
-            kill_tree(proc)
+        kill_tree(proc)
         raise
+    finally:
+        if use_pipe and proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
 
 
 def run_logged(cmd, log_path, cwd=None, echo=None, timeout=None):
@@ -649,16 +698,292 @@ def spawn_detached(cmd, cwd=None, log_path=None, hidden_console=False, quiet=Fal
 
 
 def pid_alive(pid):
-    if not pid:
+    if isinstance(pid, bool) or pid is None:
+        return False
+    try:
+        n = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if n <= 0:
         return False
     if IS_WINDOWS:
-        rc, out = capture(["tasklist", "/FI", "PID eq %d" % int(pid), "/FO", "CSV", "/NH"])
-        return rc == 0 and ('"%d"' % int(pid)) in out
+        try:
+            import ctypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+            k32.GetExitCodeProcess.restype = ctypes.c_int
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = ctypes.c_int
+            h = k32.OpenProcess(0x1000, 0, n)       # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED => alive
+            try:
+                code = ctypes.c_uint32(0)
+                if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return True
+                return code.value == 259            # STILL_ACTIVE
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return False
     try:
-        os.kill(int(pid), 0)
-        return True
+        os.kill(n, 0)
     except OSError as e:
         return e.errno == errno.EPERM
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/%d/stat" % n, "r", encoding="utf-8", errors="replace") as f:
+                stat_txt = f.read()
+            rp = stat_txt.rfind(")")
+            if rp >= 0:
+                rest = stat_txt[rp + 1:].lstrip()
+                if rest and rest[0] in ("Z", "X"):
+                    return False
+        except FileNotFoundError:
+            if os.path.exists("/proc/self/stat"):
+                return False
+        except OSError:
+            return True
+    elif sys.platform == "darwin":
+        try:
+            p = subprocess.run(["ps", "-o", "stat=", "-p", str(n)], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, timeout=3)
+            st = (p.stdout or b"").decode("utf-8", "replace").strip()
+            if st and st[0] == "Z":
+                return False
+        except (OSError, subprocess.SubprocessError):
+            return True
+    return True
+
+
+class _LocalLock(object):
+    """Cross-platform binary advisory file lock under AgentKit/.local/ (never unlinks the lockfile)."""
+
+    def __init__(self, path, timeout=10.0, best_effort=False):
+        self.path = path
+        self.timeout = float(timeout)
+        self.best_effort = bool(best_effort)
+        self.fp = None
+        self.locked = False
+
+    def __enter__(self):
+        try:
+            ensure_dir(os.path.dirname(self.path))
+            self.fp = open(self.path, "a+b")
+            self.fp.seek(0, os.SEEK_END)
+            if self.fp.tell() == 0:
+                self.fp.write(b"\0")
+                self.fp.flush()
+        except (OSError, IOError):
+            self.fp = None
+            if self.best_effort:
+                return self
+            raise
+        deadline = time.time() + self.timeout
+        step = 0
+        while True:
+            try:
+                if IS_WINDOWS:
+                    import msvcrt
+                    self.fp.seek(0)
+                    msvcrt.locking(self.fp.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self.fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.locked = True
+                return self
+            except (OSError, IOError):
+                if time.time() >= deadline:
+                    try:
+                        self.fp.close()
+                    except (OSError, IOError):
+                        pass
+                    self.fp = None
+                    if self.best_effort:
+                        return self
+                    raise UakError("timed out waiting for lock %s" % self.path, EXIT_ENV)
+                step += 1
+                time.sleep(0.01 + ((os.getpid() + step) % 4) * 0.004)
+
+    def __exit__(self, _et, _ev, _tb):
+        if self.fp is not None:
+            if self.locked:
+                try:
+                    if IS_WINDOWS:
+                        import msvcrt
+                        self.fp.seek(0)
+                        msvcrt.locking(self.fp.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(self.fp.fileno(), fcntl.LOCK_UN)
+                except (OSError, IOError):
+                    pass
+                self.locked = False
+            try:
+                self.fp.close()
+            except (OSError, IOError):
+                pass
+            self.fp = None
+
+
+LOCAL_TEST_REPORTS_KEEP = 20
+LOCAL_LOGS_KEEP = 40
+LOCAL_JOBS_KEEP = 40
+LOCAL_PRUNE_MIN_AGE = 12 * 3600
+
+
+def _dir_max_mtime(path):
+    try:
+        best = os.path.getmtime(path)
+    except OSError:
+        return 0.0
+    try:
+        for name in os.listdir(path):
+            try:
+                mt = os.path.getmtime(os.path.join(path, name))
+                if mt > best:
+                    best = mt
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return best
+
+
+def _prune_test_reports(project, keep=LOCAL_TEST_REPORTS_KEEP, min_age=LOCAL_PRUNE_MIN_AGE):
+    if OUT.dry_run:
+        return
+    try:
+        root = os.path.join(project.local_dir, "test-reports")
+        if not os.path.isdir(root):
+            return
+        keep_paths = set()
+        last = load_json_or(os.path.join(project.local_dir, "last-test.json"), None)
+        if isinstance(last, dict) and last.get("report_dir"):
+            keep_paths.add(os.path.normcase(os.path.realpath(str(last["report_dir"]))))
+        now = time.time()
+        dirs = []
+        for name in os.listdir(root):
+            full = os.path.join(root, name)
+            if os.path.isdir(full):
+                dirs.append((_dir_max_mtime(full), full))
+        dirs.sort(key=lambda kv: (kv[0], kv[1]))
+        if len(dirs) <= keep:
+            return
+        for mt, full in dirs[:-keep]:
+            if os.path.normcase(os.path.realpath(full)) in keep_paths:
+                continue
+            if now - mt < min_age:
+                continue
+            shutil.rmtree(full, ignore_errors=True)
+    except (OSError, IOError):
+        pass
+
+
+def _prune_local_logs(project, keep=LOCAL_LOGS_KEEP, min_age=LOCAL_PRUNE_MIN_AGE):
+    if OUT.dry_run:
+        return
+    try:
+        root = os.path.join(project.local_dir, "logs")
+        if not os.path.isdir(root):
+            return
+        now = time.time()
+        files = []
+        for name in os.listdir(root):
+            full = os.path.join(root, name)
+            if os.path.isfile(full):
+                try:
+                    files.append((os.path.getmtime(full), full))
+                except OSError:
+                    pass
+        files.sort(key=lambda kv: (kv[0], kv[1]))
+        if len(files) <= keep:
+            return
+        for mt, full in files[:-keep]:
+            if now - mt < min_age:
+                continue
+            try:
+                os.remove(full)
+            except OSError:
+                pass
+    except (OSError, IOError):
+        pass
+
+
+def _prune_local_tmp(project, min_age=LOCAL_PRUNE_MIN_AGE):
+    if OUT.dry_run:
+        return
+    try:
+        root = os.path.join(project.local_dir, "tmp")
+        if not os.path.isdir(root):
+            return
+        now = time.time()
+        for name in os.listdir(root):
+            if not (name.startswith("uak_") and name.endswith(".py")):
+                continue
+            full = os.path.join(root, name)
+            if os.path.isfile(full):
+                try:
+                    if now - os.path.getmtime(full) >= min_age:
+                        os.remove(full)
+                except OSError:
+                    pass
+    except (OSError, IOError):
+        pass
+
+
+def _prune_local_jobs(project, keep=LOCAL_JOBS_KEEP, min_age=LOCAL_PRUNE_MIN_AGE):
+    if OUT.dry_run:
+        return
+    try:
+        root = os.path.join(project.local_dir, "jobs")
+        if not os.path.isdir(root):
+            return
+        now = time.time()
+        candidates = []
+        for path in glob_in(root, "*.json"):
+            info = load_json_or(path, None)
+            if not isinstance(info, dict):
+                continue
+            st = info.get("status")
+            if st in ("starting", "running", "orphaned"):
+                continue
+            if pid_alive(info.get("runner_pid")) or pid_alive(info.get("pid")):
+                continue
+            log_p = path[:-5] + ".log"
+            mt = 0.0
+            for fp in (path, log_p):
+                try:
+                    if os.path.exists(fp):
+                        mt = max(mt, os.path.getmtime(fp))
+                except OSError:
+                    pass
+            candidates.append((mt, path, log_p))
+        candidates.sort(key=lambda t: (t[0], t[1]))
+        if len(candidates) <= keep:
+            return
+        for mt, jp, lp in candidates[:-keep]:
+            if now - mt < min_age:
+                continue
+            for fp in (jp, lp):
+                try:
+                    if os.path.exists(fp):
+                        os.remove(fp)
+                except OSError:
+                    pass
+    except (OSError, IOError):
+        pass
+
+
+def _prune_local_scratch(project):
+    if OUT.dry_run:
+        return
+    _prune_test_reports(project)
+    _prune_local_logs(project)
+    _prune_local_tmp(project)
+    _prune_local_jobs(project)
 
 
 # ---------------------------------------------------------------------------
@@ -2416,6 +2741,7 @@ def start_job(project, kind, cmds, cwd):
     write_json_atomic(status, info)
     runner = [sys.executable, "-X", "utf8", entry_script(), "_job", status]
     spawn_detached(runner, cwd=cwd, hidden_console=True, quiet=True)
+    _prune_local_jobs(project)
     return jid
 
 
@@ -2460,11 +2786,40 @@ def load_jobs(project):
         info = load_json_or(path, None)
         if not isinstance(info, dict) or "id" not in info:
             continue
-        info["_mtime"] = os.path.getmtime(path)
-        if info.get("status") in ("starting", "running"):
-            if not pid_alive(info.get("runner_pid")) and not pid_alive(info.get("pid")):
-                if time.time() - info["_mtime"] > 30:
-                    info["status"] = "lost"
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            continue
+        info["_mtime"] = mtime
+        st = info.get("status")
+        if st in ("starting", "running", "orphaned"):
+            rpid = info.get("runner_pid")
+            cpid = info.get("pid")
+            runner_up = pid_alive(rpid)
+            child_up = pid_alive(cpid)
+            if not runner_up and child_up:
+                info["status"] = "orphaned"
+            elif not runner_up and not child_up:
+                need_grace = (st == "starting" and not rpid)
+                if not need_grace or (time.time() - mtime > 30):
+                    # Re-read before marking lost: job_runner writes final status atomically before exiting.
+                    fresh = load_json_or(path, None)
+                    if isinstance(fresh, dict) and fresh.get("status") not in ("starting", "running", "orphaned"):
+                        fresh["_mtime"] = mtime
+                        info = fresh
+                    else:
+                        if isinstance(fresh, dict) and "id" in fresh:
+                            fresh["_mtime"] = mtime
+                            info = fresh
+                        info["status"] = "lost"
+                        if not info.get("finished"):
+                            info["finished"] = iso_now()
+                        if not OUT.dry_run:
+                            try:
+                                clean = dict((k, v) for k, v in info.items() if not str(k).startswith("_"))
+                                write_json_atomic(path, clean)
+                            except (OSError, IOError):
+                                pass
         jobs.append(info)
     jobs.sort(key=lambda j: j["_mtime"])
     return jobs
@@ -2694,7 +3049,14 @@ def _plugin_build(ctx, a, package_dir, label):
     rc = run_foreground(cmd, cwd=p.dir)
     if rc != 0:
         OUT.error("BuildPlugin failed (exit code %s)" % rc)
+        if getattr(a, "json", False):
+            OUT.result({"ok": False, "kind": "plugin", "plugin": p.name, "platform": plat,
+                        "package_dir": package_dir, "dry_run": OUT.dry_run, "exit_code": EXIT_FAIL,
+                        "tool_exit_code": rc})
         return EXIT_FAIL
+    if getattr(a, "json", False):
+        OUT.result({"ok": True, "kind": "plugin", "plugin": p.name, "platform": plat,
+                    "package_dir": package_dir, "dry_run": OUT.dry_run, "exit_code": EXIT_OK})
     return EXIT_OK
 
 
@@ -2710,6 +3072,9 @@ def _try_live_coding(ctx, a, st):
             announce_mcp(p.editor_url, "tools/call",
                          "ue_live_coding_compile" if p.editor_link == "bridge"
                          else "call_tool LiveCodingToolset.LiveCodingToolset.CompileLiveCoding")
+            if getattr(a, "json", False):
+                OUT.result({"ok": True, "mode": "live_coding", "editor_link": p.editor_link,
+                            "dry_run": True, "exit_code": EXIT_OK})
             return EXIT_OK
         client = McpClient(p.editor_url, timeout=900)
         try:
@@ -2724,17 +3089,24 @@ def _try_live_coding(ctx, a, st):
                 if ok is None and asynchronous:
                     OUT.info("Live Coding compile requested; waiting for LogLiveCoding results ...")
                     ok, text = wait_live_coding_log(client, 900, marker)
-                if text:
+                if text and not getattr(a, "json", False):
                     OUT.text(text)
                 if ok is None:
                     OUT.warn("could not determine the Live Coding result; check `uak logs --errors`")
+                    if getattr(a, "json", False):
+                        OUT.result({"ok": False, "mode": "live_coding", "output": text, "exit_code": EXIT_FAIL,
+                                    "error": "could not determine the Live Coding result"})
                     return EXIT_FAIL
                 OUT.info("Note: Live Coding cannot apply header/reflection changes (new UPROPERTY/UFUNCTION/"
                          "UCLASS); close the editor and run a full build for those.")
                 if not ok:
                     OUT.error("Live Coding compile failed (see the Live Coding console or `uak logs --errors`)")
+                    if getattr(a, "json", False):
+                        OUT.result({"ok": False, "mode": "live_coding", "output": text, "exit_code": EXIT_FAIL})
                     return EXIT_FAIL
                 OUT.info("Live Coding compile succeeded.")
+                if getattr(a, "json", False):
+                    OUT.result({"ok": True, "mode": "live_coding", "output": text, "exit_code": EXIT_OK})
                 return EXIT_OK
         except McpUnreachable as e:
             OUT.warn(e.message)
@@ -2750,6 +3122,9 @@ def _try_live_coding(ctx, a, st):
               "Coding owns the build).")
     OUT.info("Options: press Ctrl+Alt+F11 in the editor for Live Coding; close the editor and re-run "
              "`uak build`; or pass --force to build anyway.")
+    if getattr(a, "json", False):
+        OUT.result({"ok": False, "mode": "live_coding", "exit_code": EXIT_USAGE,
+                    "error": "refusing a full editor build while the editor is running"})
     return EXIT_USAGE
 
 
@@ -2773,6 +3148,8 @@ def cmd_build(ctx, a):
         plugins = code_plugins(p)
         if not plugins or ttype != "editor":
             OUT.info("Blueprint-only project (no Source/*.Target.cs): nothing to compile.")
+            if a.json:
+                OUT.result({"ok": True, "skipped": True, "reason": "Blueprint-only project", "exit_code": EXIT_OK})
             return EXIT_OK
         # the editor target of the engine itself, built for this project: that compiles the project's code plugins
         tname = "UnrealEditor" if e.major >= 5 else "UE4Editor"
@@ -2791,15 +3168,24 @@ def cmd_build(ctx, a):
     base = e.build_tool() + [tname, plat, config, "-Project=" + p.uproject, "-WaitMutex", "-FromMsBuild"]
     cmds = ([base + ["-Clean"]] if a.clean else []) + [base]
     if a.background:
-        start_job(p, "build", cmds, p.dir)
+        jid = start_job(p, "build", cmds, p.dir)
+        if a.json:
+            OUT.result({"ok": True, "background": True, "job_id": jid, "target": tname, "platform": plat,
+                        "config": config, "dry_run": OUT.dry_run, "exit_code": EXIT_OK})
         return EXIT_OK
     for cmd in cmds:
         rc = run_foreground(cmd, cwd=p.dir)
         if rc != 0:
             OUT.error("build of %s failed (exit code %s)" % (tname, rc))
+            if a.json:
+                OUT.result({"ok": False, "target": tname, "platform": plat, "config": config,
+                            "dry_run": OUT.dry_run, "exit_code": EXIT_FAIL, "tool_exit_code": rc})
             return EXIT_FAIL
     if not OUT.dry_run:
         OUT.info("Build of %s %s %s succeeded." % (tname, plat, config))
+    if a.json:
+        OUT.result({"ok": True, "target": tname, "platform": plat, "config": config,
+                    "dry_run": OUT.dry_run, "exit_code": EXIT_OK})
     return EXIT_OK
 
 
@@ -2821,7 +3207,11 @@ def cmd_gen_project_files(ctx, a):
     cmd = e.build_tool() + ["-projectfiles", "-project=" + p.uproject, "-game", "-progress"]
     cmd.append("-rocket" if e.installed else "-engine")
     rc = run_foreground(cmd, cwd=p.dir)
-    return EXIT_OK if rc == 0 else EXIT_FAIL
+    code = EXIT_OK if rc == 0 else EXIT_FAIL
+    if a.json:
+        OUT.result({"ok": code == EXIT_OK, "dry_run": OUT.dry_run, "command": cmd, "exit_code": code,
+                    "tool_exit_code": rc})
+    return code
 
 
 def find_windows_clang():
@@ -2928,13 +3318,16 @@ def cmd_clangdb(ctx, a):
                     "find that Visual Studio version, name the installed one (e.g. --compiler VisualStudio2022) "
                     "and run `doctor`.")
         raise UakError("UBT GenerateClangDatabase failed (exit code %s)" % rc, EXIT_FAIL, hint)
+    out = os.path.join(p.dir, "compile_commands.json")
     if not OUT.dry_run:
-        out = os.path.join(p.dir, "compile_commands.json")
         engine_copy = os.path.join(e.root, "compile_commands.json")
         if (not os.path.isfile(out) or os.path.getmtime(out) < started) and os.path.isfile(engine_copy) \
                 and os.path.getmtime(engine_copy) >= started:
             shutil.copyfile(engine_copy, out)  # older UBT ignores -OutputDir
         OUT.info("Wrote %s" % out)
+    if a.json:
+        OUT.result({"ok": True, "dry_run": OUT.dry_run, "target": tname, "platform": plat,
+                    "config": a.config or "Development", "output": out, "exit_code": EXIT_OK})
     return EXIT_OK
 
 
@@ -3027,6 +3420,9 @@ def _cmd_test_run(ctx, a, p):
              % (filt, timeout, "; Saved/ isolated in %s" % _isolated_userdir(p) if isolated else ""))
     rc, timed_out = run_logged(cmd, log_path, cwd=p.dir, echo=_test_echo, timeout=timeout)
     if OUT.dry_run:
+        if a.json:
+            OUT.result({"ok": True, "dry_run": True, "mode": "headless", "filter": filt,
+                        "report_dir": report_dir, "log": log_path, "command": cmd, "exit_code": EXIT_OK})
         return EXIT_OK
     result = {"filter": filt, "report_dir": report_dir, "log": log_path, "editor_exit_code": rc,
               "timed_out": timed_out}
@@ -3072,6 +3468,7 @@ def _cmd_test_run(ctx, a, p):
     result["exit_code"] = code
     result["reason"] = reason
     result["result_file"] = keep_test_result(p, result, "headless")
+    _prune_test_reports(p)
     if summary:
         note_result(p, "test", passed=summary["succeeded"], failed=summary["failed"], ok=code == EXIT_OK,
                     names=[_plain(t.get("name"), 80) for t in summary["failures"][:6]])
@@ -4045,6 +4442,8 @@ def _check_code(ctx, a, p, kind):
 
     rc, timed_out = run_logged(cmd, log_path, cwd=p.dir, timeout=timeout, echo=echo)
     if OUT.dry_run:
+        if a.json:
+            OUT.result({"ok": True, "dry_run": True, "kind": kind, "command": cmd, "log": log_path, "exit_code": EXIT_OK})
         return EXIT_OK
     try:
         with open(log_path, "r", encoding="utf-8", errors="replace") as f:
@@ -4190,6 +4589,8 @@ def _check_assets(ctx, a, p):
     started = time.time()
     rc, timed_out = run_logged(cmd, log_path, cwd=p.dir, timeout=timeout, echo=lambda line: False)
     if OUT.dry_run:
+        if a.json:
+            OUT.result({"ok": True, "dry_run": True, "kind": "assets", "command": cmd, "log": log_path, "exit_code": EXIT_OK})
         return EXIT_OK
     lines, unread = [], None
     try:
@@ -4466,6 +4867,11 @@ def _check_refs(ctx, a, p):
     failed = None
     if live:
         text, is_error, _spec, _res = _live_tool_run(ctx, a, "python", code_text, "Python")
+        if OUT.dry_run:
+            if a.json:
+                OUT.result({"ok": True, "dry_run": True, "kind": "refs", "mode": "live", "root": root,
+                            "exit_code": EXIT_OK})
+            return EXIT_OK
         # the report file is the proof (the link does not always hand back what the script printed)
         if is_error or not os.path.isfile(out_file):
             failed = ("the editor's Python did not finish the report (on a large project the link's time limit can "
@@ -4477,6 +4883,9 @@ def _check_refs(ctx, a, p):
         r = _py_headless_run(ctx, a, code_text, log_name="check-refs", echo=lambda line: False,
                              command="check refs")
         if OUT.dry_run:
+            if a.json:
+                OUT.result({"ok": True, "dry_run": True, "kind": "refs", "mode": "headless", "root": root,
+                            "log": r["log"], "exit_code": EXIT_OK})
             return EXIT_OK
         doc["log"] = r["log"]
         if r["code"] != EXIT_OK and not os.path.isfile(out_file):
@@ -4530,6 +4939,9 @@ def cmd_editor(ctx, a):
                      "run `ModelContextProtocol.StartServer %d` in the editor's console, or to check %s (Auto Start "
                      "Server on, Server Port Number %d) and restart the editor."
                      % (p.editor_port, mcp_settings_place(project_engine_version(p)), p.editor_port))
+        if a.json:
+            OUT.result({"ok": True, "already_running": True, "pids": list(st.pids),
+                        "editor_link": p.editor_link, "editor_url": p.editor_url, "exit_code": EXIT_OK})
         return EXIT_OK
     editor = e.require(e.editor(), "Editor binary")
     cmd = [editor, p.uproject]
@@ -4543,12 +4955,18 @@ def cmd_editor(ctx, a):
         OUT.info("Editor starting (pid %d). Log: %s" % (pid, os.path.join(p.dir, "Saved", "Logs", p.name + ".log")))
     if p.editor_link != "none" and not a.no_mcp:
         OUT.info("Editor MCP (%s) will listen on %s once loading finishes." % (p.editor_link, p.editor_url))
+    if a.json:
+        OUT.result({"ok": True, "already_running": False, "pid": pid, "dry_run": OUT.dry_run,
+                    "editor_link": p.editor_link, "editor_url": p.editor_url if not a.no_mcp else None,
+                    "command": cmd, "exit_code": EXIT_OK})
     return EXIT_OK
 
 
 def _py_headless(ctx, a, code_text):
     r = _py_headless_run(ctx, a, code_text)
     if OUT.dry_run:
+        if a.json:
+            OUT.result({"ok": True, "dry_run": True, "mode": "headless", "log": r["log"], "exit_code": EXIT_OK})
         return EXIT_OK
     code = r["code"]
     if a.json:
@@ -4579,6 +4997,7 @@ def _py_headless_run(ctx, a, code_text, log_name="py", echo=None, command="py --
     e = ctx.engine()
     editor_cmd = e.require(e.editor(cmd=True), "Editor (Cmd) binary")
     warn_live_coding_pending(p, "headless Python")
+    created_tmp = False
     if getattr(a, "file", None):
         script = norm_user_path(a.file)
     else:
@@ -4588,38 +5007,51 @@ def _py_headless_run(ctx, a, code_text, log_name="py", echo=None, command="py --
             ensure_dir(os.path.dirname(script))
             with open(script, "w", encoding="utf-8") as f:
                 f.write(code_text)
-    plugins = p.plugins(e.root)
-    if not plugins.is_enabled("PythonScriptPlugin"):
-        OUT.warn("PythonScriptPlugin %s; -run=pythonscript will fail"
-                 % _python_plugin_gap(plugins, os.path.basename(p.uproject)))
-    # Forward slashes: UE's ExecutePythonScript commandlet treats \t/\r/\n in -script= as escape sequences on Windows
-    script_arg = script.replace("\\", "/")
-    cmd = [editor_cmd, p.uproject, "-run=pythonscript", "-script=" + script_arg, "-unattended", "-nopause",
-           "-nosplash", "-nullrhi", "-nosound"]
-    if TEST_USERDIR_ISOLATION and not getattr(a, "shared_saved", False):
-        userdir = _isolated_userdir(p)
-        if not OUT.dry_run:
-            ensure_dir(userdir)
-        cmd.append("-UserDir=" + userdir)
-    log_path = _new_log_path(os.path.join(p.local_dir, "logs"), log_name, make=not OUT.dry_run)
-    lines = []
-    show = echo if echo is not None else (lambda line: not a.json)
+            created_tmp = True
+    try:
+        plugins = p.plugins(e.root)
+        if not plugins.is_enabled("PythonScriptPlugin"):
+            OUT.warn("PythonScriptPlugin %s; -run=pythonscript will fail"
+                     % _python_plugin_gap(plugins, os.path.basename(p.uproject)))
+        # Forward slashes: UE's ExecutePythonScript commandlet treats \t/\r/\n in -script= as escape sequences on Windows
+        script_arg = script.replace("\\", "/")
+        cmd = [editor_cmd, p.uproject, "-run=pythonscript", "-script=" + script_arg, "-unattended", "-nopause",
+               "-nosplash", "-nullrhi", "-nosound"]
+        if TEST_USERDIR_ISOLATION and not getattr(a, "shared_saved", False):
+            userdir = _isolated_userdir(p)
+            if not OUT.dry_run:
+                ensure_dir(userdir)
+            cmd.append("-UserDir=" + userdir)
+        log_path = _new_log_path(os.path.join(p.local_dir, "logs"), log_name, make=not OUT.dry_run)
+        lines = []
+        show = echo if echo is not None else (lambda line: not a.json)
 
-    def collect(line):
-        if "LogPython" in line or "Traceback" in line or ": Error:" in line or "Fatal" in line:
-            lines.append(line)
-            return bool(show(line))
-        return False
+        def collect(line):
+            if "LogPython" in line or "Traceback" in line or ": Error:" in line or "Fatal" in line:
+                lines.append(line)
+                return bool(show(line))
+            return False
 
-    rc, timed_out = run_logged(cmd, log_path, cwd=p.dir, echo=collect, timeout=a.timeout or 1800)
-    py_error = any("LogPython: Error" in l or "Traceback" in l for l in lines)
-    code = EXIT_TIMEOUT if timed_out else (EXIT_FAIL if rc != 0 or py_error else EXIT_OK)
-    return {"code": code, "rc": rc, "timed_out": timed_out, "py_error": py_error, "log": log_path, "lines": lines}
+        rc, timed_out = run_logged(cmd, log_path, cwd=p.dir, echo=collect, timeout=a.timeout or 1800)
+        py_error = any("LogPython: Error" in l or "Traceback" in l for l in lines)
+        code = EXIT_TIMEOUT if timed_out else (EXIT_FAIL if rc != 0 or py_error else EXIT_OK)
+        return {"code": code, "rc": rc, "timed_out": timed_out, "py_error": py_error, "log": log_path, "lines": lines}
+    finally:
+        if created_tmp:
+            try:
+                if os.path.exists(script):
+                    os.remove(script)
+            except OSError:
+                pass
+        _prune_local_tmp(p)
+        _prune_local_logs(p)
 
 
 def _live_tool_call(ctx, a, kind, value, label):
     text, is_error, spec, res = _live_tool_run(ctx, a, kind, value, label)
     if res is None:
+        if a.json:
+            OUT.result({"ok": True, "dry_run": True, "mode": "live", "kind": kind, "exit_code": EXIT_OK})
         return EXIT_OK              # dry run
     if a.json:
         OUT.result({"ok": not is_error, "mode": "live", "tool": describe_spec(spec), "text": text, "result": res})
@@ -5084,6 +5516,8 @@ def cmd_graph_selftest(ctx, a):
     if mode == "live":
         text, is_error, _spec, res = _live_tool_run(ctx, a, "python", code, "Python")
         if res is None:
+            if a.json:
+                OUT.result({"ok": True, "dry_run": True, "mode": "live", "asset": asset, "exit_code": EXIT_OK})
             return EXIT_OK
         lines = (text or "").splitlines()
         log = None
@@ -5094,6 +5528,9 @@ def cmd_graph_selftest(ctx, a):
                                                                     or "Fatal" in line)
         r = _py_headless_run(ctx, a, code, log_name="graph-selftest", echo=quiet, command="graph-selftest --headless")
         if OUT.dry_run:
+            if a.json:
+                OUT.result({"ok": True, "dry_run": True, "mode": "headless", "asset": asset, "log": r["log"],
+                            "exit_code": EXIT_OK})
             return EXIT_OK
         lines = list(r["lines"])
         log = r["log"]
@@ -5104,12 +5541,10 @@ def cmd_graph_selftest(ctx, a):
     if report is None:
         timed_out = mode == "headless" and r["timed_out"]
         why = "timed out" if timed_out else "the self-test script printed no report"
-        session = load_session(p)
-        session["graph_selftest"] = {"version": UAK_VERSION, "ok": False, "time": iso_now(), "mode": mode,
-                                     "failed": ["no report (%s)" % ("timed out" if timed_out else "editor exit code %s"
-                                                                   % editor_rc)],
-                                     "engine": str(p.machine.get("engine_version") or "")}
-        save_session(p, session)
+        fail_rec = {"version": UAK_VERSION, "ok": False, "time": iso_now(), "mode": mode,
+                    "failed": ["no report (%s)" % ("timed out" if timed_out else "editor exit code %s" % editor_rc)],
+                    "engine": str(p.machine.get("engine_version") or "")}
+        _update_session(p, lambda s: (s.__setitem__("graph_selftest", fail_rec), True)[1])
         detail = {"ok": False, "mode": mode, "asset": asset, "log": log, "editor_exit_code": editor_rc,
                   "error": why}
         if a.json:
@@ -5130,9 +5565,7 @@ def cmd_graph_selftest(ctx, a):
     ok = bool(report.get("ok"))
     record = {"version": UAK_VERSION, "ok": ok, "time": iso_now(), "mode": mode, "failed": failed,
               "skipped": skipped, "engine": str(p.machine.get("engine_version") or "")}
-    session = load_session(p)
-    session["graph_selftest"] = record
-    save_session(p, session)
+    _update_session(p, lambda s: (s.__setitem__("graph_selftest", record), True)[1])
     if a.json:
         OUT.result({"ok": ok, "mode": mode, "asset": asset, "log": log, "steps": steps, "failed": failed,
                     "skipped": skipped, "kept": bool(report.get("kept")), "library_missing": library_missing})
@@ -5257,10 +5690,17 @@ def cmd_server(ctx, a):
     cmd = _server_cmd(ctx, port, map_arg(p, a.map), a.listen)
     OUT.info("Starting a local %s server on port %d" % ("listen" if a.listen else "dedicated", port))
     if a.background:
-        start_job(p, "server", [cmd], p.dir)
+        jid = start_job(p, "server", [cmd], p.dir)
+        if a.json:
+            OUT.result({"ok": True, "background": True, "job_id": jid, "port": port, "listen": bool(a.listen),
+                        "dry_run": OUT.dry_run, "command": cmd, "exit_code": EXIT_OK})
         return EXIT_OK
     rc = run_foreground(cmd, cwd=p.dir)
-    return EXIT_OK if rc == 0 else EXIT_FAIL
+    code = EXIT_OK if rc == 0 else EXIT_FAIL
+    if a.json:
+        OUT.result({"ok": code == EXIT_OK, "background": False, "port": port, "listen": bool(a.listen),
+                    "dry_run": OUT.dry_run, "command": cmd, "exit_code": code, "tool_exit_code": rc})
+    return code
 
 
 def udp_port_in_use(port):
@@ -5285,11 +5725,12 @@ def cmd_clients(ctx, a):
     hostname, _, port_s = host.partition(":")
     port = int(port_s) if port_s.isdigit() else 7777
     net_args = net_emulation_args(e, p, a.net)
+    server_job = None
     if a.map:
         local = hostname in ("127.0.0.1", "localhost", "0.0.0.0", "")
         if local and (OUT.dry_run or not udp_port_in_use(port)):
             OUT.info("No server on port %d: starting a dedicated server on %s first" % (port, a.map))
-            start_job(p, "server", [_server_cmd(ctx, port, map_arg(p, a.map), False)], p.dir)
+            server_job = start_job(p, "server", [_server_cmd(ctx, port, map_arg(p, a.map), False)], p.dir)
             if not OUT.dry_run:
                 for _ in range(240):
                     if udp_port_in_use(port):
@@ -5302,11 +5743,13 @@ def cmd_clients(ctx, a):
     editor = e.require(e.editor(), "Editor binary")
     warn_live_coding_pending(p, "each client")
     pids = []
+    cmds = []
     for i in range(n):
         col, row = i % 2, i // 2
         abslog = os.path.join(p.dir, "Saved", "Logs", "%s_Client%d.log" % (p.name, i + 1))
         cmd = [editor, p.uproject, host, "-game", "-windowed", "-ResX=960", "-ResY=540",
                "-WinX=%d" % (col * 960), "-WinY=%d" % (40 + row * 580), "-log", "-abslog=" + abslog] + net_args
+        cmds.append(cmd)
         pid = spawn_detached(cmd, cwd=p.dir)
         if pid:
             pids.append(pid)
@@ -5314,6 +5757,9 @@ def cmd_clients(ctx, a):
         OUT.info("Started %d client(s) (pid %s) connecting to %s%s. Logs: Saved/Logs/%s_Client<N>.log"
                  % (n, ", ".join(str(x) for x in pids), host,
                     (" with net emulation '%s'" % a.net) if net_args else "", p.name))
+    if a.json:
+        OUT.result({"ok": True, "count": n, "host": host, "pids": pids, "server_job": server_job,
+                    "dry_run": OUT.dry_run, "commands": cmds, "exit_code": EXIT_OK})
     return EXIT_OK
 
 
@@ -5398,9 +5844,15 @@ def cmd_package(ctx, a):
     rc = run_foreground(cmd, cwd=p.dir)
     if rc != 0:
         OUT.error("BuildCookRun failed (exit code %s)" % rc)
+        if a.json:
+            OUT.result({"ok": False, "platform": plat, "config": config, "archive": archive,
+                        "dry_run": OUT.dry_run, "exit_code": EXIT_FAIL, "tool_exit_code": rc})
         return EXIT_FAIL
     if not OUT.dry_run:
         OUT.info("Packaged to %s" % archive)
+    if a.json:
+        OUT.result({"ok": True, "platform": plat, "config": config, "archive": archive,
+                    "dry_run": OUT.dry_run, "exit_code": EXIT_OK})
     return EXIT_OK
 
 
@@ -6381,12 +6833,15 @@ def cmd_rules(ctx, a):
             raise UakError("AgentKit/custom/%s cannot be read (%s): put the file right first."
                            % (CUSTOM_RULES_FILE, bad), EXIT_FAIL)
         full = write_seal(p, rules["file_states"], rules["file_lists"])
-        OUT.text("Accepted: the rule files of this project as they are now.")
-        OUT.text("The copy is kept in %s" % full)
+        if not a.json:
+            OUT.text("Accepted: the rule files of this project as they are now.")
+            OUT.text("The copy is kept in %s" % full)
         rules = effective_rules(p)
     off = [r for r in HOOK_RULE_IDS if not rules["states"].get(r, True)]
-    doc = {"off": off, "lists": rules["lists"], "accepted_copy": rules["sealed"], "not_accepted": rules["diff"],
-           "problems": rules["problems"]}
+    doc = {"ok": True, "off": off, "lists": rules["lists"], "accepted_copy": rules["sealed"],
+           "not_accepted": rules["diff"], "problems": rules["problems"]}
+    if a.accept:
+        doc["accepted"] = True
     if a.json:
         OUT.result(doc)
         return EXIT_OK
@@ -6848,6 +7303,7 @@ def _doctor_mcp(checks, p):
         _check(checks, "editor MCP", "info", "editor.link is none (live editor access disabled)")
         _doctor_mcp_clients(checks, p)          # an agent's MCP file may still hold an entry for the editor
         _doctor_readonly_mcp(checks, p)
+        _doctor_readonly_editor_mcp(checks, p)
         return
     client = McpClient(p.editor_url, timeout=3)
     try:
@@ -6874,6 +7330,7 @@ def _doctor_mcp(checks, p):
         client.close()
     _doctor_mcp_clients(checks, p)
     _doctor_readonly_mcp(checks, p)
+    _doctor_readonly_editor_mcp(checks, p)
 
 
 READONLY_MCP_AGENT_NAMES = {"claude": "Claude Code", "copilot": "GitHub Copilot", "gemini": "Gemini CLI"}
@@ -6904,6 +7361,30 @@ def readonly_mcp_missing_files(ws, agent, name):
         if form not in head:
             out.append((rel, plain))
     return out
+
+
+def _manifest_kept_file(p, ws, rel):
+    """True when AgentKit/manifest.json shows `rel` was kept as the owner's own modified copy (even if no
+    .agentkit-new file sits beside it because setup skipped writing a duplicate copy)."""
+    mpath = os.path.join(p.agentkit_dir, "manifest.json")
+    doc = load_json_or(mpath, {}) or {}
+    entries = doc.get("entries") if isinstance(doc, dict) else None
+    if not isinstance(entries, list):
+        return False
+    ent = next((e for e in entries if isinstance(e, dict) and e.get("kind") == "file" and
+                (e.get("path") == rel or str(e.get("path") or "").endswith("/" + rel))), None)
+    if not ent:
+        return False
+    if ent.get("conflict"):
+        return True
+    want = ent.get("sha")
+    if not want:
+        return True
+    try:
+        text = read_text(os.path.join(ws, *rel.split("/"))).replace("\r\n", "\n").replace("\r", "\n")
+    except (OSError, IOError, ValueError):
+        return False
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:len(want)] != want
 
 
 def _doctor_readonly_mcp(checks, p):
@@ -6949,14 +7430,18 @@ def _doctor_readonly_mcp(checks, p):
                 continue
             missing = readonly_mcp_missing_files(ws, a, name)
             for rel, plain in missing:
-                # 6.2: "your own copy" only when setup really kept the owner's file (it then wrote X.agentkit-new
-                # next to it). Else setup has not run since the server came into the MCP file, or setup's notes
-                # said why it did not give it: the copy advice would point at a file that is not there.
+                # 6.2 / 10.52: "your own copy" when setup kept the owner's file (with X.agentkit-new beside it, or
+                # recorded as modified/conflicting in manifest.json when AgentKit's output did not change again).
                 if os.path.isfile(os.path.join(ws, *(rel + ".agentkit-new").split("/"))):
                     bad.append(("`%s`: %s's file for %s (%s) is your own copy and does not give it, so %s gets "
                                 "nothing from it" % (name, plain, READONLY_MCP_AGENT_NAMES[a], rel, plain),
                                 "Copy what changed from %s.agentkit-new into %s (setup writes that copy when it "
                                 "keeps yours), then run setup again." % (rel, rel)))
+                elif _manifest_kept_file(p, ws, rel):
+                    bad.append(("`%s`: %s's file for %s (%s) is your own copy and does not give it, so %s gets "
+                                "nothing from it" % (name, plain, READONLY_MCP_AGENT_NAMES[a], rel, plain),
+                                "Add the server to %s yourself or run setup with --overwrite (setup keeps a backup "
+                                "of yours), then run setup again." % rel))
                 else:
                     waiting = True
                     bad.append(("`%s`: %s's file for %s (%s) does not give it yet, so %s gets nothing from it. "
@@ -6979,6 +7464,107 @@ def _doctor_readonly_mcp(checks, p):
                                                "(set with setup's --readonly-mcp): %s" % "; ".join(good))
     for detail, hint in bad:
         _check(checks, "read-only MCP", "warn", detail, hint)
+
+
+_READONLY_EDITOR_MCP_AGENTS = (
+    ("claude", "Claude Code", ".claude/agents/%s.md", "tools"),
+    ("copilot", "GitHub Copilot", ".github/agents/%s.agent.md", "tools"),
+    ("gemini", "Gemini CLI", ".gemini/agents/%s.md", "tools"),
+    ("devin", "Devin", ".devin/agents/%s.md", "allowed-tools"),
+    ("kiro", "Kiro", ".kiro/agents/%s.md", "tools"),
+)
+
+
+def _frontmatter_field_values(text, field):
+    """Extract raw string tokens from a single YAML frontmatter key (inline CSV, inline list, or block list)."""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return []
+    fm = []
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        fm.append(line)
+    out = []
+    in_list = False
+    prefix = field + ":"
+    for line in fm:
+        s = line.strip()
+        if in_list:
+            if s.startswith("- "):
+                out.append(s[2:].strip().strip("'\""))
+                continue
+            if line and not line[0].isspace():
+                in_list = False
+            else:
+                continue
+        if line.startswith(prefix):
+            val = line[len(prefix):].strip()
+            if not val:
+                in_list = True
+            elif val.startswith("[") and val.endswith("]"):
+                for item in val[1:-1].split(","):
+                    t = item.strip().strip("'\"")
+                    if t:
+                        out.append(t)
+            else:
+                for item in val.split(","):
+                    t = item.strip().strip("'\"")
+                    if t:
+                        out.append(t)
+    return out
+
+
+def _doctor_readonly_editor_mcp(checks, p):
+    """Report opt-in --readonly-editor-mcp status and verify allowlist role files match (silent when off)."""
+    if not cfg_get(p.config, "readonly_editor_mcp"):
+        return
+    if p.editor_link == "none":
+        _check(checks, "read-only editor MCP", "warn",
+               "--readonly-editor-mcp is on, but this project has no editor link",
+               "Enable a native or bridge editor link in setup, or turn it off with --no-readonly-editor-mcp.")
+        return
+    ws = os.path.normpath(os.path.join(p.dir, str(cfg_get(p.config, "workspace") or ".")))
+    agents = _enabled_agents(p)
+    want_tool = "list_toolsets" if p.editor_link == "native" else "ue_status"
+    bad_tool = "call_tool" if p.editor_link == "native" else "ue_run_python"
+    takers, bad = [], []
+    for aid, label, pat, field in _READONLY_EDITOR_MCP_AGENTS:
+        if aid not in agents:
+            continue
+        ok_any = False
+        for role, plain in READONLY_MCP_ROLE_NAMES:
+            rel = pat % role
+            full = os.path.join(ws, *rel.split("/"))
+            if not os.path.isfile(full):
+                continue
+            try:
+                text = read_text(full)
+            except (OSError, IOError, ValueError):
+                continue
+            vals = _frontmatter_field_values(text, field)
+            if any(v.endswith(bad_tool) for v in vals):
+                bad.append(("%s's file for %s (%s) lists `%s` in `%s` (unsafe for a read-only role)"
+                            % (plain, label, rel, bad_tool, field),
+                            "Run setup again (AgentKit/agentkit --yes --overwrite) to restore the read-only tool list."))
+            elif any(v.endswith(want_tool) for v in vals):
+                ok_any = True
+            else:
+                bad.append(("%s's file for %s (%s) does not list `%s` yet" % (plain, label, rel, want_tool),
+                            "Run setup again (AgentKit/agentkit --yes) or copy changes from %s.agentkit-new." % rel))
+        if ok_any:
+            takers.append(label)
+    what = ("Epic's read-only discovery tools only (call_tool stays denied)" if p.editor_link == "native"
+            else "AgentKitBridge's read-only tools")
+    if takers:
+        _check(checks, "read-only editor MCP", "info",
+               "--readonly-editor-mcp is on (%s): granted on %s" % (what, ", ".join(takers)))
+    else:
+        _check(checks, "read-only editor MCP", "warn",
+               "--readonly-editor-mcp is on (%s), but no enabled agent role file grants those tools yet" % what,
+               "Run setup again (AgentKit/agentkit --yes) or use Claude Code, Copilot, Gemini CLI, Devin or Kiro.")
+    for detail, hint in bad:
+        _check(checks, "read-only editor MCP", "warn", detail, hint)
 
 
 # Epic's own skills for Claude Code (the plugin "Unreal Engine Skills for Claude Code": skills unreal-mcp,
@@ -7453,7 +8039,63 @@ def _same_file(a, b):
         return False
 
 
-_STAMP_DIR_RX = _rx(r"^\d{8}-\d{6}(?:-\d+)?(?:-before-undo)?$")      # a snapshot folder `uak backup` made
+_STAMP_DIR_RX = _rx(r"^(\d{8}-\d{6})(?:-(\d+))?(?:-before-undo(?:-(\d+))?)?$")  # a snapshot folder `uak backup` made
+_LEGACY_BACKUP_DEST_RX = _rx(r"(?:^|/)agentkit/\.local/backups/([^/]+/.+)$", re.I)
+
+
+def _backup_entry_sort_key(e):
+    ts = e.get("ts")
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        num = float(ts)
+    else:
+        parsed = _parse_iso(e.get("t"))
+        num = float(parsed) if parsed is not None else 0.0
+    return (num, str(e.get("t", "")))
+
+
+def _resolve_backup_dest(project, entry):
+    """Resolve a snapshot file's path inside AgentKit/.local/backups/ (supports portable dest_rel and moved legacy entries).
+    Returns the resolved path strictly under backups_root(project), or None if tampered/external."""
+    if not isinstance(entry, dict):
+        return None
+    root = os.path.realpath(backups_root(project))
+    root_prefix = os.path.normcase(root) + os.sep
+
+    def _safe_under(rel_posix):
+        if not isinstance(rel_posix, str) or not rel_posix:
+            return None
+        norm = rel_posix.replace("\\", "/")
+        if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+            return None
+        parts = [seg for seg in norm.split("/") if seg]
+        if len(parts) < 2 or any(seg in (".", "..") for seg in parts):
+            return None
+        cand = os.path.join(root, *parts)
+        try:
+            real = os.path.realpath(cand)
+        except (TypeError, ValueError, OSError):
+            return None
+        if not os.path.normcase(real).startswith(root_prefix):
+            return None
+        return cand
+
+    if "dest_rel" in entry:
+        # Never fall back to absolute dest if dest_rel was explicitly present and tampered.
+        return _safe_under(entry.get("dest_rel"))
+    raw = str(entry.get("dest") or "")
+    if not raw:
+        return None
+    try:
+        real_raw = os.path.realpath(raw)
+        if os.path.normcase(real_raw).startswith(root_prefix):
+            return raw
+    except (TypeError, ValueError, OSError):
+        pass
+    m = _LEGACY_BACKUP_DEST_RX.search(raw.replace("\\", "/"))
+    if not m:
+        return None
+    cand = _safe_under(m.group(1))
+    return cand if (cand and os.path.isfile(cand)) else None
 
 
 def _snapshot_of(entry, rel, full):
@@ -7476,7 +8118,7 @@ def _file_sha256(path):
 def _snapshot_problem(project, snap):
     """Why a snapshot must not be put back, or "": its copy is not in the snapshot folder, or its bytes changed since
     `uak backup` took it (6.9: a snapshot an agent edited would otherwise go back over the file by a restore)."""
-    dest = str(snap.get("dest") or "")
+    dest = _resolve_backup_dest(project, snap)
     root = os.path.realpath(backups_root(project))
     if not dest or not os.path.normcase(os.path.realpath(dest)).startswith(os.path.normcase(root) + os.sep):
         return "its snapshot is not in AgentKit/.local/backups/ (the index line is not one `uak backup` wrote)"
@@ -7565,7 +8207,16 @@ def _backup_io_retry(fn, retries=4, delay=0.15):
             time.sleep(delay * (attempt + 1))
 
 
-def _backup_atomic_copy(src, dst):
+def _backup_posix_mode(path):
+    if IS_WINDOWS:
+        return None
+    try:
+        return stat.S_IMODE(os.stat(path).st_mode) & 0o777
+    except OSError:
+        return None
+
+
+def _backup_atomic_copy(src, dst, mode=None):
     """Copy `src` onto `dst` via a short temp file in dst's folder so a locked target is never half-written."""
     folder = os.path.dirname(dst) or "."
     _backup_io_retry(lambda: ensure_dir(folder))
@@ -7575,6 +8226,11 @@ def _backup_atomic_copy(src, dst):
         if os.path.exists(dst):
             try:
                 shutil.copymode(dst, tmp)
+            except OSError:
+                pass
+        elif not IS_WINDOWS and isinstance(mode, int) and not isinstance(mode, bool):
+            try:
+                os.chmod(tmp, (mode & 0o777) | stat.S_IRUSR | stat.S_IWUSR)
             except OSError:
                 pass
         _backup_io_retry(lambda: os.replace(tmp, dst))
@@ -7602,7 +8258,12 @@ def _read_backup_index(project):
             obj = json.loads(line)
         except ValueError:
             continue
-        if isinstance(obj, dict) and os.path.isfile(obj.get("dest", "")):
+        if not isinstance(obj, dict):
+            continue
+        resolved = _resolve_backup_dest(project, obj)
+        raw = str(obj.get("dest") or "")
+        # Retain forged external files too so _snapshot_problem() explicitly refuses them instead of skipping silently.
+        if (resolved and os.path.isfile(resolved)) or (raw and os.path.isfile(raw)):
             out.append(obj)
     return out
 
@@ -7617,22 +8278,43 @@ def _backups_keep(a=None):
     return BACKUPS_KEEP
 
 
-def _prune_backups(project, keep=BACKUPS_KEEP):
+def _stamp_order_key(root, name):
+    m = _STAMP_DIR_RX.match(name)
+    try:
+        mt = os.path.getmtime(os.path.join(root, name))
+    except OSError:
+        mt = 0.0
+    if not m:
+        return (mt, name, 0, 0, 0)
+    base, n1, n2 = m.group(1), m.group(2), m.group(3)
+    return (mt, base, int(n1 or 1), 1 if "-before-undo" in name else 0, int(n2 or 0))
+
+
+def _prune_backups(project, keep=BACKUPS_KEEP, keep_stamp=None):
     """Keep the newest `keep` snapshot folders, and every folder of the current task when it started in the last two
     weeks (`uak backup --restore --task` needs each file's first snapshot of the task, however many came after)."""
     root = backups_root(project)
     try:
-        stamps = sorted(d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d))) if os.path.isdir(root) else []
+        stamps = [d for d in os.listdir(root)
+                  if os.path.isdir(os.path.join(root, d)) and _STAMP_DIR_RX.match(d)] if os.path.isdir(root) else []
     except OSError:
         return
-    since = str(load_session(project).get("task_started") or "")
-    started = _parse_iso(since)
+    stamps.sort(key=lambda d: _stamp_order_key(root, d))
+    sess = load_session(project)
+    started_ts = sess.get("task_started_ts")
+    if not isinstance(started_ts, (int, float)) or isinstance(started_ts, bool):
+        started_ts = _parse_iso(str(sess.get("task_started") or ""))
     # a task older than two weeks (nobody ran `uak start` since) protects nothing: the folder must not grow forever
-    recent = started is not None and time.time() - started < 14 * 86400
-    task_floor = since[:19].replace("-", "").replace(":", "").replace("T", "-") if recent else ""
+    recent = started_ts is not None and time.time() - float(started_ts) < 14 * 86400
     for old in stamps[:-keep] if len(stamps) > keep else []:
-        if task_floor and old[:15] >= task_floor:
+        if keep_stamp and old == keep_stamp:
             continue
+        if recent:
+            try:
+                if _dir_max_mtime(os.path.join(root, old)) >= float(started_ts):
+                    continue
+            except OSError:
+                pass
         shutil.rmtree(os.path.join(root, old), ignore_errors=True)
 
 
@@ -7644,7 +8326,7 @@ def cmd_backup(ctx, a):
         if a.files:
             wanted = [_backup_rel(p, f) for f in a.files]
             entries = [e for e in entries if any(_snapshot_of(e, rel, full) for rel, full in wanted)]
-        entries.sort(key=lambda e: e.get("t", ""), reverse=True)
+        entries.sort(key=_backup_entry_sort_key, reverse=True)
         if a.json:
             OUT.result({"root": root, "snapshots": entries})
             return EXIT_OK
@@ -7660,12 +8342,15 @@ def cmd_backup(ctx, a):
     if not a.files:
         raise UakError("give the files to snapshot: uak backup <file> [<file>...]", EXIT_USAGE,
                        hint="Snapshot a checked-out file you or the human already changed before changing it again.")
-    stamp = _new_stamp(root)
-    done = []
+    resolved_files = []
     for f in a.files:
         rel, full = _backup_rel(p, f)
         if not os.path.isfile(full):
             raise UakError("not a file: %s" % f, EXIT_USAGE)
+        resolved_files.append((f, rel, full))
+    stamp = _new_stamp(root)
+    done = []
+    for f, rel, full in resolved_files:
         try:
             size = _backup_io_retry(lambda: os.path.getsize(full))
         except (OSError, IOError) as exc:
@@ -7676,6 +8361,7 @@ def cmd_backup(ctx, a):
                                 "permissions, then retry.")
         if size > BACKUP_WARN_MB * 1024 * 1024:
             OUT.warn("%s is %d MB; the snapshot takes as much disk" % (rel, size // (1024 * 1024)))
+        dest_rel = "%s/%s" % (stamp, rel)
         dest = os.path.join(root, stamp, *rel.split("/"))
         announce(["copy", full, dest])
         if not OUT.dry_run:
@@ -7685,10 +8371,18 @@ def cmd_backup(ctx, a):
                 # copyfile: a read-only (checked-in) source gives a writable copy
                 _backup_io_retry(lambda: shutil.copyfile(full, dest))
                 copied = True
+                fmode = _backup_posix_mode(full)
+                if fmode is not None:
+                    try:
+                        os.chmod(dest, (fmode & 0o777) | stat.S_IRUSR | stat.S_IWUSR)
+                    except OSError:
+                        pass
                 digest = _backup_io_retry(lambda: _file_sha256(dest))
-                line = json.dumps({"t": iso_now(), "ts": round(time.time(), 3), "stamp": stamp, "rel": rel,
-                                   "source": full, "dest": dest, "size": size, "sha256": digest},
-                                  sort_keys=True) + "\n"
+                rec = {"t": iso_now(), "ts": round(time.time(), 3), "stamp": stamp, "rel": rel,
+                       "source": full, "dest": dest, "dest_rel": dest_rel, "size": size, "sha256": digest}
+                if fmode is not None:
+                    rec["mode"] = fmode
+                line = json.dumps(rec, sort_keys=True) + "\n"
                 def _append_idx():
                     with open(_backup_index(p), "a", encoding="utf-8") as idx:
                         idx.write(line)
@@ -7707,7 +8401,7 @@ def cmd_backup(ctx, a):
         done.append({"file": rel, "snapshot": dest, "size": size})
     keep = _backups_keep(a)
     if not OUT.dry_run:
-        _prune_backups(p, keep)
+        _prune_backups(p, keep, keep_stamp=stamp)
     if a.json:
         OUT.result({"ok": True, "stamp": stamp, "snapshots": done, "keep": keep})
     else:
@@ -7765,7 +8459,7 @@ def _backup_restore_task(ctx, a, p):
     # a safety snapshot an earlier undo took is no state of this task (6.9: one taken in the second the task began
     # counted as the task's first snapshot of its file)
     for e in sorted((e for e in _read_backup_index_raw(p) if in_task(e) and e.get("note") != "before task undo"),
-                    key=lambda e: (e.get("t", ""), e.get("ts") or 0)):
+                    key=_backup_entry_sort_key):
         earliest.setdefault(e["rel"], e)
     outside_source = {rel: e["source"] for rel, e in earliest.items() if rel.startswith("_outside_/") and e.get("source")}
 
@@ -7807,7 +8501,9 @@ def _backup_restore_task(ctx, a, p):
                                  "--stamp %s" % (changed_at, snap.get("t"), way_back, _shell_quote(shown),
                                                  snap.get("stamp"))))
             continue
-        if not os.path.isfile(snap.get("dest", "")):
+        snap_dest = _resolve_backup_dest(p, snap)
+        raw_dest = str(snap.get("dest") or "")
+        if not (snap_dest and os.path.isfile(snap_dest)) and not (raw_dest and os.path.isfile(raw_dest)):
             name = _shell_quote(snap["source"] if rel.startswith("_outside_/") and snap.get("source") else rel)
             refused.append((rel, "its first snapshot of this task was pruned (--keep): pick a later one with "
                                  "`uak backup --list %s` and `--restore %s --stamp STAMP`, or use version control"
@@ -7833,12 +8529,12 @@ def _backup_restore_task(ctx, a, p):
         if readonly:
             refused.append((rel, "read-only, not opened in version control (Perforce: `p4 edit` it first)"))
             continue
-        plan.append((rel, full, snap))
+        plan.append((rel, full, snap, snap_dest))
     task_name = session.get("task_name") or ""
     if not a.json:
         OUT.text("Undoing task %s (started %s)%s." % ("'%s'" % task_name if task_name else "(no name)", since,
                                                       "; dry run, nothing changes" if OUT.dry_run else ""))
-        started = _parse_iso(since)
+        started = since_ts if isinstance(since_ts, (int, float)) and not isinstance(since_ts, bool) else _parse_iso(since)
         if not task_name or (started is not None and time.time() - started > 86400):
             OUT.text("Check that this is the task you mean: %s. A task begins with `uak start`."
                      % ("it has no name" if not task_name else "it began more than a day ago"))
@@ -7867,17 +8563,27 @@ def _backup_restore_task(ctx, a, p):
             n += 1
         safety_written = 0
         try:
-            for rel, full, _snap in plan:
+            for rel, full, _snap, _sdest in plan:
                 if not os.path.isfile(full):
                     continue
+                dest_rel = "%s/%s" % (safety, rel)
                 dest = os.path.join(root, safety, *rel.split("/"))
                 _backup_io_retry(lambda d=dest: ensure_dir(os.path.dirname(d)))
                 _backup_io_retry(lambda f_src=full, d=dest: shutil.copyfile(f_src, d))
+                fmode = _backup_posix_mode(full)
+                if fmode is not None:
+                    try:
+                        os.chmod(dest, (fmode & 0o777) | stat.S_IRUSR | stat.S_IWUSR)
+                    except OSError:
+                        pass
                 fsize = _backup_io_retry(lambda f_src=full: os.path.getsize(f_src))
                 digest = _backup_io_retry(lambda d=dest: _file_sha256(d))
-                line = json.dumps({"t": iso_now(), "ts": round(time.time(), 3), "stamp": safety, "rel": rel,
-                                   "source": full, "dest": dest, "size": fsize, "sha256": digest,
-                                   "note": "before task undo"}, sort_keys=True) + "\n"
+                rec = {"t": iso_now(), "ts": round(time.time(), 3), "stamp": safety, "rel": rel,
+                       "source": full, "dest": dest, "dest_rel": dest_rel, "size": fsize, "sha256": digest,
+                       "note": "before task undo"}
+                if fmode is not None:
+                    rec["mode"] = fmode
+                line = json.dumps(rec, sort_keys=True) + "\n"
                 def _append_safety(ln=line):
                     with open(_backup_index(p), "a", encoding="utf-8") as idx:
                         idx.write(ln)
@@ -7890,11 +8596,11 @@ def _backup_restore_task(ctx, a, p):
                            hint="Close any program holding the file open (such as Unreal Editor) or check folder "
                                 "permissions, then retry.")
     restored = []
-    for rel, full, snap in plan:
-        announce(["copy", snap["dest"], full])
+    for rel, full, snap, snap_dest in plan:
+        announce(["copy", snap_dest, full])
         if not OUT.dry_run:
             try:
-                _backup_atomic_copy(snap["dest"], full)
+                _backup_atomic_copy(snap_dest, full, mode=snap.get("mode"))
             except (OSError, IOError) as exc:
                 refused.append((rel, "could not be written (%s); the current version is in %s" % (exc, safety)))
                 continue
@@ -7903,7 +8609,7 @@ def _backup_restore_task(ctx, a, p):
                                    "tool": "backup --restore --task", "kind": "edit", "paths": [rel], "session": ""})
             except (OSError, IOError):
                 pass
-        restored.append({"file": rel, "from": snap["dest"], "stamp": snap.get("stamp")})
+        restored.append({"file": rel, "from": snap_dest, "stamp": snap.get("stamp")})
     data = {"ok": not refused, "task": task_name, "task_started": since, "restored": restored,
             "hooks": hooks_log_exists, "safety_snapshot": safety,
             "refused": [{"file": r, "why": w} for r, w in refused], "no_snapshot": no_snapshot,
@@ -7942,11 +8648,12 @@ def _backup_restore(ctx, a, p):
         if not cands:
             raise UakError("no snapshot of %s%s" % (rel, " at stamp %s" % a.stamp if a.stamp else ""), EXIT_USAGE,
                            hint="uak backup --list %s" % f)
-        snap = sorted(cands, key=lambda e: e.get("t", ""))[-1]
+        snap = sorted(cands, key=_backup_entry_sort_key)[-1]
         problem = _snapshot_problem(p, snap)
         if problem:
             raise UakError("cannot restore %s from snapshot %s: %s" % (rel, snap.get("stamp"), problem), EXIT_FAIL,
                            hint="uak backup --list %s shows the other snapshots of it" % f)
+        snap_dest = _resolve_backup_dest(p, snap)
         ext = os.path.splitext(full)[1].lower()
         if ext in BINARY_ASSET_EXTS and not a.force:
             st = editor_state(p)
@@ -7967,10 +8674,10 @@ def _backup_restore(ctx, a, p):
         if readonly:
             raise UakError("%s is read-only (not opened in version control); uak never clears the read-only bit"
                            % rel, EXIT_USAGE, hint="Open it first (Perforce: `p4 edit`), then restore.")
-        announce(["copy", snap["dest"], full])
+        announce(["copy", snap_dest, full])
         if not OUT.dry_run:
             try:
-                _backup_atomic_copy(snap["dest"], full)
+                _backup_atomic_copy(snap_dest, full, mode=snap.get("mode"))
             except (OSError, IOError) as exc:
                 raise UakError("cannot restore %s: %s" % (rel, exc), EXIT_ENV,
                                hint="Close any program holding the file open (such as Unreal Editor) or check folder "
@@ -7981,7 +8688,7 @@ def _backup_restore(ctx, a, p):
                                    "paths": [full.replace(os.sep, "/") if rel.startswith("_outside_/") else rel]})
             except (OSError, IOError):
                 pass
-        restored.append({"file": rel, "from": snap["dest"], "stamp": snap.get("stamp")})
+        restored.append({"file": rel, "from": snap_dest, "stamp": snap.get("stamp")})
     if a.json:
         OUT.result({"ok": True, "restored": restored})
     else:
@@ -8003,6 +8710,9 @@ def _backup_restore(ctx, a, p):
 # session state (AgentKit/.local/session.json) and the crash watch
 # ---------------------------------------------------------------------------
 SESSION_FILE_NAME = "session.json"
+SESSION_LOCK_FILE = "session.lock"
+HANDOFF_LOCK_FILE = "handoff.lock"
+PROBLEMS_LOCK_FILE = "problems.lock"
 # lines the engine writes when it dies (not ensures, and not a compiler's "fatal error C1083" that Live Coding copies
 # into the editor log)
 _FATAL_LOG_RX = _rx(r"=== Critical error: ===|\bFatal error: \[File:|Assertion failed: .*\[File:|"
@@ -8030,6 +8740,29 @@ def save_session(project, data):
         write_json_atomic(session_path(project), data)
     except (OSError, IOError) as exc:
         hooks_log(project, "session.json not writable: %s" % exc)
+
+
+def _update_session(project, mutator, timeout=10.0, best_effort=False):
+    """Atomic locked read-modify-write of AgentKit/.local/session.json (microsecond lock scope only).
+    `mutator(session)` mutates session in place and returns truthy to write (or False to skip write).
+    Returns the resulting session dict."""
+    if OUT.dry_run:
+        session = load_session(project)
+        mutator(session)
+        return session
+    lock_path = os.path.join(project.local_dir, SESSION_LOCK_FILE)
+    try:
+        with _LocalLock(lock_path, timeout=timeout, best_effort=best_effort):
+            session = load_session(project)
+            changed = mutator(session)
+            if changed:
+                save_session(project, session)
+            return session
+    except (OSError, IOError) as exc:
+        hooks_log(project, "session.lock not writable: %s" % exc)
+        session = load_session(project)
+        mutator(session)
+        return session
 
 
 def _parse_iso(text):
@@ -8155,11 +8888,17 @@ def _crash_baseline(session):
 def ensure_crash_baseline(project, session=None):
     """Store the crash baseline the first time anything checks (a day back), so the window stops sliding on hosts
     without hooks. Returns the session dict."""
-    session = load_session(project) if session is None else session
-    if "crash_baseline" not in session:
-        session["crash_baseline"] = time.time() - _CRASH_FRESH_SECONDS
-        save_session(project, session)
-    return session
+    if session is not None and "crash_baseline" in session:
+        return session
+    def _mut(s):
+        if "crash_baseline" in s:
+            return False
+        s["crash_baseline"] = time.time() - _CRASH_FRESH_SECONDS
+        return True
+    updated = _update_session(project, _mut)
+    if session is not None and "crash_baseline" not in session and "crash_baseline" in updated:
+        session["crash_baseline"] = updated["crash_baseline"]
+    return updated if session is None else session
 
 
 def new_crashes(project, session=None):
@@ -8203,21 +8942,26 @@ def shown_crashes(found):
 def mark_crashes_seen(project, found, session=None):
     """Remember what was announced: the baseline moves to the newest crash folder seen, the folder names stay in a
     short list, and the log's fatal line is remembered by its key. Each crash is announced once."""
-    session = load_session(project) if session is None else session
-    baseline = _crash_baseline(session)
-    seen = [k for k in (session.get("crashes_seen") or []) if isinstance(k, str)]
-    for item in found or []:
-        if item["kind"] == "crash":
-            baseline = max(baseline, float(item.get("mtime") or 0))
-            if item["key"] not in seen:
-                seen.append(item["key"])
-        else:
-            session["log_fatal_seen"] = item["key"]
-    if "crash_baseline" in session and not found:
-        return
-    session["crash_baseline"] = baseline
-    session["crashes_seen"] = seen[-_CRASH_SEEN_KEEP:]
-    save_session(project, session)
+    def _mut(s):
+        if "crash_baseline" in s and not found:
+            return False
+        baseline = _crash_baseline(s)
+        seen = [k for k in (s.get("crashes_seen") or []) if isinstance(k, str)]
+        for item in found or []:
+            if item["kind"] == "crash":
+                baseline = max(baseline, float(item.get("mtime") or 0))
+                if item["key"] not in seen:
+                    seen.append(item["key"])
+            else:
+                s["log_fatal_seen"] = item["key"]
+        s["crash_baseline"] = baseline
+        s["crashes_seen"] = seen[-_CRASH_SEEN_KEEP:]
+        return True
+    updated = _update_session(project, _mut)
+    if session is not None:
+        for k in ("crash_baseline", "crashes_seen", "log_fatal_seen"):
+            if k in updated:
+                session[k] = updated[k]
 
 
 def crash_lines(found):
@@ -12326,7 +13070,8 @@ KIT_LOCAL_FILES = ("touched.jsonl", "hooks.log", "hooks.log.1", "machine.json", 
                     # 9.9-10.46: subagent role attribution & state, unreadable-patch bounce counter, rules-diff marker,
                     # last-test pass record (`uak test --last`), and shell-to-session attribution map
                     "subagent-names.jsonl", "subagents.json", "subagents.lock", "patch-bounces.json",
-                    "rules-diff.json", "last-test.json", "shell-sessions.json")
+                    "rules-diff.json", "last-test.json", "shell-sessions.json",
+                    "session.lock", "handoff.lock", "problems.lock")
 # 6.8: the program's compiled form, kept by AgentKit/tools/uak.py (uak_start.py) as uak-code-<python>.bin: whoever
 # writes it decides what every hook does, like python.txt
 KIT_CODE_PREFIX = "uak-code-"
@@ -12401,35 +13146,54 @@ def _rule_json(path):
 
 def hook_rule_states(project):
     """({rule id: on}, [problems]) from the switch FILES. Off only when a readable file says so ("on": false);
-    anything else (no file, a file that is not JSON, no "on") leaves the rule on. What counts for the hook is
-    effective_rules (the files and the accepted copy together)."""
+    anything else (no file, a file that is not JSON, no "on", or ambiguous case-variant files) leaves the rule on.
+    What counts for the hook is effective_rules (the files and the accepted copy together)."""
     states, problems = {}, []
     folder = hook_rules_dir(project)
+    by_rule = {}
+    listed = False
+    try:
+        for name in sorted(os.listdir(folder)):
+            if name.lower().endswith(".json"):
+                by_rule.setdefault(name[:-5].lower(), []).append(name)
+        listed = True
+    except (OSError, IOError):
+        pass
     for rule in HOOK_RULE_IDS:
         states[rule] = True
-        full = os.path.join(folder, rule + ".json")
-        if not os.path.isfile(full):
+        matches = by_rule.get(rule) or []
+        if len(matches) > 1:
+            problems.append("AgentKit/custom/%s has more than one file for %s (%s): the rule stays on" % (
+                HOOK_RULES_DIR, rule, ", ".join(matches)))
+            continue
+        if len(matches) == 1:
+            full = os.path.join(folder, matches[0])
+            shown = matches[0]
+        elif not listed:
+            full = os.path.join(folder, rule + ".json")
+            shown = rule + ".json"
+            if not os.path.isfile(full):
+                continue
+        else:
             continue
         try:
             doc = _rule_json(full)
         except (OSError, IOError, ValueError) as exc:
-            problems.append("AgentKit/custom/%s/%s.json cannot be read (%s): the rule stays on" % (
-                HOOK_RULES_DIR, rule, str(exc)[:80]))
+            problems.append("AgentKit/custom/%s/%s cannot be read (%s): the rule stays on" % (
+                HOOK_RULES_DIR, shown, str(exc)[:80]))
             continue
         value = doc.get("on") if isinstance(doc, dict) else None
         if value is False or (isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0) or \
                 (isinstance(value, str) and value.strip().lower() in _OFF_WORDS):
             states[rule] = False
         elif value is not True and not (isinstance(value, str) and value.strip().lower() in ("on", "yes", "true")):
-            problems.append('AgentKit/custom/%s/%s.json has no "on": true or "on": false: the rule stays on' % (
-                HOOK_RULES_DIR, rule))
-    try:
-        for name in sorted(os.listdir(folder)):
-            if name.lower().endswith(".json") and name[:-5].lower() not in HOOK_RULE_IDS:
+            problems.append('AgentKit/custom/%s/%s has no "on": true or "on": false: the rule stays on' % (
+                HOOK_RULES_DIR, shown))
+    for key in sorted(by_rule):
+        if key not in HOOK_RULE_IDS:
+            for name in by_rule[key]:
                 problems.append("AgentKit/custom/%s/%s is not a rule this AgentKit knows: it does nothing" % (
                     HOOK_RULES_DIR, name))
-    except (OSError, IOError):
-        pass
     return states, problems
 
 
@@ -13500,23 +14264,51 @@ class HookPolicy(object):
             self._editor_ports = ports
         return self._editor_servers
 
+    def _resolve_editor_mcp(self, call):
+        """Resolve (server, real_tool, source) for an MCP call reaching the Unreal editor.
+        Handles single-underscore hosts (gemini/antigravity) where server names containing '_' (for example 'ue_get' ->
+        'mcp_ue_get_update_all') were split at the first '_' by mcp_tool_parts(). Matches BOTH project editor_servers
+        and user_editor_servers sorted longest-prefix-first and slices real_tool from original-case call.tool so
+        CamelCase is preserved for _TOOL_WORDS_RX. source is 'editor', 'project', 'name', 'user', or ''."""
+        if call.kind == "editor":
+            return (call.mcp_server or EDITOR_SERVER, call.editor_tool or call.mcp_tool or call.tool, "editor")
+        if not call.mcp_server:
+            return ("", "", "")
+        proj_srvs = self.editor_servers(call.cwd)
+        user_srvs = self.user_editor_servers(call)
+        raw_tool = str(call.tool or "")
+        low_tool = raw_tool.lower()
+        if call.format in ("gemini", "antigravity") and low_tool.startswith("mcp_"):
+            raw_rest = raw_tool[4:]
+            low_rest = raw_rest.lower()
+            cands = []
+            for src, srvs in (("project", proj_srvs), ("user", user_srvs)):
+                for srv in srvs:
+                    cands.append((srv, srv, src))
+                    alt = srv.replace("-", "_")
+                    if alt != srv:
+                        cands.append((alt, srv, src))
+            for known_prefix in ("unreal-mcp-proxy", "unreal_mcp_proxy", "unreal-mcp", "unreal_mcp"):
+                cands.append((known_prefix, known_prefix, "name"))
+            order = {"project": 0, "user": 1, "name": 2}
+            cands.sort(key=lambda item: (-len(item[0]), order[item[2]], item[0]))
+            for prefix, srv, src in cands:
+                if prefix and low_rest.startswith(prefix + "_") and len(raw_rest) > len(prefix) + 1:
+                    return (srv, raw_rest[len(prefix) + 1:], src)
+        key = _server_key(call.mcp_server)
+        tool = call.mcp_tool or call.editor_tool or call.tool
+        if key in proj_srvs:
+            return (call.mcp_server, tool, "project")
+        if editor_server_name(call.mcp_server):
+            return (call.mcp_server, tool, "name")
+        if key in user_srvs:
+            return (call.mcp_server, tool, "user")
+        return ("", "", "")
+
     def is_editor_call(self, call):
         """True when the call goes to the Unreal editor's MCP server, whatever the server is named."""
-        if call.kind == "editor":
-            return True
-        if not call.mcp_server:
-            return False
-        servers = self.editor_servers(call.cwd)
-        if editor_server_name(call.mcp_server) or _server_key(call.mcp_server) in servers:
-            return True
-        # 10.46: eager Antigravity/Gemini MCP tools (`mcp_<server>_<tool>`) where `<server>` contains `_`
-        low_tool = str(call.tool or "").lower()
-        if call.format in ("gemini", "antigravity") and low_tool.startswith("mcp_"):
-            rest = low_tool[len("mcp_"):]
-            for srv in servers:
-                if rest.startswith(srv + "_") or rest.startswith(srv.replace("-", "_") + "_"):
-                    return True
-        return False
+        _srv, _tool, src = self._resolve_editor_mcp(call)
+        return src in ("editor", "project", "name")
 
     def user_editor_servers(self, call):
         """{server name as hosts spell it: why} of the MCP servers that Claude Code's or Antigravity's global user
@@ -13568,16 +14360,8 @@ class HookPolicy(object):
         or Antigravity's global config points the server at the editor (user_editor_servers)."""
         if not call.mcp_server:
             return False
-        user_srvs = self.user_editor_servers(call)
-        if editor_like_call(call) or _server_key(call.mcp_server) in user_srvs:
-            return True
-        low_tool = str(call.tool or "").lower()
-        if call.format in ("gemini", "antigravity") and low_tool.startswith("mcp_"):
-            rest = low_tool[len("mcp_"):]
-            for srv in user_srvs:
-                if rest.startswith(srv + "_") or rest.startswith(srv.replace("-", "_") + "_"):
-                    return True
-        return False
+        _srv, _tool, src = self._resolve_editor_mcp(call)
+        return src == "user" or editor_like_call(call)
 
     def own_data_dirs(self, call):
         """The folders under the home folder where the calling agent keeps its own work files, which it writes with
@@ -14334,8 +15118,10 @@ class HookPolicy(object):
         Director runs itself: compile, tests, screenshots), "write" (it changes the project or the editor), "code-write"
         (a script or console command whose text names a change) or "unknown" (the hook cannot tell). label names the
         tool as the reason shows it."""
-        tool = call.mcp_tool or call.editor_tool or call.tool
-        label = "%s (MCP server %s)" % (tool, call.mcp_server) if call.mcp_server else tool
+        srv, real_tool, _src = self._resolve_editor_mcp(call)
+        tool = real_tool or call.mcp_tool or call.editor_tool or call.tool
+        srv_name = srv or call.mcp_server
+        label = "%s (MCP server %s)" % (tool, srv_name) if srv_name else tool
         if tool in READONLY_EDITOR_TOOLS or tool in EDITOR_META_READ_TOOLS:
             return "read", label
         if tool in EDITOR_GATE_TOOLS:
@@ -14618,17 +15404,29 @@ class HookPolicy(object):
             return "deny", "%s: it never changes files.%s" % (who, tail)
         if known or self.maybe_editor_call(call):
             # a server that only looks like the editor's (maybe_editor_call) is denied the same way; one of the
-            # bridge's read-only tool names on such a server is asked about below, like any unknown server
-            tool = call.mcp_tool or call.editor_tool
+            # bridge's read-only tool names (or opt-in native discovery tool) on such a server is asked about below,
+            # like any unknown server
+            srv, real_tool, _src = self._resolve_editor_mcp(call)
+            tool = real_tool or call.mcp_tool or call.editor_tool
+            srv_name = srv or call.mcp_server or EDITOR_SERVER
+            meta_on = self.p.editor_link == "native" and bool(cfg_get(self.p.config, "readonly_editor_mcp"))
             if tool in READONLY_EDITOR_TOOLS and known and not call.subagent_readonly:
                 return "allow", ""
-            if tool not in READONLY_EDITOR_TOOLS or call.subagent_readonly:
+            if meta_on and tool in EDITOR_META_READ_TOOLS and known and not call.subagent_readonly:
+                return "allow", ""
+            if (tool not in READONLY_EDITOR_TOOLS and not (meta_on and tool in EDITOR_META_READ_TOOLS)) or \
+                    call.subagent_readonly:
                 # the bridge's read-only tools are named only where the bridge is this project's editor link
-                may = ("of the editor link it may call only AgentKitBridge's read-only tools (%s)"
-                       % ", ".join(READONLY_EDITOR_TOOLS)) if self.p.editor_link == "bridge" else \
-                    "it has no editor tools in this project"
+                if self.p.editor_link == "bridge":
+                    may = ("of the editor link it may call only AgentKitBridge's read-only tools (%s)"
+                           % ", ".join(READONLY_EDITOR_TOOLS))
+                elif meta_on:
+                    may = ("of the editor link it may call only Epic's read-only discovery tools (%s); call_tool is "
+                           "denied" % ", ".join(EDITOR_META_READ_TOOLS))
+                else:
+                    may = "it has no editor tools in this project"
                 return "deny", ("%s: %s; %s of the MCP server %s can change the editor or the project.%s"
-                                % (who, may, tool or call.tool, call.mcp_server or EDITOR_SERVER, tail))
+                                % (who, may, tool or call.tool, srv_name, tail))
         if call.mcp_server:
             # 6.1: a server the owner allowed for the read-only roles at setup, while its entry is not the editor's
             granted = self.readonly_mcp_grant(call, role)
@@ -15927,8 +16725,22 @@ def start_folder_note(project, cwd):
     here = os.path.realpath(cwd)
     if os.path.normcase(here) == os.path.normcase(ws):
         return ""
-    return ("This session was started in %s, not in %s, the folder AgentKit was set up for: paths in AGENTS.md and "
-            "the rules are written from %s." % (here, ws, ws))
+    proj_real = os.path.realpath(project.dir)
+    ws_nc = os.path.normcase(ws).rstrip(os.sep)
+    proj_nc = os.path.normcase(proj_real).rstrip(os.sep)
+    here_nc = os.path.normcase(here).rstrip(os.sep)
+    inside_ws = here_nc == ws_nc or here_nc.startswith(ws_nc + os.sep)
+    inside_proj = here_nc == proj_nc or here_nc.startswith(proj_nc + os.sep)
+    extra = ""
+    if not inside_ws and not inside_proj:
+        eng = project.engine_root_hint()
+        if eng and os.path.isdir(eng):
+            eng_nc = os.path.normcase(os.path.realpath(eng)).rstrip(os.sep)
+            if here_nc == eng_nc or here_nc.startswith(eng_nc + os.sep):
+                extra = (" (inside the Unreal Engine folder; e.g. launched from the editor or Unreal Assistant "
+                         "panel - run project commands from %s)" % ws)
+    return ("This session was started in %s, not in %s, the folder AgentKit was set up for%s: paths in AGENTS.md "
+            "and the rules are written from %s." % (here, ws, extra, ws))
 
 
 def _session_context(project, session=None, crashes=None, cwd=None):
@@ -18650,11 +19462,48 @@ def _read_report_input(a):
     return text.replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
-def report_facts(ctx, project):
+def report_facts(ctx, project, as_json=False):
     """`uak report --facts`: what the report is built from, in one place: the task (name, start, changelist), its
     time and runs, the files the hooks logged in it, and the version-control command to compare with."""
     session = load_session(project)
     name = session.get("task_name") or ""
+    vcs = cfg_get(project.config, "vcs") or ""
+    vcs_hint = {
+        "perforce": "`p4 opened` (files opened in Perforce)", "plastic": "`cm status` (files checked out in Plastic)",
+        "git": "`git status --short` (files modified or staged in git)"}.get(
+        vcs, "no version control: compare file timestamps")
+    if as_json:
+        since = session.get("task_started")
+        entries = read_touched(project)
+        if since:
+            entries = [e for e in entries if str(e.get("t", "")) >= since]
+        lost = touched_dropped(entries)
+        entries = [e for e in entries if e.get("event") != "trimmed"]
+        summary = touched_summary(project, entries, since=since)
+        summary["dropped_lines"] = lost
+        files = {}
+        commands, blocked = [], []
+        for e in entries:
+            if e.get("event") == "pre-tool":
+                blocked.append(e)
+            elif str(e.get("event", "")).startswith("subagent"):
+                continue
+            elif e.get("kind") == "vcs":
+                commands.append(e)
+            else:
+                for rel in e.get("paths") or []:
+                    info = files.setdefault(rel, {"path": rel, "count": 0, "who": [], "tools": [],
+                                                  "first": e.get("t"), "last": e.get("t")})
+                    info["count"] += 1
+                    info["last"] = e.get("t")
+                    for key, value in (("who", e.get("who")), ("tools", e.get("tool"))):
+                        if value and value not in info[key]:
+                            info[key].append(value)
+        OUT.result({"ok": True, "task_name": name or None, "task_started": since,
+                    "task_cl": session.get("task_cl"), "summary": summary,
+                    "files": sorted(files.values(), key=lambda x: x["path"]),
+                    "vcs_commands": commands, "blocked": blocked, "vcs": vcs or None, "vcs_compare": vcs_hint})
+        return EXIT_OK
     OUT.text("Task: %s (started %s)" % (name or "no name: `uak start \"<task name>\"` names it",
                                         session.get("task_started") or "unknown"))
     if session.get("task_cl"):
@@ -18665,12 +19514,8 @@ def report_facts(ctx, project):
     OUT.text("")
     OUT.text("Files the hooks logged in this task (agents without hooks are not in it):")
     cmd_touched(ctx, argparse.Namespace(**dict(vars(args), summary=False)))
-    vcs = cfg_get(project.config, "vcs") or ""
     OUT.text("")
-    OUT.text("Compare with version control: %s" % {
-        "perforce": "`p4 opened` (files opened in Perforce)", "plastic": "`cm status` (files checked out in Plastic)",
-        "git": "`git status --short` (files modified or staged in git)"}.get(
-        vcs, "no version control: compare file timestamps"))
+    OUT.text("Compare with version control: %s" % vcs_hint)
     return EXIT_OK
 
 
@@ -18680,13 +19525,20 @@ def cmd_report(ctx, a):
     built from; `--show` prints the last one."""
     p = ctx.project()
     if a.facts:
-        return report_facts(ctx, p)
+        return report_facts(ctx, p, as_json=bool(a.json))
     if a.show:
         doc = load_json_or(os.path.join(p.local_dir, PLANNED_REPORT_FILE_NAME if a.plan else REPORT_FILE_NAME), None)
         if not isinstance(doc, dict) or not isinstance(doc.get("body"), str):
-            OUT.text("No %s attached yet." % ("planned report" if a.plan else "report"))
+            if a.json:
+                OUT.result({"ok": True, "plan": bool(a.plan), "present": False, "body": None})
+            else:
+                OUT.text("No %s attached yet." % ("planned report" if a.plan else "report"))
             return EXIT_OK
-        OUT.text(doc["body"])
+        if a.json:
+            OUT.result({"ok": True, "plan": bool(a.plan), "present": True, "body": doc["body"],
+                        "time": doc.get("time"), "session": doc.get("session")})
+        else:
+            OUT.text(doc["body"])
         return EXIT_OK
     body = _read_report_input(a)
     what = "planned report" if a.plan else "report"
@@ -18699,9 +19551,16 @@ def cmd_report(ctx, a):
         raise UakError("this is not a %s: its first line is the \"Task: ...\" line of the `report` skill's template; "
                        "nothing was attached" % what, EXIT_USAGE)
     if OUT.dry_run:
-        OUT.text("would attach the %s (%d lines) to the task in the overlay window" % (what, body.count("\n") + 1))
+        if a.json:
+            OUT.result({"ok": True, "dry_run": True, "plan": bool(a.plan), "lines": body.count("\n") + 1})
+        else:
+            OUT.text("would attach the %s (%d lines) to the task in the overlay window" % (what, body.count("\n") + 1))
         return EXIT_OK
     attach_report(p, body, planned=a.plan, session=os.environ.get(SESSION_ENV, ""))
+    if a.json:
+        OUT.result({"ok": True, "plan": bool(a.plan), "attached": True, "lines": body.count("\n") + 1,
+                    "overlay_on": bool(overlay_on(p))})
+        return EXIT_OK
     OUT.text("The %s is attached to the task in the overlay window. Do not repeat it in the chat." % what)
     if not overlay_on(p):
         OUT.text("(The overlay is switched off in this project: `uak report --show%s` prints it.)" % (
@@ -19280,7 +20139,14 @@ def activity_text(project, count=12):
             continue
         lbl = str(e.get("label") or "").strip()
         who = lbl if lbl else (role_plain(e.get("who"))[4:].capitalize() if e.get("who") else "Director")
-        when = time.strftime("%H:%M:%S", time.localtime(float(e.get("ts") or 0)))
+        try:
+            raw_ts = float(e.get("ts") or 0)
+            if not math.isfinite(raw_ts) or raw_ts < 0 or raw_ts > 4102444800.0:
+                when = "--:--:--"
+            else:
+                when = time.strftime("%H:%M:%S", time.localtime(raw_ts))
+        except (TypeError, ValueError, OSError, OverflowError):
+            when = "--:--:--"
         if e["kind"] == "say":
             text = "%s%s" % (e.get("what", ""), ("  (why: %s)" % e["why"]) if e.get("why") else "")
         elif e["kind"] == "result":
@@ -19342,27 +20208,33 @@ def cmd_overlay(ctx, a):
         return EXIT_OK
     if a.reset:
         # the window is somewhere it cannot be seen or reached (a screen that is gone): back to its first place
+        running = overlay_running(p)
         if not OUT.dry_run:
             ensure_dir(p.local_dir)
-            if overlay_running(p):
+            if running:
                 _write_small(os.path.join(p.local_dir, "overlay.stop"), "reset\n")
             else:
                 doc = load_json_or(os.path.join(p.local_dir, "overlay.json"), None)
                 if isinstance(doc, dict) and doc.pop("geometry", None) is not None:
                     write_json_atomic(os.path.join(p.local_dir, "overlay.json"), doc)
         OUT.info("The overlay window moves back to the lower right corner of your main screen%s."
-                 % ("" if overlay_running(p) else " the next time it opens"))
+                 % ("" if running else " the next time it opens"))
+        if a.json:
+            OUT.result({"ok": True, "action": "reset", "running": running, "dry_run": OUT.dry_run})
         return EXIT_OK
     if a.delete_task is not None:
         return _overlay_delete_task(p, a)
     if a.history or a.clear_history is not None:
         return _overlay_history(p, a)
     if a.stop:
+        running = overlay_running(p)
         if not OUT.dry_run:
             ensure_dir(p.local_dir)
             _write_small(os.path.join(p.local_dir, "overlay.stop"), "stop\n")
-        OUT.info("The overlay window closes within a second." if overlay_running(p) else
+        OUT.info("The overlay window closes within a second." if running else
                  "No overlay window of this project is open.")
+        if a.json:
+            OUT.result({"ok": True, "action": "stop", "was_running": running, "dry_run": OUT.dry_run})
         return EXIT_OK
     if a.text:
         lines = activity_text(p, a.lines)
@@ -19392,18 +20264,26 @@ def cmd_overlay(ctx, a):
         if a.demo:
             OUT.info("The overlay window of this project is open already (close it with `uak overlay --stop`, then "
                      "start the demo).")
+            if a.json:
+                OUT.result({"ok": True, "action": "already_running", "demo": True, "dry_run": OUT.dry_run})
             return EXIT_OK
         # 7.1: the window may be minimized, or behind other windows: it watches for this file and comes back
         if OUT.dry_run:
             OUT.info("The overlay window of this project is open already. Would ask it to come to the front.")
+            if a.json:
+                OUT.result({"ok": True, "action": "show", "already_running": True, "dry_run": True})
             return EXIT_OK
         ensure_dir(p.local_dir)
         _write_small(os.path.join(p.local_dir, "overlay.show"), "show\n")
         OUT.info("The overlay window of this project is open already. It comes to the front within a second, also "
                  "when it was minimized.")
+        if a.json:
+            OUT.result({"ok": True, "action": "show", "already_running": True, "dry_run": False})
         return EXIT_OK
     if OUT.dry_run:
         OUT.info("Would start the overlay window.")
+        if a.json:
+            OUT.result({"ok": True, "action": "start", "demo": bool(a.demo), "dry_run": True})
         return EXIT_OK
     started, why = overlay_launch(p, fresh=True, extra=["--demo"] if a.demo else [])
     if not started:
@@ -19412,10 +20292,14 @@ def cmd_overlay(ctx, a):
     if why == "app":
         OUT.info("The UE AgentKit app shows this project's overlay as a tab (it opens if it was not open). "
                  "`uak overlay --stop` closes the tab.")
+        if a.json:
+            OUT.result({"ok": True, "action": "start", "host": "app", "demo": bool(a.demo)})
         return EXIT_OK
     OUT.info("Overlay window started%s. Drag it anywhere, resize it at its lower right corner, double-click for the "
              "small view, right-click for the menu. The \"-\" button in its top bar minimizes it (`uak overlay` "
              "brings it back). `uak overlay --stop` closes it." % (" (demo)" if a.demo else ""))
+    if a.json:
+        OUT.result({"ok": True, "action": "start", "host": "standalone", "demo": bool(a.demo)})
     return EXIT_OK
 
 
@@ -19438,17 +20322,24 @@ def _overlay_delete_task(p, a):
         raise UakError("%s is still running: it can be deleted once it has ended." % what, EXIT_USAGE)
     if OUT.dry_run:
         OUT.info("Would delete %s (%d lines)." % (what, would["lines"]))
+        if a.json:
+            OUT.result(dict(would, ok=True, dry_run=True, deleted=False))
         return EXIT_OK
     if not would["lines"]:
         OUT.info("Nothing to delete: no lines of %s." % what)
+        if a.json:
+            OUT.result(dict(would, ok=True, deleted=False))
         return EXIT_OK
     if not a.yes:
         if not sys.stdin or not sys.stdin.isatty():
             raise UakError("deleting %s needs a yes: add --yes." % what, EXIT_USAGE)
-        sys.stdout.write("Delete %s? It cannot be brought back. Type yes: " % what)
-        sys.stdout.flush()
+        prompt_out = sys.stderr if a.json else sys.stdout
+        prompt_out.write("Delete %s? It cannot be brought back. Type yes: " % what)
+        prompt_out.flush()
         if sys.stdin.readline().strip().lower() not in ("y", "yes"):
             OUT.info("Nothing deleted.")
+            if a.json:
+                OUT.result({"ok": True, "deleted": False, "cancelled": True})
             return EXIT_OK
     done = delete_task(p, a.delete_task or "", t0, t1)
     clear_changes(p, None, session=a.delete_task or "", span=(t0, t1))      # 9.8: that task's kept changes too
@@ -19494,14 +20385,19 @@ def _overlay_history(p, a):
     if OUT.dry_run or not (would["files"] or would["trimmed"] or would["bytes"]):
         note = "Would delete %s: %d file%s, %s." if OUT.dry_run else "Nothing to delete (%s): %d file%s, %s."
         OUT.info(note % (what, would["files"], "" if would["files"] == 1 else "s", _size_words(would["bytes"])))
+        if a.json:
+            OUT.result(dict(would, ok=True, dry_run=OUT.dry_run, deleted=False))
         return EXIT_OK
     if not a.yes:
         if not sys.stdin or not sys.stdin.isatty():
             raise UakError("deleting %s (%s) needs a yes: add --yes." % (what, _size_words(would["bytes"])), EXIT_USAGE)
-        sys.stdout.write("Delete %s (%s)? It cannot be brought back. Type yes: " % (what, _size_words(would["bytes"])))
-        sys.stdout.flush()
+        prompt_out = sys.stderr if a.json else sys.stdout
+        prompt_out.write("Delete %s (%s)? It cannot be brought back. Type yes: " % (what, _size_words(would["bytes"])))
+        prompt_out.flush()
         if sys.stdin.readline().strip().lower() not in ("y", "yes"):
             OUT.info("Nothing deleted.")
+            if a.json:
+                OUT.result({"ok": True, "deleted": False, "cancelled": True})
             return EXIT_OK
     done = clear_history(p, cutoff)
     done["bytes"] += clear_changes(p, cutoff)       # 9.8: the kept changes of those tasks go with them
@@ -19553,54 +20449,12 @@ _SUBAGENT_CONV_RX = _rx(r'\\?"(?:conversationId|conversation_id)\\?"\s*:\s*\\?"(
 _SUBAGENT_PLAIN_CONV_RX = _rx(r'\b(?:conversationId|conversation_id|conversation\s+ID)\s*[:=]\s*["\']?([A-Za-z0-9_./:-]{4,240})["\']?')
 
 
-class _SubagentsLock(object):
+class _SubagentsLock(_LocalLock):
     """Cross-platform file lock around AgentKit/.local/subagents.json (best effort; never raises or deadlocks)."""
 
     def __init__(self, project, timeout=1.5):
-        self.path = os.path.join(project.local_dir, SUBAGENTS_LOCK_FILE)
-        self.timeout = timeout
-        self.fp = None
-
-    def __enter__(self):
-        try:
-            ensure_dir(os.path.dirname(self.path))
-            self.fp = open(self.path, "a+")
-            deadline = time.time() + self.timeout
-            while True:
-                try:
-                    if IS_WINDOWS:
-                        import msvcrt
-                        self.fp.seek(0)
-                        msvcrt.locking(self.fp.fileno(), msvcrt.LK_NBLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(self.fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    return self
-                except (OSError, IOError):
-                    if time.time() >= deadline:
-                        return self
-                    time.sleep(0.025)
-        except (OSError, IOError):
-            self.fp = None
-            return self
-
-    def __exit__(self, _et, _ev, _tb):
-        if self.fp is not None:
-            try:
-                if IS_WINDOWS:
-                    import msvcrt
-                    self.fp.seek(0)
-                    msvcrt.locking(self.fp.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(self.fp.fileno(), fcntl.LOCK_UN)
-            except (OSError, IOError):
-                pass
-            try:
-                self.fp.close()
-            except (OSError, IOError):
-                pass
-            self.fp = None
+        super(_SubagentsLock, self).__init__(os.path.join(project.local_dir, SUBAGENTS_LOCK_FILE),
+                                             timeout=timeout, best_effort=True)
 
 
 def _subagents_empty():
@@ -20100,10 +20954,12 @@ def _post_tool_subagents(project, call):
             return bool(created or promoted), (created, promoted)
         created, promoted = _update_subagents(project, _mut)
         if created:
-            session = load_session(project)
-            if not session.get("task_started"):
-                _start_task_clock(session)
-                save_session(project, session)
+            def _ensure_clock(s):
+                if s.get("task_started"):
+                    return False
+                _start_task_clock(s)
+                return True
+            _update_session(project, _ensure_clock, timeout=1.5, best_effort=True)
         for prom in promoted:
             _emit_sub_event(project, "sub-start", prom, call.agent, call.session)
         for rec, need_log in created:
@@ -20608,16 +21464,20 @@ def cmd_hook(ctx, a):
                                         "agent": call.agent, "session": call.session})
             # crashes stay new (here, in `uak info` and in `uak doctor`) until `uak logs --crash` shows them
             now = iso_now()
-            session["started"] = now
-            session["start_cwd"] = call.cwd or ""       # `uak doctor` shows where the hooks last saw a session start
-            seen = session.get("hooks_seen") if isinstance(session.get("hooks_seen"), dict) else {}
-            seen[str(call.agent)] = {"t": now, "cwd": call.cwd or ""}     # per agent: the proof its hooks run here
-            session["hooks_seen"] = seen
-            if not session.get("task_started"):
-                _start_task_clock(session)
-            session.setdefault("crash_baseline", time.time() - _CRASH_FRESH_SECONDS)
-            session["host"] = call.agent
-            save_session(p, session)
+
+            def _session_start_mut(s):
+                s["started"] = now
+                s["start_cwd"] = call.cwd or ""       # `uak doctor` shows where the hooks last saw a session start
+                seen = s.get("hooks_seen") if isinstance(s.get("hooks_seen"), dict) else {}
+                seen[str(call.agent)] = {"t": now, "cwd": call.cwd or ""}     # per agent: the proof its hooks run here
+                s["hooks_seen"] = seen
+                if not s.get("task_started"):
+                    _start_task_clock(s)
+                s.setdefault("crash_baseline", time.time() - _CRASH_FRESH_SECONDS)
+                s["host"] = call.agent
+                return True
+
+            _update_session(p, _session_start_mut, timeout=1.5, best_effort=True)
             if overlay_on(p):           # 6.3: the overlay window comes with every session
                 try:
                     m = app_auto_open_mode()
@@ -20694,10 +21554,12 @@ def cmd_hook(ctx, a):
                 if call.format in EMPTY_JSON_FORMATS:
                     print("{}")
                 return EXIT_OK
-            session = load_session(p)
-            if not session.get("task_started"):
-                _start_task_clock(session)
-                save_session(p, session)
+            def _sub_clock(s):
+                if s.get("task_started"):
+                    return False
+                _start_task_clock(s)
+                return True
+            _update_session(p, _sub_clock, timeout=1.5, best_effort=True)
             append_touched(p, {"t": iso_now(), "event": event, "agent": call.agent, "who": call.who,
                                "session": call.session})
             if overlay_on(p):
@@ -20846,21 +21708,29 @@ def cmd_touched(ctx, a):
     if a.clear:
         if os.path.isfile(path) and not OUT.dry_run:
             os.remove(path)
-        session = load_session(p)
-        _start_task_clock(session)
-        session.pop("task_cl", None)
-        session.pop("task_name", None)
-        save_session(p, session)
+        def _reset_task(s):
+            _start_task_clock(s)
+            s.pop("task_cl", None)
+            s.pop("task_name", None)
+            return True
+        session = _update_session(p, _reset_task)
         OUT.info("touched-files log cleared (%s); task timer restarted at %s" % (path, session["task_started"]))
+        if a.json:
+            OUT.result({"ok": True, "action": "clear", "log": path, "task_started": session.get("task_started"),
+                        "dry_run": OUT.dry_run})
         return EXIT_OK
     if a.new_task:
-        session = load_session(p)
-        _start_task_clock(session)
-        session.pop("task_cl", None)
-        session.pop("task_name", None)
-        save_session(p, session)
+        def _new_task(s):
+            _start_task_clock(s)
+            s.pop("task_cl", None)
+            s.pop("task_name", None)
+            return True
+        session = _update_session(p, _new_task)
         OUT.info("new task started at %s (the log is kept; `uak touched` now lists only this task, --all every task)"
                  % session["task_started"])
+        if a.json:
+            OUT.result({"ok": True, "action": "new_task", "log": path, "task_started": session.get("task_started"),
+                        "dry_run": OUT.dry_run})
         return EXIT_OK
     since = a.since
     if not since and not a.all:          # the current task by default (`--new-task` marks where it starts)
@@ -21039,9 +21909,8 @@ def create_task_changelist(project, description):
     if rc != 0 or not m:
         raise UakError("p4 change -i failed: %s%s"
                        % ((err.strip() or out.strip())[:300], _p4_workspace_context(project, template)), EXIT_ENV)
-    session = load_session(project)
-    session["task_cl"] = {"number": m.group(1), "description": description.strip(), "created": iso_now()}
-    save_session(project, session)
+    cl_rec = {"number": m.group(1), "description": description.strip(), "created": iso_now()}
+    _update_session(project, lambda s: (s.__setitem__("task_cl", cl_rec), True)[1])
     return m.group(1)
 
 
@@ -21165,8 +22034,12 @@ def cmd_cl(ctx, a):
         if status in ("submitted", "unknown"):
             OUT.warn("the task changelist %s is %s; it is no longer used" % (
                 current["number"], "submitted" if status == "submitted" else "gone (deleted or never existed)"))
-            session.pop("task_cl", None)
-            save_session(p, session)
+            def _drop_cl(s, num=current["number"]):
+                if isinstance(s.get("task_cl"), dict) and s["task_cl"].get("number") == num:
+                    s.pop("task_cl", None)
+                    return True
+                return False
+            _update_session(p, _drop_cl)
             current = None
     local = project_vcs_files(p) == "local"
     if a.reopen:
@@ -21182,6 +22055,8 @@ def cmd_cl(ctx, a):
         cmd = ["reopen", "-c", current["number"]] + files
         announce(["p4"] + cmd)
         if OUT.dry_run:
+            if a.json:
+                OUT.result({"ok": True, "dry_run": True, "changelist": current["number"], "files": files})
             return EXIT_OK
         rc, out, err = _p4(p, cmd)
         if a.json:
@@ -21192,6 +22067,8 @@ def cmd_cl(ctx, a):
     if description and (a.new or not current):
         if OUT.dry_run:
             announce(["p4", "change", "-i", "(description: %s)" % description])
+            if a.json:
+                OUT.result({"ok": True, "dry_run": True, "description": description, "created": False})
             return EXIT_OK
         number = create_task_changelist(p, description)
         if a.json:
@@ -21337,30 +22214,32 @@ def _handoff_markdown(d, source):
 
 def write_handoff(project, source, fast=False):
     """(Re)write AgentKit/.local/handoff.md from the session state and the touched-files log. Returns the data."""
-    d = handoff_data(project, fast=fast)
     if OUT.dry_run:
-        return d
+        return handoff_data(project, fast=fast)
     ensure_dir(project.local_dir)
     path = handoff_path(project)
-    tmp = "%s.tmp%d" % (path, os.getpid())
-    retries = 4 if fast else 20
-    try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(_handoff_markdown(d, source))
-        for attempt in range(retries):      # Windows: another process may hold the note open for a moment
-            try:
-                os.replace(tmp, path)
-                break
-            except OSError:
-                if attempt == retries - 1:
-                    raise
-                time.sleep(0.05)
-    finally:
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+    lock_path = os.path.join(project.local_dir, HANDOFF_LOCK_FILE)
+    with _LocalLock(lock_path, timeout=(0.3 if fast else 2.0), best_effort=True):
+        d = handoff_data(project, fast=fast)
+        tmp = "%s.tmp%d.%s" % (path, os.getpid(), uuid.uuid4().hex[:8])
+        retries = 4 if fast else 20
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(_handoff_markdown(d, source))
+            for attempt in range(retries):      # Windows: another process may hold the note open for a moment
+                try:
+                    os.replace(tmp, path)
+                    break
+                except OSError:
+                    if attempt == retries - 1:
+                        raise
+                    time.sleep(0.05)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
     return d
 
 
@@ -21379,26 +22258,34 @@ def handoff_line(project, session):
 
 def cmd_handoff(ctx, a):
     p = ctx.project()
-    session = load_session(p)
-    items = _open_items(session)
-    changed = False
-    if a.clear_open:
-        items, changed = [], True
-    for n in a.done or []:
-        if n < 1 or n > len(items):
-            raise UakError("there is no open item %d (there are %d)" % (n, len(items)), EXIT_USAGE)
-    if a.done:
-        items = [it for i, it in enumerate(items, 1) if i not in set(a.done)]
-        changed = True
+    open_text = None
     if a.open:
-        text = " ".join(a.open.split())
-        if not text:
+        open_text = " ".join(a.open.split())
+        if not open_text:
             raise UakError("--open needs the text of the item", EXIT_USAGE)
-        items.append({"t": iso_now(), "text": text[:500]})
-        changed = True
-    if changed and not OUT.dry_run:
-        session["open_items"] = items
-        save_session(p, session)
+    mutating = bool(a.clear_open or a.done or a.open)
+    if mutating:
+        result_items = []
+
+        def _mut_open(s):
+            cur = _open_items(s)
+            if a.clear_open:
+                cur = []
+            for n in a.done or []:
+                if n < 1 or n > len(cur):
+                    raise UakError("there is no open item %d (there are %d)" % (n, len(cur)), EXIT_USAGE)
+            if a.done:
+                cur = [it for i, it in enumerate(cur, 1) if i not in set(a.done)]
+            if open_text is not None:
+                cur.append({"t": iso_now(), "text": open_text[:500]})
+            s["open_items"] = cur
+            result_items[:] = cur
+            return True
+
+        _update_session(p, _mut_open)
+        items = result_items
+    else:
+        items = _open_items(load_session(p))
     try:
         d = write_handoff(p, "uak handoff")
     except (OSError, IOError) as exc:
@@ -21421,24 +22308,35 @@ def cmd_start(ctx, a):
     name = " ".join(a.name).strip()
     if not name:
         raise UakError('give the task a short name: uak start "fix weapon damage"', EXIT_USAGE)
-    session = load_session(p)
-    previous = handoff_line(p, session)
-    earlier = session.get("previous_task_cls") if isinstance(session.get("previous_task_cls"), list) else []
-    previous_cls = []
-    for c in [session.get("task_cl"), session.get("previous_task_cl")] + earlier:
-        if isinstance(c, dict) and c.get("number") and c["number"] not in [x["number"] for x in previous_cls]:
-            previous_cls.append(c)
+    previous_holder = [""]
+    prev_cls_holder = [[]]
+
+    def _start_mut(s):
+        previous_holder[0] = handoff_line(p, s)
+        earlier = s.get("previous_task_cls") if isinstance(s.get("previous_task_cls"), list) else []
+        prev_cls = []
+        for c in [s.get("task_cl"), s.get("previous_task_cl")] + earlier:
+            if isinstance(c, dict) and c.get("number") and c["number"] not in [x["number"] for x in prev_cls]:
+                prev_cls.append(c)
+        prev_cls_holder[0] = prev_cls
+        if OUT.dry_run:
+            return False
+        _start_task_clock(s)
+        s["task_name"] = name
+        s.pop("task_cl", None)
+        # kept until a start that reaches Perforce has looked at it (an expired login or --no-cl must not leak it)
+        s.pop("previous_task_cl", None)
+        if prev_cls:
+            s["previous_task_cls"] = prev_cls[:20]
+        return True
+
+    session = _update_session(p, _start_mut)
+    previous = previous_holder[0]
+    previous_cls = prev_cls_holder[0]
     if not OUT.dry_run:
-        _start_task_clock(session)
-        session["task_name"] = name
         if overlay_on(p):
             append_activity(p, {"kind": "start", "what": _plain(name, 160)})
-        session.pop("task_cl", None)
-        # kept until a start that reaches Perforce has looked at it (an expired login or --no-cl must not leak it)
-        session.pop("previous_task_cl", None)
-        if previous_cls:
-            session["previous_task_cls"] = previous_cls[:20]
-        save_session(p, session)
+        _prune_local_scratch(p)
     data = {"task": name, "started": session.get("task_started") if not OUT.dry_run else None,
             "vcs": project_vcs_kind(p)}
     out = ["Task: %s (%s)" % (name, "not started: dry run" if OUT.dry_run else "started %s" % session["task_started"])]
@@ -21461,13 +22359,14 @@ def cmd_start(ctx, a):
                     out.append(line)
                 if not known:
                     unresolved.append(cl)       # p4 could not tell: look again at the next start
-            session = load_session(p)
-            session.pop("previous_task_cl", None)
-            if unresolved:
-                session["previous_task_cls"] = unresolved
-            else:
-                session.pop("previous_task_cls", None)
-            save_session(p, session)
+            def _save_prev_cls(s):
+                s.pop("previous_task_cl", None)
+                if unresolved:
+                    s["previous_task_cls"] = unresolved
+                else:
+                    s.pop("previous_task_cls", None)
+                return True
+            _update_session(p, _save_prev_cls)
         if state == "ok" and a.no_cl and not OUT.dry_run:
             out.append("Perforce login valid; no task changelist (--no-cl).")
         elif state == "ok" and not OUT.dry_run:
@@ -24742,7 +25641,7 @@ def _redactor(project):
     return redact
 
 
-def _report_markdown(project, ctx, probe=None):
+def _report_markdown(project, ctx, probe=None, checks=None, checks_err=None):
     redact = _redactor(project)
     state = _report_state(project)
     seen = set(state.get("groups") or [])
@@ -24793,11 +25692,16 @@ def _report_markdown(project, ctx, probe=None):
     if not new_groups:
         lines.append("None.")
     lines += ["", "## Health (uak doctor)"]
-    try:
-        checks = doctor_checks(ctx)
+    if checks_err is not None:
+        lines.append("- doctor could not run: %s" % redact(checks_err))
+    elif checks is not None:
         lines += ["- %s: %s" % (c["name"], c["status"]) for c in checks]
-    except Exception as exc:  # noqa: BLE001 - the report must still be written
-        lines.append("- doctor could not run: %s" % redact(type(exc).__name__))
+    else:
+        try:
+            checks = doctor_checks(ctx)
+            lines += ["- %s: %s" % (c["name"], c["status"]) for c in checks]
+        except Exception as exc:  # noqa: BLE001 - the report must still be written
+            lines.append("- doctor could not run: %s" % redact(type(exc).__name__))
     rec = load_session(project).get("graph_selftest")
     lines += ["", "## Graph plugin self-test",
               ("- %s at %s (kit %s, %s mode)%s" % ("passed" if rec.get("ok") else "FAILED", rec.get("time"),
@@ -25219,6 +26123,7 @@ def cmd_problems(ctx, a):
         raise UakError("--kind and --text go with --add TITLE: nothing was filed and no file was written",
                        EXIT_USAGE, hint='uak problems --add "short title" --kind missed-link --text "what happened, why"')
     p = ctx.project()
+    lock_path = os.path.join(p.local_dir, PROBLEMS_LOCK_FILE)
     if a.add is not None:
         title = " ".join(str(a.add).split())
         text = (a.text or "").strip()
@@ -25227,39 +26132,63 @@ def cmd_problems(ctx, a):
                            hint='uak problems --add "short title" --kind missed-link --text "what happened, why"')
         if a.kind not in REPORT_KINDS:
             raise UakError("--kind must be one of %s" % ", ".join(REPORT_KINDS), EXIT_USAGE)
-        # above every number in the file and every number already reported, even after the file was emptied
-        number = max([n for n, _t, _x in _feedback_items(p)] + [int(_report_state(p).get("last_item") or 0)]) + 1
         path = os.path.join(p.local_dir, FEEDBACK_FILE)
-        if not OUT.dry_run:
-            ensure_dir(p.local_dir)
-            with open(path, "a", encoding="utf-8") as f:
-                f.write("### %d. %s\n- Kind: %s\n- Added: %s (kit %s)\n\n%s\n\n" % (
-                    number, title, a.kind, iso_now(), UAK_VERSION, _no_headings(text[:4000])))
-        OUT.text("Filed item %d for the next kit problems file: %s" % (number, title))
+        if OUT.dry_run:
+            number = max([n for n, _t, _x in _feedback_items(p)] + [int(_report_state(p).get("last_item") or 0)]) + 1
+        else:
+            with _LocalLock(lock_path, timeout=10.0):
+                # above every number in the file and every number already reported, even after the file was emptied
+                number = max([n for n, _t, _x in _feedback_items(p)] +
+                             [int(_report_state(p).get("last_item") or 0)]) + 1
+                ensure_dir(p.local_dir)
+                with open(path, "a", encoding="utf-8") as f:
+                    f.write("### %d. %s\n- Kind: %s\n- Added: %s (kit %s)\n\n%s\n\n" % (
+                        number, title, a.kind, iso_now(), UAK_VERSION, _no_headings(text[:4000])))
+        if a.json:
+            OUT.result({"ok": True, "added": True, "dry_run": OUT.dry_run, "number": number,
+                        "title": title, "kind": a.kind, "file": path})
+        else:
+            OUT.text("Filed item %d for the next kit problems file: %s" % (number, title))
         return EXIT_OK
+    # Run slow probe and doctor checks OUTSIDE problems.lock (also avoids nesting problems.lock -> session.lock).
     probe = None if a.show else report_scan_probe(p)
-    text, items, groups = _report_markdown(p, ctx, probe)
+    checks, checks_err = None, None
+    try:
+        checks = doctor_checks(ctx)
+    except Exception as exc:  # noqa: BLE001 - the report must still be written
+        checks_err = type(exc).__name__
     if a.show or OUT.dry_run:
-        OUT.text(text.rstrip())
+        text, items, groups = _report_markdown(p, ctx, probe, checks=checks, checks_err=checks_err)
+        if a.json:
+            OUT.result({"ok": True, "written": False, "dry_run": OUT.dry_run, "show": bool(a.show),
+                        "items": len(items), "error_groups": len(groups), "markdown": text.rstrip()})
+        else:
+            OUT.text(text.rstrip())
         return EXIT_OK
-    out_dir = os.path.join(p.local_dir, "problems")
-    ensure_dir(out_dir)
-    base = os.path.join(out_dir, "kit-problems-%s" % time.strftime("%Y%m%d"))
-    path, n = base + ".md", 2
-    while os.path.exists(path):
-        path = "%s-%d.md" % (base, n)
-        n += 1
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(text)
-    state = _report_state(p)
-    state["groups"] = sorted(set(state.get("groups") or []) | set(groups))
-    state["last_item"] = max([int(state.get("last_item") or 0)] + [it[0] for it in items])
-    state["stamp"] = iso_now()
-    write_json_atomic(os.path.join(p.local_dir, REPORT_STATE_FILE), state)
+    with _LocalLock(lock_path, timeout=10.0):
+        text, items, groups = _report_markdown(p, ctx, probe, checks=checks, checks_err=checks_err)
+        out_dir = os.path.join(p.local_dir, "problems")
+        ensure_dir(out_dir)
+        base = os.path.join(out_dir, "kit-problems-%s" % time.strftime("%Y%m%d"))
+        path, n = base + ".md", 2
+        while os.path.exists(path):
+            path = "%s-%d.md" % (base, n)
+            n += 1
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        state = _report_state(p)
+        state["groups"] = sorted(set(state.get("groups") or []) | set(groups))
+        state["last_item"] = max([int(state.get("last_item") or 0)] + [it[0] for it in items])
+        state["stamp"] = iso_now()
+        write_json_atomic(os.path.join(p.local_dir, REPORT_STATE_FILE), state)
+        left = unreported_counts(p)[0]
+    if a.json:
+        OUT.result({"ok": True, "written": True, "file": path, "items": len(items),
+                    "error_groups": len(groups), "remaining_error_groups": left})
+        return EXIT_OK
     OUT.text("Kit problems written: %s" % path)
     OUT.text("Read the items at the top, then give the file to the kit maintainer (the session that updates "
              "AgentKit). It holds %d new item(s) and %d new error group(s)." % (len(items), len(groups)))
-    left = unreported_counts(p)[0]
     if left:
         OUT.text("%d more error group(s) did not fit: run `uak problems` again after you pass this one on." % left)
     return EXIT_OK
@@ -25279,6 +26208,8 @@ def cmd_pystub(ctx, a):
     path = os.path.join(p.dir, *PYSTUB_REL)
     if OUT.dry_run:
         OUT.info("(dry run: would search %s)" % path)
+        if a.json:
+            OUT.result({"ok": True, "dry_run": True, "file": path, "pattern": a.pattern})
         return EXIT_OK
     if not os.path.isfile(path):
         raise UakError("no Python stub file at %s" % path, EXIT_ENV,
@@ -25339,16 +26270,47 @@ class _OnceAction(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
-def build_parser():
+def _argv_wants_json(argv):
+    """True when `argv` requests --json output for a non-hook command (and not -h/--help/--version)."""
+    args = list(argv or ())
+    if any(tok in ("-h", "--help", "--version") for tok in args):
+        return False
+    if "--json" not in args:
+        return False
+    sub = None
+    for tok in args:
+        if tok == "--":
+            break
+        if not tok.startswith("-"):
+            sub = tok
+            break
+    return sub != "hook"
+
+
+class _UakParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        self._json_errors = bool(kwargs.pop("json_errors", False))
+        argparse.ArgumentParser.__init__(self, *args, **kwargs)
+
+    def error(self, message):
+        if self._json_errors:
+            sys.stderr.write("%s: error: %s\n" % (self.prog, message))
+            print(json.dumps({"ok": False, "error": message, "exit_code": EXIT_USAGE}, indent=2, sort_keys=True))
+            self.exit(EXIT_USAGE)
+        argparse.ArgumentParser.error(self, message)
+
+
+def build_parser(json_errors=False):
     # allow_abbrev=False: `--rest --tas` must not mean `--restore --task`, which the hooks' ask rules would miss
-    ap = argparse.ArgumentParser(prog="uak", description="UE AgentKit: build, test and run this Unreal project.",
-                                 allow_abbrev=False)
+    ap = _UakParser(prog="uak", description="UE AgentKit: build, test and run this Unreal project.",
+                    allow_abbrev=False, json_errors=json_errors)
     ap.add_argument("--version", action="version", version="uak %s" % UAK_VERSION)
     _common(ap, False)
-    sp = ap.add_subparsers(dest="command", metavar="COMMAND")
+    sp = ap.add_subparsers(dest="command", metavar="COMMAND", parser_class=_UakParser)
 
     def add(name, func, help_text):
-        p = sp.add_parser(name, help=help_text, description=help_text, allow_abbrev=False)
+        p = sp.add_parser(name, help=help_text, description=help_text, allow_abbrev=False,
+                          json_errors=json_errors and name != "hook")
         _common(p, True)
         p.set_defaults(func=func)
         return p
@@ -25624,12 +26586,15 @@ def main(argv=None):
     _setup_streams()
     if argv and argv[0] == "_job":
         return job_runner(argv[1] if len(argv) > 1 else "")
-    parser = build_parser()
+    parser = build_parser(json_errors=_argv_wants_json(argv))
     args = parser.parse_args(argv)
     OUT.dry_run = bool(getattr(args, "dry_run", False)) or os.environ.get("UAK_DRY_RUN", "") not in ("", "0")
     OUT.json_mode = bool(getattr(args, "json", False)) or getattr(args, "command", None) == "mcp-proxy"
     if not getattr(args, "command", None):
-        parser.print_help()
+        if getattr(args, "json", False):
+            OUT.result({"ok": False, "error": "no command given", "exit_code": EXIT_USAGE})
+        else:
+            parser.print_help()
         return EXIT_USAGE
     ctx = Context(args)
     try:

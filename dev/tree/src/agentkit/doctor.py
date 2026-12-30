@@ -161,6 +161,27 @@ def check_editor(facts, report, timeout=2.0):
         report.warn("editor MCP server not reachable at %s (fine if the editor is closed; start it with `uak editor`)" % url)
 
 
+def check_readonly_editor_mcp(facts, enabled, report):
+    """Report opt-in --readonly-editor-mcp status (silent when off)."""
+    if not facts.get("readonly_editor_mcp"):
+        return
+    if not facts.get("editor_link"):
+        report.warn("read-only editor MCP (--readonly-editor-mcp) is on, but this project has no editor link")
+        return
+    from agentkit import adapters
+    link = (facts.get("editor") or {}).get("link") or "none"
+    takers = [a.name for a in enabled.values()
+              if isinstance((a.get("agents") or {}).get("readonly_editor"), dict)
+              and (a.get("agents") or {})["readonly_editor"].get("field")]
+    what = ("Epic's read-only discovery tools only (call_tool stays denied)" if link == "native"
+            else "AgentKitBridge's read-only tools")
+    if takers:
+        report.ok("read-only editor MCP (--readonly-editor-mcp): %s granted to %s" % (what, ", ".join(takers)))
+    else:
+        report.warn("read-only editor MCP (--readonly-editor-mcp) is on, but none of the enabled agents support "
+                    "per-tool read-only editor MCP allowlists (Claude Code, Copilot, Gemini CLI, Devin, Kiro do)")
+
+
 def _toml_unquote_path(raw):
     if len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
         return raw[1:-1]
@@ -402,6 +423,7 @@ def run(det, facts, enabled, roster, workspace, entries, console, vcs=None, link
     check_skills(roster, report)
     check_vcs(det, vcs, report)
     check_editor(facts, report)
+    check_readonly_editor_mcp(facts, enabled, report)
     for text in link_notes:
         if text in fine_notes:
             report.ok(text)
