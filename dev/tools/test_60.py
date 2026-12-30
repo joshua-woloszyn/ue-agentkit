@@ -1530,7 +1530,9 @@ def t_start_folder():
           bool(game_set.get("permissions", {}).get("deny")) and
           sorted(game_set.get("hooks", {})) == sorted(root_set.get("hooks", {})) and
           [m for m, _h in uak_handlers(game_set, "PreToolUse")] == [m for m, _h in uak_handlers(root_set, "PreToolUse")]
-          and pre_line(game_set) == 'sh "${CLAUDE_PROJECT_DIR}/AgentKit/tools/uak" hook pre-tool --agent claude' and
+          and pre_line(game_set).startswith('d="${CLAUDE_PROJECT_DIR}";') and
+          'sh "$d/AgentKit/tools/uak" hook pre-tool --agent claude' in pre_line(game_set) and
+          "MyGame/AgentKit" not in pre_line(game_set) and
           game_set.get("permissions", {}).get("allow") == root_set.get("permissions", {}).get("allow"),   # F-67
           json.dumps(game_set)[:1200])
     payload = call("Edit", game, cwd=game, file_path=os.path.join(game, "Content", "BP_Door.uasset"))
@@ -1561,7 +1563,8 @@ def t_start_folder():
     check("P-1 Gemini CLI (it reads .gemini/settings.json only in the start folder): the .uproject folder gets its "
           "own hooks and context file names, with the launcher path as that folder sees it",
           sorted(gem_game.get("hooks", {})) == sorted(gem_root.get("hooks", {})) and
-          "${GEMINI_PROJECT_DIR}/AgentKit/tools/uak\\\" hook pre-tool" in gline and "MyGame/AgentKit" not in gline and
+          "${GEMINI_PROJECT_DIR}" in gline and 'sh \\"$d/AgentKit/tools/uak\\" hook pre-tool' in gline and
+          "MyGame/AgentKit" not in gline and
           gem_game.get("context") == gem_root.get("context") and "mcpServers" not in gem_game, gline[:600])
     by, raw = doctor(game, env)
     got = by.get("hooks folder", [])
@@ -1618,8 +1621,9 @@ def t_start_folder():
     proj, _env = project("native")
     sset = claude_settings(proj)
     line = [l for l in read(os.path.join(proj, "CLAUDE.md")).splitlines() if "only sure to load" in l]
-    check("P-1 a project at the workspace root: the shared hook line is as before, CLAUDE.md has the line (no copy "
-          "to name)", pre_line(sset) == 'sh "${CLAUDE_PROJECT_DIR}/AgentKit/tools/uak" hook pre-tool --agent claude'
+    check("P-1 a project at the workspace root: the shared hook line walks up from ${CLAUDE_PROJECT_DIR}, CLAUDE.md "
+          "has the line (no copy to name)", pre_line(sset).startswith('d="${CLAUDE_PROJECT_DIR}";') and
+          'sh "$d/AgentKit/tools/uak" hook pre-tool --agent claude' in pre_line(sset)
           and len(line) == 1 and "(or in" not in line[0] and "the hooks are off" in line[0], (pre_line(sset), line))
     by, raw = doctor(proj)
     got = by.get("hooks folder", [])
@@ -2307,15 +2311,19 @@ def t_antigravity_hooks():
                                                 {".agents/hooks.json"}, note_facts(vcs_files="shared"), "git")
         notes_local, _m = generate.hooks_notes([("antigravity", spec["name"], ".agents/hooks.json")],
                                                {".agents/hooks.json"}, note_facts(), "git")
-    want = ["if exist ..\\AgentKit\\tools\\uak.cmd (..\\AgentKit\\tools\\uak.cmd hook %s --agent antigravity) else "
-            "(AgentKit\\tools\\uak.cmd hook %s --agent antigravity)" % (e, e)
-            for e in ("pre-tool", "post-tool", "session-start", "stop")]
-    check("G-1 Windows, this computer's own file (no version control or local files): a cmd.exe line that tries the "
-          "launcher one folder up and in the folder itself, with no double quote (agy before 1.5.8 skipped a "
-          "Windows hook command that had one)", local == want and not any('"' in c for c in local), local)
-    check("G-1 Windows, a launcher path with a space: the paths are quoted (that needs agy 1.5.8 or newer)",
-          len(spaced) == 4 and all('if exist "..\\My Game\\AgentKit\\tools\\uak.cmd" ("..\\My Game\\' in c and
-                                   'else ("My Game\\AgentKit\\tools\\uak.cmd" hook' in c for c in spaced), spaced)
+    want = [
+        " ".join(["%s %sAgentKit\\tools\\uak.cmd (%sAgentKit\\tools\\uak.cmd hook %s --agent antigravity)"
+                  % ("if exist" if i == 0 else "else if exist", "..\\" * i, "..\\" * i, e) for i in range(8)] +
+                 ["else (echo {})"])
+        for e in ("pre-tool", "post-tool", "session-start", "stop")]
+    check("G-1 Windows, this computer's own file (no version control or local files): a cmd.exe line that walks up "
+          "8 levels with else (echo {}), with no double quote (agy before 1.5.8 skipped a Windows hook command that "
+          "had one)", local == want and not any('"' in c for c in local), local)
+    check("G-1 Windows, a launcher path with a space: the paths are quoted across all 8 levels (needs agy 1.5.8+)",
+          len(spaced) == 4 and all(
+              c.startswith('if exist "My Game\\AgentKit\\tools\\uak.cmd" ("My Game\\AgentKit\\tools\\uak.cmd" hook ')
+              and 'else if exist "..\\..\\..\\..\\..\\..\\..\\My Game\\AgentKit\\tools\\uak.cmd" (' in c and
+              c.endswith("else (echo {})") for c in spaced), spaced)
     check("G-1 Windows, shared files: the `sh` line stays (one file serves every teammate's system), and setup "
           "warns that Antigravity has NO hooks on this computer", len(shared) == 4 and all(
               c.startswith('d="$PWD"') for c in shared) and any(
@@ -3061,11 +3069,13 @@ def t_gemini_windows():
         notes_shared, _m = generate.hooks_notes([("gemini", "Gemini CLI", ".gemini/settings.json")],
                                                 {".gemini/settings.json"}, note_facts(vcs_files="shared"), "git")
     pre = [c for c in own if " pre-tool " in c]
-    want = "& '%s' -X utf8 \"$env:GEMINI_PROJECT_DIR/AgentKit/tools/uak.py\" hook pre-tool --agent gemini" \
-        % sys.executable.replace("'", "''")
-    check("G-4 Windows, own file: Python started directly with the call operator, the launcher's folder from the "
-          "real environment variable inside double quotes (5.8: an `sh` line, which PowerShell cannot run)",
-          len(own) == 4 and pre == [want] and not any(re.search(r"(^|\s)sh\s", c) for c in own), own)
+    prefix = "& '%s' -X utf8 -c '" % sys.executable.replace("'", "''")
+    suffix = ' "$env:GEMINI_PROJECT_DIR/AgentKit/tools/uak.py" hook pre-tool --agent gemini'
+    check("G-4 Windows, own file: Python started directly with the call operator and single-quoted walk-up helper, "
+          "the launcher's folder from the real environment variable inside double quotes (5.8: an `sh` line, which "
+          "PowerShell cannot run)",
+          len(own) == 4 and len(pre) == 1 and pre[0].startswith(prefix) and pre[0].endswith(suffix) and
+          "GEMINI_PROJECT_DIR" in pre[0] and not any(re.search(r"(^|\s)sh\s", c) for c in own), own)
     check("G-4 no line holds the text $GEMINI_PROJECT_DIR, which Gemini would replace with a quoted path glued to "
           "the rest", not any(re.search(r"\$GEMINI_PROJECT_DIR", c) for c in own), own)
     check("G-4 with local files the same PowerShell line is written; a Python path with a quote and a space stays "
@@ -3108,7 +3118,8 @@ def t_gemini_windows():
     check("G-4 (the reader refuses a line without the call operator, which PowerShell would only print)", refused)
     # ---- shared files: the sh line stays, with an honest warning
     check("G-4 Windows, shared files: the `sh` line stays (one settings file serves every teammate's system)",
-          len(shared) == 4 and all(c.startswith('sh "${GEMINI_PROJECT_DIR}/') for c in shared), shared[:1])
+          len(shared) == 4 and all(c.startswith('d="${GEMINI_PROJECT_DIR}";') and 'sh "$d/' in c for c in shared),
+          shared[:1])
     check("G-4 Windows, shared files: setup warns that Gemini CLI has NO hooks on this computer, and how to get "
           "them (5.8: \"Tool hooks installed for Gemini CLI\" and nothing else)", any(
               n.startswith("Warning: Gemini CLI on Windows runs hook lines in PowerShell") and "NO hooks here" in n and
@@ -3962,7 +3973,9 @@ def all_hook_lines(ws, proj):
                             ("claude", ".claude/settings.local.json", "hooks"),
                             ("cursor", ".cursor/hooks.json", "hooks"), ("gemini", ".gemini/settings.json", "hooks"),
                             ("copilot", ".github/hooks/uak-agentkit.json", "hooks"),
-                            ("antigravity", ".agents/hooks.json", "ue-agentkit")):
+                            ("antigravity", ".agents/hooks.json", "ue-agentkit"),
+                            ("factory", ".factory/hooks.json", "hooks"),
+                            ("qwen", ".qwen/settings.json", "hooks")):
         for start in (ws, proj) if os.path.normpath(ws) != os.path.normpath(proj) else (ws,):
             try:
                 doc = json.loads(read(os.path.join(start, *rel.split("/")), "{}") or "{}")
@@ -3978,7 +3991,7 @@ def as_host(agent, command, start, ws, payload):
     Claude Code: `sh -c`, CLAUDE_PROJECT_DIR = the start folder. Cursor: `sh -c`, CURSOR_PROJECT_DIR = the workspace.
     Gemini CLI: `bash -c`, after it replaced the text $GEMINI_PROJECT_DIR by the shell-quoted start folder, with the
     real variable set too (hookRunner.ts). Copilot: the `bash` line, in the repository root. Antigravity: `sh -c` in
-    the folder of hooks.json."""
+    the folder of hooks.json. Factory/Qwen: `sh -c` with FACTORY_PROJECT_DIR/QWEN_PROJECT_DIR = start."""
     import shlex
     env = dict(os.environ)
     shell, cwd = ["sh", "-c"], start
@@ -3995,6 +4008,10 @@ def as_host(agent, command, start, ws, payload):
         shell, cwd = ["bash", "-c"], ws
     elif agent == "antigravity":
         cwd = os.path.join(ws, ".agents")
+    elif agent == "factory":
+        env["FACTORY_PROJECT_DIR"] = start
+    elif agent == "qwen":
+        env["QWEN_PROJECT_DIR"] = start
     p = subprocess.run(shell + [command], cwd=cwd, input=json.dumps(payload).encode("utf-8"),
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, env=env)
     return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
@@ -4011,6 +4028,10 @@ def deny_payload(agent, proj, ws):
         return {"session_id": "g59", "cwd": proj, "tool_name": "write_file", "tool_input": {"file_path": asset}}
     if agent == "copilot":
         return {"sessionId": "c59", "cwd": ws, "toolName": "create", "toolArgs": {"path": asset, "content": "x"}}
+    if agent == "factory":
+        return {"session_id": "f59", "cwd": proj, "tool_name": "Write", "tool_input": {"file_path": asset}}
+    if agent == "qwen":
+        return {"session_id": "q59", "cwd": proj, "tool_name": "write_file", "tool_input": {"file_path": asset}}
     return agy("write_to_file", proj, TargetFile=asset)
 
 
@@ -4047,8 +4068,8 @@ def run_all_lines(ws, proj):
 def t_hook_lines_odd_folders():
     """F-01 with F-11 [4], F-47 [2]: with the game in a subfolder of the folder agents are opened in, every hook line
     setup writes still runs when that subfolder's name has a space, a $, a backquote, a double quote, a backslash or
-    a single quote: for each of the five agents with hooks, every event, and the copy of the settings in the
-    project folder. Each line is really run, the way its agent runs it."""
+    a single quote: for each of the seven agents with hooks (including factory and qwen), every event, and the copies
+    of the settings in the project folder. Each line is really run, the way its agent runs it."""
     for n, name in enumerate(ODD_FOLDERS):
         root = os.path.join(WORK, "hq%d" % n)
         ws = os.path.join(root, "ws")
@@ -4059,8 +4080,8 @@ def t_hook_lines_odd_folders():
         git_init(ws)
         env = dict(os.environ)
         env.pop("P4CONFIG", None)
-        rc, out = setup(proj, env, ["--yes", "--agents", "claude,cursor,gemini,copilot,antigravity", "--vcs-files",
-                                    "shared", "--editor-link", "native", "--allow-editor-config"])
+        rc, out = setup(proj, env, ["--yes", "--agents", "claude,cursor,gemini,copilot,antigravity,factory,qwen",
+                                    "--vcs-files", "shared", "--editor-link", "native", "--allow-editor-config"])
         if "\\" in name:
             # a backslash in a folder name (macOS and Linux only): AgentKit writes every path with "/", so it cannot
             # use a workspace above such a folder. It says so and takes the project folder as the workspace; nothing
@@ -4069,23 +4090,23 @@ def t_hook_lines_odd_folders():
             files = sorted(set(l[1] for l in all_hook_lines(proj, proj)))
             check("F-47 project folder %r below the workspace: setup says it cannot use that workspace (a backslash "
                   "in a folder name), opens agents in the project folder instead, writes nothing into another "
-                  "folder, and all %d hook lines (5 files) run and deny a .uasset write" % (name, count),
+                  "folder, and all %d hook lines (7 files) run and deny a .uasset write" % (name, count),
                   rc == 0 and "backslash" in out and "agents will be opened in the project folder" in out and
                   not os.path.exists(os.path.join(ws, "Ga")) and not os.path.exists(os.path.join(ws, ".claude")) and
-                  count >= 20 and len(files) == 5 and not bad, (rc, count, files, bad[:6], out[-900:]))
+                  count >= 28 and len(files) == 7 and not bad, (rc, count, files, bad[:6], out[-900:]))
             continue
         count, bad = run_all_lines(ws, proj)
         files = sorted(set(l[1] for l in all_hook_lines(ws, proj)))
-        check("F-01 F-47 project folder %r below the workspace, shared files: all %d hook lines of the five agents "
-              "(7 files, the two copies in the project folder included) run as their agent runs them, deny a .uasset "
+        check("F-01 F-47 project folder %r below the workspace, shared files: all %d hook lines of the seven agents "
+              "(11 files, the four copies in the project folder included) run as their agent runs them, deny a .uasset "
               "write, and nothing in the folder name is run as a command" % (name, count),
-              rc == 0 and count >= 30 and len(files) == 7 and not bad, (rc, count, files, bad[:6], out[-600:]))
+              rc == 0 and count >= 40 and len(files) == 11 and not bad, (rc, count, files, bad[:6], out[-600:]))
         if n == 0:
             gline = [l for l in all_hook_lines(ws, proj) if l[0] == "gemini" and l[4] == ws][0][3]
             check("F-01 Gemini CLI's line holds the launcher path in double quotes behind the real variable "
-                  "(`sh \"${GEMINI_PROJECT_DIR}/My Game/AgentKit/tools/uak\" hook ...`): no unquoted path is glued "
-                  "to the text Gemini replaces",
-                  gline.startswith('sh "${GEMINI_PROJECT_DIR}/My Game/AgentKit/tools/uak" hook ') and
+                  "(${GEMINI_PROJECT_DIR} with walk-up): no unquoted path is glued to the text Gemini replaces",
+                  gline.startswith('d="${GEMINI_PROJECT_DIR}";') and
+                  'sh "$d/My Game/AgentKit/tools/uak" hook ' in gline and
                   "$GEMINI_PROJECT_DIR" not in gline, gline)
     # local files: Claude Code's line that walks up to the launcher, and the copy in the project folder
     for n, name in enumerate(("My Game", "Ga$HOME `touch CANARY` \"q\"")):
@@ -4098,10 +4119,11 @@ def t_hook_lines_odd_folders():
         git_init(ws)
         env = dict(os.environ)
         env.pop("P4CONFIG", None)
-        rc, out = setup(proj, env, ["--yes", "--agents", "claude,gemini,antigravity", "--vcs-files", "local"])
+        rc, out = setup(proj, env, ["--yes", "--agents", "claude,gemini,antigravity,factory,qwen", "--vcs-files",
+                                    "local"])
         count, bad = run_all_lines(ws, proj)
-        check("F-47 project folder %r, local files: all %d hook lines run (Claude Code's line that walks up to the "
-              "launcher too)" % (name, count), rc == 0 and count >= 20 and not bad, (rc, count, bad[:6], out[-600:]))
+        check("F-47 project folder %r, local files: all %d hook lines run (walk-up launchers too)" % (name, count),
+              rc == 0 and count >= 28 and not bad, (rc, count, bad[:6], out[-600:]))
     # the escaping itself, and a custom adapter's own `sh` template
     adapters = load_adapters()
     spec = dict([s for s in adapters.BUILTIN if s["id"] == "cursor"][0])
@@ -4111,8 +4133,8 @@ def t_hook_lines_odd_folders():
                                                    "agentkit": "AgentKit/"}))
     lines = hook_commands(outs)
     check("F-47 in an `sh` line the folder name's $, backquote, double quote and backslash are escaped inside the "
-          "double quotes", bool(lines) and all('"$CURSOR_PROJECT_DIR/a\\$b\\`c\\"d\\\\e/AgentKit/tools/uak"' in l
-                                                 for l in lines), lines[:1])
+          "double quotes", bool(lines) and all('"$d/a\\$b\\`c\\"d\\\\e/AgentKit/tools/uak"' in l and
+                                                 '"${CURSOR_PROJECT_DIR}"' in l for l in lines), lines[:1])
     cop = dict([s for s in adapters.BUILTIN if s["id"] == "copilot"][0])
     text = adapters.hook_outputs(adapters.Adapter(cop), cop["hooks"],
                                  note_facts(paths={"project": "a$b`c/", "uak": "a$b`c/AgentKit/tools/uak",
@@ -4689,10 +4711,10 @@ def t_claude_variable_spelling():
     rc, out = setup(proj, env, ["--yes", "--agents", "claude", "--vcs-files", "shared"])
     shared = claude_settings(proj)
     lines = [h.get("command", "") for ev in sorted(shared.get("hooks", {})) for _m, h in uak_handlers(shared, ev)]
-    check("[1] shared .claude/settings.json: every hook line is `sh \"${CLAUDE_PROJECT_DIR}/...\" hook ...`; none "
-          "has the bare `$CLAUDE_PROJECT_DIR`", rc == 0 and len(lines) >= 6 and
-          all(l.startswith('sh "${CLAUDE_PROJECT_DIR}/AgentKit/tools/uak" hook ') for l in lines) and
-          not any("$CLAUDE_PROJECT_DIR" in l for l in lines), lines[:3])
+    check("[1] shared .claude/settings.json: every hook line walks up from \"${CLAUDE_PROJECT_DIR}\" and calls "
+          "uak; none has the bare `$CLAUDE_PROJECT_DIR`", rc == 0 and len(lines) >= 6 and
+          all(l.startswith('d="${CLAUDE_PROJECT_DIR}";') and 'sh "$d/AgentKit/tools/uak" hook ' in l for l in lines)
+          and not any("$CLAUDE_PROJECT_DIR" in l for l in lines), lines[:3])
     d, why = run_hook_line(pre_line(shared), proj,
                            call("Edit", proj, file_path=os.path.join(proj, "Content", "BP_Door.uasset")))
     check("[1] the line still runs through `sh -c` and denies a .uasset edit", d == "deny", (d, why))
@@ -4705,7 +4727,7 @@ def t_claude_variable_spelling():
                            call("Edit", lproj, cwd=src, file_path=os.path.join(lproj, "Content", "BP_Door.uasset")))
     check("[1] local files: the line that walks up to the launcher starts from \"${CLAUDE_PROJECT_DIR}\" too, and "
           "still works from a subfolder", rc == 0 and len(llines) >= 6 and
-          all(l.startswith('d="${CLAUDE_PROJECT_DIR}"; while ') for l in llines) and
+          all(l.startswith('d="${CLAUDE_PROJECT_DIR}";') and 'while [ ! -f' in l for l in llines) and
           not any("$CLAUDE_PROJECT_DIR" in l for l in llines) and d == "deny", (llines[:1], d, why))
 
 
@@ -5197,19 +5219,28 @@ def t_texts_small_slips():
           "the Unreal MCP plugin (Epic's own server, not this project's editor link) is on by default" in notes9b and
           "Epic's own server (not this project's editor link, which is AgentKitBridge)" in notes9b and
           "Epic's own server" not in notes9, [l[:330] for l in notes9b.splitlines() if "5.9" in l][:3])
-    # ---- F-73, the message: an .agentkit-new copy is AgentKit's version, not always a newer one
+    # ---- F-73, the message: an .agentkit-new copy is AgentKit's version (written only when kit output changed)
     ep, eenv = new_project("tx_conflict")
     rc, out = setup(ep, eenv, ["--yes", "--agents", "claude"])
     skill = os.path.join(ep, ".claude", "skills", "uak-logs", "SKILL.md")
     write(skill, read(skill) + "\nmy own line\n")
     rc2, out2 = setup(ep, eenv, ["--yes"])
+    no_noise = not os.path.exists(skill + ".agentkit-new")
+    # Now simulate an older kit output in manifest.json so setup has a genuinely new version to offer
+    mpath = os.path.join(ep, "AgentKit", "manifest.json")
+    mdoc = json.loads(read(mpath))
+    for ent in mdoc.get("entries", []):
+        if ent.get("path") == ".claude/skills/uak-logs/SKILL.md":
+            ent["sha"] = "0000000000000000"
+    write(mpath, json.dumps(mdoc, indent=2) + "\n")
+    rc3, out3 = setup(ep, eenv, ["--yes"])
     by, raw = doctor(ep, eenv)
     got = by.get("conflicts", [])
-    check("F-73 a generated file the owner edited: `uak doctor` says AgentKit's own version is beside it and that it "
-          "may be the same as before the edit (not \"a newer version\")",
-          rc == 0 and rc2 == 0 and os.path.isfile(skill + ".agentkit-new") and len(got) == 1 and
-          "newer version" not in got[0]["detail"] and "AgentKit's own version beside them" in got[0]["detail"] and
-          "it may be the same as before your edit" in got[0]["detail"], got or raw[-400:])
+    check("F-73 a generated file the owner edited: unchanged re-run writes no redundant .agentkit-new; when kit output "
+          "changes, setup writes .agentkit-new and `uak doctor` says AgentKit's own version is beside it",
+          rc == 0 and rc2 == 0 and rc3 == 0 and no_noise and os.path.isfile(skill + ".agentkit-new") and len(got) == 1
+          and "newer version" not in got[0]["detail"] and "AgentKit's own version beside them" in got[0]["detail"] and
+          "it may be the same as before your edit" in got[0]["detail"], (no_noise, got or raw[-400:]))
 
 
 # ================================================================================ the last round before 6.0 shipped
@@ -5570,9 +5601,11 @@ def t_ship_hook_switch_file():
           "Gemini CLI), and `uak doctor` says 'installed' for them again",
           rc == 0 and any(r[0] == "ok" and all(a in r[1] for a in ("claude", "antigravity", "cursor", "gemini"))
                           for r in rows), rows)
-    check("R-20 Copilot's hook file is a whole file the owner changed, so setup keeps it: setup says 'NOT "
-          "installed' with the way out (the .agentkit-new copy), and `uak doctor` keeps its warning",
-          len(left) == 1 and "copilot" in left[0][1] and len(said) == 1 and ".agentkit-new" in said[0],
+    check("R-20 Copilot's hook file is a whole file the owner changed, so setup keeps it without a redundant "
+          ".agentkit-new: setup says 'NOT installed' with the way out (--overwrite), and `uak doctor` keeps its warning",
+          len(left) == 1 and "copilot" in left[0][1] and len(said) == 1 and
+          ("--overwrite" in said[0] or ".agentkit-new" in said[0]) and
+          not os.path.exists(os.path.join(proj, ".github", "hooks", "uak-agentkit.json.agentkit-new")),
           (left, said))
     # R-24: hooks off where no agent can have them
     proj, env = new_project("sw_opencode_off")
@@ -6342,14 +6375,24 @@ def t_major_version():
     rc, out = setup(proj, env, ["--yes"], engine=E57)
     copies = ["Plugins/AgentKitBridge/AgentKitBridge.uplugin.agentkit-new",
               "Plugins/AgentKitBridge/Content/Python/agentkit_bridge/settings.py.agentkit-new"]
-    check("M-5 setup keeps those plugin files as the owner's (it cannot tell them from an edit) and writes its own "
-          "copy next to each", rc == 0 and all(os.path.isfile(os.path.join(proj, c)) for c in copies) and
+    check("M-5 setup keeps those plugin files as the owner's without writing redundant .agentkit-new copies when kit "
+          "output did not change", rc == 0 and not any(os.path.exists(os.path.join(proj, c)) for c in copies) and
           'BRIDGE_VERSION = "%s"' % other in read(settings_py) and out.count("you modified it; kept yours") == 2,
           [l for l in out.splitlines() if "AgentKitBridge" in l][:6])
+    # Simulate an older release's manifest sha so setup now offers genuinely changed plugin files
+    mpath = os.path.join(proj, "AgentKit", "manifest.json")
+    mdoc = json.loads(read(mpath))
+    want_rels = set(c[:-len(".agentkit-new")] for c in copies)
+    for ent in mdoc.get("entries", []):
+        if ent.get("path") in want_rels:
+            ent["sha"] = "0000000000000000"
+    write(mpath, json.dumps(mdoc, indent=2) + "\n")
+    rc_u, out_u = setup(proj, env, ["--yes"], engine=E57)
     by, raw = doctor(proj)
     line = by.get("conflicts", [])
-    check("M-5 uak doctor then names both copies, the one in the plugin's Content/Python folder too (it left every "
-          "Content folder out, so it named one of two)",
+    check("M-5 when kit output changes, setup writes .agentkit-new next to each and uak doctor names both copies, "
+          "the one in the plugin's Content/Python folder too",
+          rc_u == 0 and all(os.path.isfile(os.path.join(proj, c)) for c in copies) and
           len(line) == 1 and line[0]["status"] == "warn" and all(c in line[0]["detail"] for c in copies) and
           line[0]["detail"].startswith("2 generated file(s)"), line or raw[-800:])
 
@@ -7120,7 +7163,10 @@ def t_readonly_mcp():
     # 7.8: a specialist's reply is its "hand-back" in every role, rule and skill file, the report skill was renamed
     # (`report`) and Claude Code asks no permission for the visual tools any more: test56_local's PREV_CHANGED holds
     # those changes line by line
-    skip_parts = ("/agents/", "/skills/", "/rules/", "/steering/", "/instructions/", "/.claude/settings")
+    # Wave 3 [2a]: Gemini, Cursor, and Antigravity hook launchers now walk up safely and print host-appropriate
+    # missing-launcher exits ({} / {"continue": true})
+    skip_parts = ("/agents/", "/skills/", "/rules/", "/steering/", "/instructions/", "/.claude/settings",
+                  "/.gemini/settings.json", "/.cursor/hooks.json", "/.agents/hooks.json")
 
     def norm(t):
         t = re.sub(r"UE AgentKit \d+\.\d+", "UE AgentKit X", t)
@@ -7425,11 +7471,25 @@ def t_62_check_fixes():
     rf = os.path.join(dp, ".claude", "agents", "uak-code-reviewer.md")
     write(rf, read(rf).replace("mcp__docs__*", "").replace("\n---\n", "\n---\nmy own note\n", 1))
     rc3, out3 = setup(dp, denv, ["--yes"])
+    no_new3 = not os.path.exists(rf + ".agentkit-new")
     by, _raw = doctor(dp, denv)
     text3 = doctor_text(by, "read-only MCP")
-    check("F-4c a role file the owner really changed still gets the own-copy advice (setup wrote .agentkit-new)",
-          os.path.isfile(rf + ".agentkit-new") and "your own copy" in text3 and ".agentkit-new" in text3,
-          (rc3, text3[-600:]))
+    # Also simulate kit output changing (manifest sha differs) -> .agentkit-new is created and cited by doctor
+    mpath = os.path.join(dp, "AgentKit", "manifest.json")
+    mdoc = json.loads(read(mpath))
+    for ent in mdoc.get("entries", []):
+        if ent.get("path") == ".claude/agents/uak-code-reviewer.md":
+            ent["sha"] = "0000000000000000"
+    write(mpath, json.dumps(mdoc, indent=2) + "\n")
+    rc4, out4 = setup(dp, denv, ["--yes"])
+    by4, _raw4 = doctor(dp, denv)
+    text4 = doctor_text(by4, "read-only MCP")
+    check("F-4c a role file the owner really changed gets honest own-copy advice (no redundant .agentkit-new on "
+          "unchanged re-run; .agentkit-new written and cited when kit output changes)",
+          rc3 == 0 and no_new3 and "your own copy" in text3 and
+          ".agentkit-new" not in text3 and "--overwrite" in text3 and
+          rc4 == 0 and os.path.isfile(rf + ".agentkit-new") and "your own copy" in text4 and ".agentkit-new" in text4,
+          (rc3, no_new3, text3[-400:], rc4, text4[-400:]))
     # 5: --answers
     ap, aenv = new_project("p62a")
 
@@ -21376,6 +21436,156 @@ def t_wave2_runtime_and_backup():
           (rc_bad, no_partial, rc_ok, rc_rst, rst_exec, forged_none, rx_ok))
 
 
+def t_wave3_setup_json_hooks():
+    """Wave 3: offered_sha .agentkit-new hygiene, _is_hook_out/text_hook_lines, complete uak --json, alternate-folder hooks."""
+    import io
+    print("\n== Wave 3: setup hygiene, --json coverage, alternate-folder hooks")
+    # W3-1: offered_sha skip, delete-and-don't-respawn, and stale cleanup on revert & uninstall
+    p1, e1 = new_project("w3_new")
+    rc0, _ = setup(p1, e1, ["--yes", "--agents", "claude"])
+    skill_rel = ".claude/skills/uak-logs/SKILL.md"
+    skill = os.path.join(p1, *skill_rel.split("/"))
+    orig_text = read(skill)
+    write(skill, orig_text + "\n# owner edit\n")
+    rc1, _ = setup(p1, e1, ["--yes"])
+    no_dup1 = not os.path.exists(skill + ".agentkit-new")
+    # Simulate kit output change -> .agentkit-new written + offered_sha recorded
+    mpath = os.path.join(p1, "AgentKit", "manifest.json")
+    mdoc = json.loads(read(mpath))
+    for ent in mdoc.get("entries", []):
+        if ent.get("path") == skill_rel:
+            ent["sha"] = "0000000000000000"
+    write(mpath, json.dumps(mdoc, indent=2) + "\n")
+    rc2, _ = setup(p1, e1, ["--yes"])
+    created_new = os.path.isfile(skill + ".agentkit-new")
+    offered = next((e.get("offered_sha", "") for e in json.loads(read(mpath)).get("entries", [])
+                    if e.get("path") == skill_rel), "")
+    # User deletes .agentkit-new -> next setup run does NOT re-spawn it
+    if created_new:
+        os.remove(skill + ".agentkit-new")
+    rc3, _ = setup(p1, e1, ["--yes"])
+    not_respawned = not os.path.exists(skill + ".agentkit-new")
+    # Stale .agentkit-new cleaned on --overwrite and orphan .agentkit-new cleaned on --uninstall
+    write(skill + ".agentkit-new", "stale\n")
+    rc4, _ = setup(p1, e1, ["--yes", "--overwrite"])
+    cleaned_ow = not os.path.exists(skill + ".agentkit-new")
+    write(skill + ".agentkit-new", "orphan\n")
+    os.remove(skill)
+    rc5, _ = setup(p1, e1, ["--yes", "--uninstall"])
+    cleaned_un = not os.path.exists(skill + ".agentkit-new")
+    check("W3-1 offered_sha stops redundant .agentkit-new, honors deletion, and cleans stale copies on --overwrite/--uninstall",
+          rc0 == 0 and rc1 == 0 and rc2 == 0 and rc3 == 0 and rc4 == 0 and rc5 == 0 and
+          no_dup1 and created_new and bool(offered) and not_respawned and cleaned_ow and cleaned_un,
+          (no_dup1, created_new, offered, not_respawned, cleaned_ow, cleaned_un))
+
+    # W3-2: _is_hook_out handles Windows exec-form JsonListOut; text_hook_lines matches JSON exec-form & dedups cmd chain
+    sys.path.insert(0, os.path.join(SRC, "src"))
+    try:
+        from agentkit import adapters as ad_mod, generate as gen_mod, writer as wr_mod
+        exec_out = wr_mod.JsonListOut(
+            path=".claude/settings.local.json", key=["hooks", "PreToolUse"],
+            items=[{"matcher": "Bash", "hooks": [{"type": "command", "command": "C:\\py\\python.exe",
+                                                  "args": ["-X", "utf8", "-c", "pass", "AgentKit/tools/uak.py",
+                                                           "hook", "pre-tool", "--agent", "claude"]}]}],
+            owner="claude")
+        file_out = wr_mod.FileOut(
+            path=".github/hooks/uak-agentkit.json",
+            content='{"hooks":{"preToolUse":[{"bash":"sh ./AgentKit/tools/uak hook pre-tool --agent copilot"}]}}',
+            owner="copilot")
+        is_exec = gen_mod._is_hook_out(exec_out)
+        is_file = gen_mod._is_hook_out(file_out)
+        json_exec_text = json.dumps(exec_out.items)
+        cmd_chain = ad_mod._antigravity_cmd_chain(8).format(uak_cmd="AgentKit\\tools\\uak.cmd", event="pre-tool")
+        th_exec = wr_mod.text_hook_lines(json_exec_text)
+        th_cmd = wr_mod.text_hook_lines(cmd_chain)
+    finally:
+        sys.path.remove(os.path.join(SRC, "src"))
+    check("W3-2 _is_hook_out detects Windows exec-form hooks and text_hook_lines deduplicates 8-level cmd chains",
+          is_exec and is_file and th_exec == 1 and th_cmd == 1,
+          (is_exec, is_file, th_exec, th_cmd))
+
+    # W3-3: uak --json coverage across commands, parser error JSON, hook exclusion, and StringIO stderr pipe
+    p3, e3 = new_project("w3_json", "git")
+    rc_j, _ = setup(p3, e3, ["--yes", "--agents", "claude"])
+    json_cmds = [
+        ["--json", "report", "--facts"],
+        ["--json", "problems"],
+        ["--json", "touched", "--clear"],
+        ["--json", "overlay", "--status"],
+        ["--json", "build", "--dry-run"],
+        ["--json", "cl", "--dry-run"],
+        ["--json", "pystub", "--dry-run"],
+        ["--json", "check", "--dry-run"],
+        ["--json", "package", "--dry-run"],
+    ]
+    bad_json = []
+    for args in json_cmds:
+        r_c, out_c, err_c = uak_run(p3, args)
+        try:
+            parsed = json.loads(out_c)
+            if not isinstance(parsed, dict):
+                bad_json.append((args, "not dict", out_c[:200]))
+        except Exception as exc:
+            bad_json.append((args, repr(exc), r_c, out_c[:200], err_c[:200]))
+    r_err, out_err, _ = uak_run(p3, ["--json", "build", "--definitely-not-a-real-flag"])
+    try:
+        err_doc = json.loads(out_err)
+    except Exception:
+        err_doc = None
+    uak_mod = load("uak_w3", os.path.join(SRC, "content", "runtime", "uak.py"))
+    hook_excluded = (uak_mod._argv_wants_json(["--json", "hook", "pre-tool"]) is False and
+                     uak_mod._argv_wants_json(["--json", "build"]) is True and
+                     uak_mod._argv_wants_json(["--json", "--help"]) is False)
+    # Test run_foreground with StringIO stderr in json_mode
+    old_jm, old_err, old_out = uak_mod.OUT.json_mode, sys.stderr, sys.stdout
+    buf_err, buf_out = io.StringIO(), io.StringIO()
+    try:
+        uak_mod.OUT.json_mode = True
+        sys.stderr, sys.stdout = buf_err, buf_out
+        fg_rc = uak_mod.run_foreground([sys.executable, "-c", "print('hello_fg_pipe')"], cwd=p3)
+    finally:
+        uak_mod.OUT.json_mode, sys.stderr, sys.stdout = old_jm, old_err, old_out
+    fg_ok = (fg_rc == 0 and "hello_fg_pipe" in buf_err.getvalue() and buf_out.getvalue() == "")
+    check("W3-3 uak --json returns valid single JSON across commands/errors, excludes hook, and pipes StringIO stderr",
+          rc_j == 0 and not bad_json and r_err == 2 and isinstance(err_doc, dict) and err_doc.get("ok") is False and
+          hook_excluded and fg_ok,
+          (bad_json, r_err, err_doc, hook_excluded, fg_ok, buf_err.getvalue()[:100], buf_out.getvalue()[:100]))
+
+    # W3-4: missing-launcher exits per host + start_folder_note engine-root detection
+    p4, e4 = new_project("w3_alt", "git")
+    rc4s, _ = setup(p4, e4, ["--yes", "--vcs-files", "shared",
+                             "--agents", "claude,cursor,gemini,antigravity,factory,qwen"])
+    empty_dir = os.path.join(WORK, "w3_empty_outside")
+    os.makedirs(empty_dir, exist_ok=True)
+    missing_checks = {}
+    for host, rel, ev_path, var, want_out in (
+        ("claude", ".claude/settings.json", ("hooks", "PreToolUse", 0, "hooks", 0, "command"), "CLAUDE_PROJECT_DIR", ""),
+        ("gemini", ".gemini/settings.json", ("hooks", "BeforeTool", 0, "hooks", 0, "command"), "GEMINI_PROJECT_DIR", "{}"),
+        ("antigravity", ".agents/hooks.json", ("ue-agentkit", "PreToolUse", 0, "hooks", 0, "command"), None, "{}"),
+        ("cursor-prompt", ".cursor/hooks.json", ("hooks", "beforeSubmitPrompt", 0, "command"), "CURSOR_PROJECT_DIR",
+         '{"continue": true}'),
+        ("factory", ".factory/hooks.json", ("hooks", "PreToolUse", 0, "hooks", 0, "command"), "FACTORY_PROJECT_DIR", ""),
+        ("qwen", ".qwen/settings.json", ("hooks", "PreToolUse", 0, "hooks", 0, "command"), "QWEN_PROJECT_DIR", ""),
+    ):
+        node = json.loads(read(os.path.join(p4, *rel.split("/"))))
+        for k in ev_path:
+            node = node[k]
+        env_m = dict(os.environ)
+        if var:
+            env_m[var] = empty_dir
+        pr = subprocess.run(["sh", "-c", node], cwd=empty_dir, input=b"{}", stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, timeout=30, env=env_m)
+        missing_checks[host] = (pr.returncode, pr.stdout.decode("utf-8", "replace").strip(), want_out)
+    missing_ok = all(rc_m == 0 and got_o == want_o for rc_m, got_o, want_o in missing_checks.values())
+    # start_folder_note detects Unreal Engine folder via engine_root_hint()
+    p4_obj = uak_mod.Project(p4)
+    eng_hint = p4_obj.engine_root_hint()
+    note_eng = uak_mod.start_folder_note(p4_obj, eng_hint) if eng_hint and os.path.isdir(eng_hint) else ""
+    check("W3-4 missing-launcher exits match each host's contract and start_folder_note spots Unreal Engine root",
+          rc4s == 0 and missing_ok and bool(eng_hint) and "Unreal Engine" in note_eng,
+          (missing_checks, eng_hint, note_eng))
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -21418,7 +21628,7 @@ def main():
                t_1043_overlay_and_antigravity, t_1044_sweep_bar, t_1045_multisession,
                t_1046_antigravity_and_ephemeral, t_1047_antigravity_hardening, t_1049_kit_problems,
                t_1050_codex_astra, t_ue5_skills, t_prompt_facts_and_role_refs,
-               t_wave2_runtime_and_backup):
+               t_wave2_runtime_and_backup, t_wave3_setup_json_hooks):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

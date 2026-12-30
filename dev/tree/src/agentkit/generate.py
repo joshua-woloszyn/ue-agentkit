@@ -917,12 +917,11 @@ def _local_claude_outputs(outs, facts, root_text):
 def _is_hook_out(o):
     """An output that carries uak's hook lines: a list of hook entries in a host's settings, or Copilot's own file."""
     if isinstance(o, JsonListOut):
-        text = json.dumps(o.items)
-    elif isinstance(o, FileOut):
+        return any(writer_mod.hook_runs(x) for x in o.items)
+    if isinstance(o, FileOut):
         text = o.content
-    else:
-        return False
-    return "uak" in text and " hook " in text
+        return "uak" in text and " hook " in text
+    return False
 
 
 def _json_dict(raw):
@@ -1093,7 +1092,13 @@ def unready_hooks(writer, outputs, old, hook_files, prefix="", skip=()):
             elif "cannot parse" in detail:
                 why = "broken"
             elif any(isinstance(o, FileOut) for o in mine):
-                why = "whole"           # AgentKit's own file (Copilot's hook file): the owner's copy was kept
+                new_p = path + writer_mod.NEW_SUFFIX
+                new_act = actions.get(new_p)
+                has_new = (new_act is not None and new_act.op == "create") or (
+                    (new_act is None or new_act.op != "delete") and
+                    not writer.unsafe(new_p) and os.path.isfile(writer._abs(new_p))
+                )
+                why = "whole" if has_new else "whole-kept"
             else:
                 why = "other"
         else:
@@ -1152,6 +1157,9 @@ UNWRITTEN_WHY = {
               "and setup kept it",
               "AgentKit's version is in %s.agentkit-new: use that file in its place (or run setup with --overwrite, "
               "which keeps a backup of yours)"),
+    "whole-kept": ("the file that is there is not the one AgentKit generates (it was changed, and AgentKit's own "
+                   "version has not changed since), and setup kept it",
+                   "run setup with --overwrite to replace %s with AgentKit's version (setup keeps a backup of yours)"),
 }
 
 

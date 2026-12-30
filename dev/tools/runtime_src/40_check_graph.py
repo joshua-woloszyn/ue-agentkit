@@ -438,6 +438,8 @@ def _check_code(ctx, a, p, kind):
 
     rc, timed_out = run_logged(cmd, log_path, cwd=p.dir, timeout=timeout, echo=echo)
     if OUT.dry_run:
+        if a.json:
+            OUT.result({"ok": True, "dry_run": True, "kind": kind, "command": cmd, "log": log_path, "exit_code": EXIT_OK})
         return EXIT_OK
     try:
         with open(log_path, "r", encoding="utf-8", errors="replace") as f:
@@ -583,6 +585,8 @@ def _check_assets(ctx, a, p):
     started = time.time()
     rc, timed_out = run_logged(cmd, log_path, cwd=p.dir, timeout=timeout, echo=lambda line: False)
     if OUT.dry_run:
+        if a.json:
+            OUT.result({"ok": True, "dry_run": True, "kind": "assets", "command": cmd, "log": log_path, "exit_code": EXIT_OK})
         return EXIT_OK
     lines, unread = [], None
     try:
@@ -859,6 +863,11 @@ def _check_refs(ctx, a, p):
     failed = None
     if live:
         text, is_error, _spec, _res = _live_tool_run(ctx, a, "python", code_text, "Python")
+        if OUT.dry_run:
+            if a.json:
+                OUT.result({"ok": True, "dry_run": True, "kind": "refs", "mode": "live", "root": root,
+                            "exit_code": EXIT_OK})
+            return EXIT_OK
         # the report file is the proof (the link does not always hand back what the script printed)
         if is_error or not os.path.isfile(out_file):
             failed = ("the editor's Python did not finish the report (on a large project the link's time limit can "
@@ -870,6 +879,9 @@ def _check_refs(ctx, a, p):
         r = _py_headless_run(ctx, a, code_text, log_name="check-refs", echo=lambda line: False,
                              command="check refs")
         if OUT.dry_run:
+            if a.json:
+                OUT.result({"ok": True, "dry_run": True, "kind": "refs", "mode": "headless", "root": root,
+                            "log": r["log"], "exit_code": EXIT_OK})
             return EXIT_OK
         doc["log"] = r["log"]
         if r["code"] != EXIT_OK and not os.path.isfile(out_file):
@@ -923,6 +935,9 @@ def cmd_editor(ctx, a):
                      "run `ModelContextProtocol.StartServer %d` in the editor's console, or to check %s (Auto Start "
                      "Server on, Server Port Number %d) and restart the editor."
                      % (p.editor_port, mcp_settings_place(project_engine_version(p)), p.editor_port))
+        if a.json:
+            OUT.result({"ok": True, "already_running": True, "pids": list(st.pids),
+                        "editor_link": p.editor_link, "editor_url": p.editor_url, "exit_code": EXIT_OK})
         return EXIT_OK
     editor = e.require(e.editor(), "Editor binary")
     cmd = [editor, p.uproject]
@@ -936,12 +951,18 @@ def cmd_editor(ctx, a):
         OUT.info("Editor starting (pid %d). Log: %s" % (pid, os.path.join(p.dir, "Saved", "Logs", p.name + ".log")))
     if p.editor_link != "none" and not a.no_mcp:
         OUT.info("Editor MCP (%s) will listen on %s once loading finishes." % (p.editor_link, p.editor_url))
+    if a.json:
+        OUT.result({"ok": True, "already_running": False, "pid": pid, "dry_run": OUT.dry_run,
+                    "editor_link": p.editor_link, "editor_url": p.editor_url if not a.no_mcp else None,
+                    "command": cmd, "exit_code": EXIT_OK})
     return EXIT_OK
 
 
 def _py_headless(ctx, a, code_text):
     r = _py_headless_run(ctx, a, code_text)
     if OUT.dry_run:
+        if a.json:
+            OUT.result({"ok": True, "dry_run": True, "mode": "headless", "log": r["log"], "exit_code": EXIT_OK})
         return EXIT_OK
     code = r["code"]
     if a.json:
@@ -1025,6 +1046,8 @@ def _py_headless_run(ctx, a, code_text, log_name="py", echo=None, command="py --
 def _live_tool_call(ctx, a, kind, value, label):
     text, is_error, spec, res = _live_tool_run(ctx, a, kind, value, label)
     if res is None:
+        if a.json:
+            OUT.result({"ok": True, "dry_run": True, "mode": "live", "kind": kind, "exit_code": EXIT_OK})
         return EXIT_OK              # dry run
     if a.json:
         OUT.result({"ok": not is_error, "mode": "live", "tool": describe_spec(spec), "text": text, "result": res})
@@ -1489,6 +1512,8 @@ def cmd_graph_selftest(ctx, a):
     if mode == "live":
         text, is_error, _spec, res = _live_tool_run(ctx, a, "python", code, "Python")
         if res is None:
+            if a.json:
+                OUT.result({"ok": True, "dry_run": True, "mode": "live", "asset": asset, "exit_code": EXIT_OK})
             return EXIT_OK
         lines = (text or "").splitlines()
         log = None
@@ -1499,6 +1524,9 @@ def cmd_graph_selftest(ctx, a):
                                                                     or "Fatal" in line)
         r = _py_headless_run(ctx, a, code, log_name="graph-selftest", echo=quiet, command="graph-selftest --headless")
         if OUT.dry_run:
+            if a.json:
+                OUT.result({"ok": True, "dry_run": True, "mode": "headless", "asset": asset, "log": r["log"],
+                            "exit_code": EXIT_OK})
             return EXIT_OK
         lines = list(r["lines"])
         log = r["log"]
@@ -1658,10 +1686,17 @@ def cmd_server(ctx, a):
     cmd = _server_cmd(ctx, port, map_arg(p, a.map), a.listen)
     OUT.info("Starting a local %s server on port %d" % ("listen" if a.listen else "dedicated", port))
     if a.background:
-        start_job(p, "server", [cmd], p.dir)
+        jid = start_job(p, "server", [cmd], p.dir)
+        if a.json:
+            OUT.result({"ok": True, "background": True, "job_id": jid, "port": port, "listen": bool(a.listen),
+                        "dry_run": OUT.dry_run, "command": cmd, "exit_code": EXIT_OK})
         return EXIT_OK
     rc = run_foreground(cmd, cwd=p.dir)
-    return EXIT_OK if rc == 0 else EXIT_FAIL
+    code = EXIT_OK if rc == 0 else EXIT_FAIL
+    if a.json:
+        OUT.result({"ok": code == EXIT_OK, "background": False, "port": port, "listen": bool(a.listen),
+                    "dry_run": OUT.dry_run, "command": cmd, "exit_code": code, "tool_exit_code": rc})
+    return code
 
 
 def udp_port_in_use(port):
@@ -1686,11 +1721,12 @@ def cmd_clients(ctx, a):
     hostname, _, port_s = host.partition(":")
     port = int(port_s) if port_s.isdigit() else 7777
     net_args = net_emulation_args(e, p, a.net)
+    server_job = None
     if a.map:
         local = hostname in ("127.0.0.1", "localhost", "0.0.0.0", "")
         if local and (OUT.dry_run or not udp_port_in_use(port)):
             OUT.info("No server on port %d: starting a dedicated server on %s first" % (port, a.map))
-            start_job(p, "server", [_server_cmd(ctx, port, map_arg(p, a.map), False)], p.dir)
+            server_job = start_job(p, "server", [_server_cmd(ctx, port, map_arg(p, a.map), False)], p.dir)
             if not OUT.dry_run:
                 for _ in range(240):
                     if udp_port_in_use(port):
@@ -1703,11 +1739,13 @@ def cmd_clients(ctx, a):
     editor = e.require(e.editor(), "Editor binary")
     warn_live_coding_pending(p, "each client")
     pids = []
+    cmds = []
     for i in range(n):
         col, row = i % 2, i // 2
         abslog = os.path.join(p.dir, "Saved", "Logs", "%s_Client%d.log" % (p.name, i + 1))
         cmd = [editor, p.uproject, host, "-game", "-windowed", "-ResX=960", "-ResY=540",
                "-WinX=%d" % (col * 960), "-WinY=%d" % (40 + row * 580), "-log", "-abslog=" + abslog] + net_args
+        cmds.append(cmd)
         pid = spawn_detached(cmd, cwd=p.dir)
         if pid:
             pids.append(pid)
@@ -1715,6 +1753,9 @@ def cmd_clients(ctx, a):
         OUT.info("Started %d client(s) (pid %s) connecting to %s%s. Logs: Saved/Logs/%s_Client<N>.log"
                  % (n, ", ".join(str(x) for x in pids), host,
                     (" with net emulation '%s'" % a.net) if net_args else "", p.name))
+    if a.json:
+        OUT.result({"ok": True, "count": n, "host": host, "pids": pids, "server_job": server_job,
+                    "dry_run": OUT.dry_run, "commands": cmds, "exit_code": EXIT_OK})
     return EXIT_OK
 
 
@@ -1799,9 +1840,15 @@ def cmd_package(ctx, a):
     rc = run_foreground(cmd, cwd=p.dir)
     if rc != 0:
         OUT.error("BuildCookRun failed (exit code %s)" % rc)
+        if a.json:
+            OUT.result({"ok": False, "platform": plat, "config": config, "archive": archive,
+                        "dry_run": OUT.dry_run, "exit_code": EXIT_FAIL, "tool_exit_code": rc})
         return EXIT_FAIL
     if not OUT.dry_run:
         OUT.info("Packaged to %s" % archive)
+    if a.json:
+        OUT.result({"ok": True, "platform": plat, "config": config, "archive": archive,
+                    "dry_run": OUT.dry_run, "exit_code": EXIT_OK})
     return EXIT_OK
 
 

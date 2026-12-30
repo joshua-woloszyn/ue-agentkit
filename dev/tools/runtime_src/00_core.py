@@ -537,22 +537,70 @@ def kill_tree(proc):
 
 
 def run_foreground(cmd, cwd=None, env=None):
-    """Run with inherited stdio; returns the child's exit status (0 in dry-run)."""
+    """Run with inherited stdio (or stdout routed to stderr in --json mode); returns the child's exit status (0 in dry-run)."""
     announce(cmd)
     if OUT.dry_run:
         return 0
+    if not OUT.json_mode:
+        try:
+            proc = _popen(cmd, cwd=cwd, env=env)
+        except OSError as e:
+            raise UakError("could not start %s: %s" % (cmd[0], e), EXIT_ENV)
+        try:
+            return proc.wait()
+        except KeyboardInterrupt:
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                kill_tree(proc)
+            raise
+    import codecs
+    import io
+    err = sys.stderr
+    use_pipe = False
+    stdout_target = subprocess.DEVNULL
+    if err is not None:
+        try:
+            err.fileno()
+            stdout_target = err
+        except (io.UnsupportedOperation, AttributeError, ValueError, OSError):
+            if hasattr(err, "write"):
+                stdout_target = subprocess.PIPE
+                use_pipe = True
     try:
-        proc = _popen(cmd, cwd=cwd, env=env)
+        proc = _popen(cmd, cwd=cwd, env=env, stdout=stdout_target,
+                      stderr=subprocess.STDOUT if use_pipe else stdout_target)
     except OSError as e:
         raise UakError("could not start %s: %s" % (cmd[0], e), EXIT_ENV)
     try:
+        if use_pipe:
+            dec = codecs.getincrementaldecoder("utf-8")("replace")
+            while True:
+                chunk = proc.stdout.read(4096)
+                if not chunk:
+                    break
+                text = dec.decode(chunk)
+                if text:
+                    try:
+                        err.write(text)
+                    except (OSError, IOError, ValueError):
+                        pass
+            tail = dec.decode(b"", final=True)
+            if tail:
+                try:
+                    err.write(tail)
+                except (OSError, IOError, ValueError):
+                    pass
         return proc.wait()
     except KeyboardInterrupt:
-        try:
-            proc.wait(timeout=10)
-        except Exception:
-            kill_tree(proc)
+        kill_tree(proc)
         raise
+    finally:
+        if use_pipe and proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
 
 
 def run_logged(cmd, log_path, cwd=None, echo=None, timeout=None):

@@ -218,10 +218,11 @@ def t_powershell_hooks():
               if hasattr(uak, "claude_matcher_covers") else
               any(m and "PowerShell" in m.split("|") and "Bash" in m.split("|") for m in ms), ms)
     handlers = [h for g in st["hooks"]["PreToolUse"] + st["hooks"]["PostToolUse"] for h in g["hooks"]]
-    check("1 shared settings.json: the hook lines are the shell form `sh \"${CLAUDE_PROJECT_DIR}/...\"` (no args, no "
-          "shell field: they work on macOS, Linux and Windows with Git Bash; 6.0 spells the variable with braces, as "
-          "Claude Code's hooks page asks)",
-          handlers and all(h["command"].startswith('sh "${CLAUDE_PROJECT_DIR}/') and "args" not in h and
+    check("1 shared settings.json: the hook lines are the shell form starting from \"${CLAUDE_PROJECT_DIR}\" with "
+          "walk-up fallback (no args, no shell field: they work on macOS, Linux and Windows with Git Bash; 6.0 "
+          "spells the variable with braces, as Claude Code's hooks page asks)",
+          handlers and all(h["command"].startswith('d="${CLAUDE_PROJECT_DIR}";') and
+                           'sh "$d/AgentKit/tools/uak" hook ' in h["command"] and "args" not in h and
                            "shell" not in h for h in handlers), handlers)
     writers = ("ue_run_python", "ue_console", "ue_live_coding_compile", "ue_run_tests", "ue_graph_import",
                "ue_graph_edit", "ue_graph_compile", "ue_graph_screenshot")
@@ -285,11 +286,12 @@ def t_windows_forms():
         outs = adapters.hook_outputs(claude, claude.hooks, facts)
         items = dict((o.json_key[-1], o.items) for o in outs)
         pre = [h for g in items.get("PreToolUse", []) for h in g["hooks"]]
-        check("1 local files on Windows: exec form, Python started directly with the uak.py path from "
-              "${CLAUDE_PROJECT_DIR} (works with and without Git Bash)",
-              pre and all(h["command"] == facts["hook_python"] and h["args"] == [
-                  "-X", "utf8", "${CLAUDE_PROJECT_DIR}/Game/AgentKit/tools/uak.py", "hook", "pre-tool", "--agent",
-                  "claude"] for h in pre), pre)
+        check("1 local files on Windows: exec form, Python started directly with walk-up from "
+              "${CLAUDE_PROJECT_DIR} and uak.py path (works with and without Git Bash)",
+              pre and all(h["command"] == facts["hook_python"] and h["args"][:3] == ["-X", "utf8", "-c"] and
+                          "CLAUDE_PROJECT_DIR" in h["args"][3] and h["args"][4:] == [
+                              "${CLAUDE_PROJECT_DIR}/Game/AgentKit/tools/uak.py", "hook", "pre-tool", "--agent",
+                              "claude"] for h in pre), pre)
         check("1 local files on Windows: the matchers still name Bash, PowerShell and Monitor",
               any(g.get("matcher") == "Edit|Write|NotebookEdit|Bash|PowerShell|Monitor"
                   for g in items.get("PreToolUse", [])) and
@@ -299,7 +301,8 @@ def t_windows_forms():
         outs = adapters.hook_outputs(claude, claude.hooks, facts_shared)
         pre = [h for o in outs if o.json_key[-1] == "PreToolUse" for g in o.items for h in g["hooks"]]
         check("1 shared files on Windows: the shell form (one settings.json for every teammate's system)",
-              pre and all("args" not in h and h["command"].startswith("sh ") for h in pre), pre)
+              pre and all("args" not in h and h["command"].startswith('d="${CLAUDE_PROJECT_DIR}";') and
+                          'sh "$d/' in h["command"] for h in pre), pre)
         written = {".claude/settings.local.json"}
         notes, _m = generate.hooks_notes([("claude", "Claude Code", ".claude/settings.local.json")], written, facts,
                                          "git")

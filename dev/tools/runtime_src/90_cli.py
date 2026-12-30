@@ -774,7 +774,11 @@ def cmd_problems(ctx, a):
                 with open(path, "a", encoding="utf-8") as f:
                     f.write("### %d. %s\n- Kind: %s\n- Added: %s (kit %s)\n\n%s\n\n" % (
                         number, title, a.kind, iso_now(), UAK_VERSION, _no_headings(text[:4000])))
-        OUT.text("Filed item %d for the next kit problems file: %s" % (number, title))
+        if a.json:
+            OUT.result({"ok": True, "added": True, "dry_run": OUT.dry_run, "number": number,
+                        "title": title, "kind": a.kind, "file": path})
+        else:
+            OUT.text("Filed item %d for the next kit problems file: %s" % (number, title))
         return EXIT_OK
     # Run slow probe and doctor checks OUTSIDE problems.lock (also avoids nesting problems.lock -> session.lock).
     probe = None if a.show else report_scan_probe(p)
@@ -785,7 +789,11 @@ def cmd_problems(ctx, a):
         checks_err = type(exc).__name__
     if a.show or OUT.dry_run:
         text, items, groups = _report_markdown(p, ctx, probe, checks=checks, checks_err=checks_err)
-        OUT.text(text.rstrip())
+        if a.json:
+            OUT.result({"ok": True, "written": False, "dry_run": OUT.dry_run, "show": bool(a.show),
+                        "items": len(items), "error_groups": len(groups), "markdown": text.rstrip()})
+        else:
+            OUT.text(text.rstrip())
         return EXIT_OK
     with _LocalLock(lock_path, timeout=10.0):
         text, items, groups = _report_markdown(p, ctx, probe, checks=checks, checks_err=checks_err)
@@ -804,6 +812,10 @@ def cmd_problems(ctx, a):
         state["stamp"] = iso_now()
         write_json_atomic(os.path.join(p.local_dir, REPORT_STATE_FILE), state)
         left = unreported_counts(p)[0]
+    if a.json:
+        OUT.result({"ok": True, "written": True, "file": path, "items": len(items),
+                    "error_groups": len(groups), "remaining_error_groups": left})
+        return EXIT_OK
     OUT.text("Kit problems written: %s" % path)
     OUT.text("Read the items at the top, then give the file to the kit maintainer (the session that updates "
              "AgentKit). It holds %d new item(s) and %d new error group(s)." % (len(items), len(groups)))
@@ -826,6 +838,8 @@ def cmd_pystub(ctx, a):
     path = os.path.join(p.dir, *PYSTUB_REL)
     if OUT.dry_run:
         OUT.info("(dry run: would search %s)" % path)
+        if a.json:
+            OUT.result({"ok": True, "dry_run": True, "file": path, "pattern": a.pattern})
         return EXIT_OK
     if not os.path.isfile(path):
         raise UakError("no Python stub file at %s" % path, EXIT_ENV,
@@ -886,16 +900,47 @@ class _OnceAction(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
-def build_parser():
+def _argv_wants_json(argv):
+    """True when `argv` requests --json output for a non-hook command (and not -h/--help/--version)."""
+    args = list(argv or ())
+    if any(tok in ("-h", "--help", "--version") for tok in args):
+        return False
+    if "--json" not in args:
+        return False
+    sub = None
+    for tok in args:
+        if tok == "--":
+            break
+        if not tok.startswith("-"):
+            sub = tok
+            break
+    return sub != "hook"
+
+
+class _UakParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        self._json_errors = bool(kwargs.pop("json_errors", False))
+        argparse.ArgumentParser.__init__(self, *args, **kwargs)
+
+    def error(self, message):
+        if self._json_errors:
+            sys.stderr.write("%s: error: %s\n" % (self.prog, message))
+            print(json.dumps({"ok": False, "error": message, "exit_code": EXIT_USAGE}, indent=2, sort_keys=True))
+            self.exit(EXIT_USAGE)
+        argparse.ArgumentParser.error(self, message)
+
+
+def build_parser(json_errors=False):
     # allow_abbrev=False: `--rest --tas` must not mean `--restore --task`, which the hooks' ask rules would miss
-    ap = argparse.ArgumentParser(prog="uak", description="UE AgentKit: build, test and run this Unreal project.",
-                                 allow_abbrev=False)
+    ap = _UakParser(prog="uak", description="UE AgentKit: build, test and run this Unreal project.",
+                    allow_abbrev=False, json_errors=json_errors)
     ap.add_argument("--version", action="version", version="uak %s" % UAK_VERSION)
     _common(ap, False)
-    sp = ap.add_subparsers(dest="command", metavar="COMMAND")
+    sp = ap.add_subparsers(dest="command", metavar="COMMAND", parser_class=_UakParser)
 
     def add(name, func, help_text):
-        p = sp.add_parser(name, help=help_text, description=help_text, allow_abbrev=False)
+        p = sp.add_parser(name, help=help_text, description=help_text, allow_abbrev=False,
+                          json_errors=json_errors and name != "hook")
         _common(p, True)
         p.set_defaults(func=func)
         return p
@@ -1171,12 +1216,15 @@ def main(argv=None):
     _setup_streams()
     if argv and argv[0] == "_job":
         return job_runner(argv[1] if len(argv) > 1 else "")
-    parser = build_parser()
+    parser = build_parser(json_errors=_argv_wants_json(argv))
     args = parser.parse_args(argv)
     OUT.dry_run = bool(getattr(args, "dry_run", False)) or os.environ.get("UAK_DRY_RUN", "") not in ("", "0")
     OUT.json_mode = bool(getattr(args, "json", False)) or getattr(args, "command", None) == "mcp-proxy"
     if not getattr(args, "command", None):
-        parser.print_help()
+        if getattr(args, "json", False):
+            OUT.result({"ok": False, "error": "no command given", "exit_code": EXIT_USAGE})
+        else:
+            parser.print_help()
         return EXIT_USAGE
     ctx = Context(args)
     try:

@@ -2322,11 +2322,48 @@ def _read_report_input(a):
     return text.replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
-def report_facts(ctx, project):
+def report_facts(ctx, project, as_json=False):
     """`uak report --facts`: what the report is built from, in one place: the task (name, start, changelist), its
     time and runs, the files the hooks logged in it, and the version-control command to compare with."""
     session = load_session(project)
     name = session.get("task_name") or ""
+    vcs = cfg_get(project.config, "vcs") or ""
+    vcs_hint = {
+        "perforce": "`p4 opened` (files opened in Perforce)", "plastic": "`cm status` (files checked out in Plastic)",
+        "git": "`git status --short` (files modified or staged in git)"}.get(
+        vcs, "no version control: compare file timestamps")
+    if as_json:
+        since = session.get("task_started")
+        entries = read_touched(project)
+        if since:
+            entries = [e for e in entries if str(e.get("t", "")) >= since]
+        lost = touched_dropped(entries)
+        entries = [e for e in entries if e.get("event") != "trimmed"]
+        summary = touched_summary(project, entries, since=since)
+        summary["dropped_lines"] = lost
+        files = {}
+        commands, blocked = [], []
+        for e in entries:
+            if e.get("event") == "pre-tool":
+                blocked.append(e)
+            elif str(e.get("event", "")).startswith("subagent"):
+                continue
+            elif e.get("kind") == "vcs":
+                commands.append(e)
+            else:
+                for rel in e.get("paths") or []:
+                    info = files.setdefault(rel, {"path": rel, "count": 0, "who": [], "tools": [],
+                                                  "first": e.get("t"), "last": e.get("t")})
+                    info["count"] += 1
+                    info["last"] = e.get("t")
+                    for key, value in (("who", e.get("who")), ("tools", e.get("tool"))):
+                        if value and value not in info[key]:
+                            info[key].append(value)
+        OUT.result({"ok": True, "task_name": name or None, "task_started": since,
+                    "task_cl": session.get("task_cl"), "summary": summary,
+                    "files": sorted(files.values(), key=lambda x: x["path"]),
+                    "vcs_commands": commands, "blocked": blocked, "vcs": vcs or None, "vcs_compare": vcs_hint})
+        return EXIT_OK
     OUT.text("Task: %s (started %s)" % (name or "no name: `uak start \"<task name>\"` names it",
                                         session.get("task_started") or "unknown"))
     if session.get("task_cl"):
@@ -2337,12 +2374,8 @@ def report_facts(ctx, project):
     OUT.text("")
     OUT.text("Files the hooks logged in this task (agents without hooks are not in it):")
     cmd_touched(ctx, argparse.Namespace(**dict(vars(args), summary=False)))
-    vcs = cfg_get(project.config, "vcs") or ""
     OUT.text("")
-    OUT.text("Compare with version control: %s" % {
-        "perforce": "`p4 opened` (files opened in Perforce)", "plastic": "`cm status` (files checked out in Plastic)",
-        "git": "`git status --short` (files modified or staged in git)"}.get(
-        vcs, "no version control: compare file timestamps"))
+    OUT.text("Compare with version control: %s" % vcs_hint)
     return EXIT_OK
 
 
@@ -2352,13 +2385,20 @@ def cmd_report(ctx, a):
     built from; `--show` prints the last one."""
     p = ctx.project()
     if a.facts:
-        return report_facts(ctx, p)
+        return report_facts(ctx, p, as_json=bool(a.json))
     if a.show:
         doc = load_json_or(os.path.join(p.local_dir, PLANNED_REPORT_FILE_NAME if a.plan else REPORT_FILE_NAME), None)
         if not isinstance(doc, dict) or not isinstance(doc.get("body"), str):
-            OUT.text("No %s attached yet." % ("planned report" if a.plan else "report"))
+            if a.json:
+                OUT.result({"ok": True, "plan": bool(a.plan), "present": False, "body": None})
+            else:
+                OUT.text("No %s attached yet." % ("planned report" if a.plan else "report"))
             return EXIT_OK
-        OUT.text(doc["body"])
+        if a.json:
+            OUT.result({"ok": True, "plan": bool(a.plan), "present": True, "body": doc["body"],
+                        "time": doc.get("time"), "session": doc.get("session")})
+        else:
+            OUT.text(doc["body"])
         return EXIT_OK
     body = _read_report_input(a)
     what = "planned report" if a.plan else "report"
@@ -2371,9 +2411,16 @@ def cmd_report(ctx, a):
         raise UakError("this is not a %s: its first line is the \"Task: ...\" line of the `report` skill's template; "
                        "nothing was attached" % what, EXIT_USAGE)
     if OUT.dry_run:
-        OUT.text("would attach the %s (%d lines) to the task in the overlay window" % (what, body.count("\n") + 1))
+        if a.json:
+            OUT.result({"ok": True, "dry_run": True, "plan": bool(a.plan), "lines": body.count("\n") + 1})
+        else:
+            OUT.text("would attach the %s (%d lines) to the task in the overlay window" % (what, body.count("\n") + 1))
         return EXIT_OK
     attach_report(p, body, planned=a.plan, session=os.environ.get(SESSION_ENV, ""))
+    if a.json:
+        OUT.result({"ok": True, "plan": bool(a.plan), "attached": True, "lines": body.count("\n") + 1,
+                    "overlay_on": bool(overlay_on(p))})
+        return EXIT_OK
     OUT.text("The %s is attached to the task in the overlay window. Do not repeat it in the chat." % what)
     if not overlay_on(p):
         OUT.text("(The overlay is switched off in this project: `uak report --show%s` prints it.)" % (
@@ -3014,27 +3061,33 @@ def cmd_overlay(ctx, a):
         return EXIT_OK
     if a.reset:
         # the window is somewhere it cannot be seen or reached (a screen that is gone): back to its first place
+        running = overlay_running(p)
         if not OUT.dry_run:
             ensure_dir(p.local_dir)
-            if overlay_running(p):
+            if running:
                 _write_small(os.path.join(p.local_dir, "overlay.stop"), "reset\n")
             else:
                 doc = load_json_or(os.path.join(p.local_dir, "overlay.json"), None)
                 if isinstance(doc, dict) and doc.pop("geometry", None) is not None:
                     write_json_atomic(os.path.join(p.local_dir, "overlay.json"), doc)
         OUT.info("The overlay window moves back to the lower right corner of your main screen%s."
-                 % ("" if overlay_running(p) else " the next time it opens"))
+                 % ("" if running else " the next time it opens"))
+        if a.json:
+            OUT.result({"ok": True, "action": "reset", "running": running, "dry_run": OUT.dry_run})
         return EXIT_OK
     if a.delete_task is not None:
         return _overlay_delete_task(p, a)
     if a.history or a.clear_history is not None:
         return _overlay_history(p, a)
     if a.stop:
+        running = overlay_running(p)
         if not OUT.dry_run:
             ensure_dir(p.local_dir)
             _write_small(os.path.join(p.local_dir, "overlay.stop"), "stop\n")
-        OUT.info("The overlay window closes within a second." if overlay_running(p) else
+        OUT.info("The overlay window closes within a second." if running else
                  "No overlay window of this project is open.")
+        if a.json:
+            OUT.result({"ok": True, "action": "stop", "was_running": running, "dry_run": OUT.dry_run})
         return EXIT_OK
     if a.text:
         lines = activity_text(p, a.lines)
@@ -3064,18 +3117,26 @@ def cmd_overlay(ctx, a):
         if a.demo:
             OUT.info("The overlay window of this project is open already (close it with `uak overlay --stop`, then "
                      "start the demo).")
+            if a.json:
+                OUT.result({"ok": True, "action": "already_running", "demo": True, "dry_run": OUT.dry_run})
             return EXIT_OK
         # 7.1: the window may be minimized, or behind other windows: it watches for this file and comes back
         if OUT.dry_run:
             OUT.info("The overlay window of this project is open already. Would ask it to come to the front.")
+            if a.json:
+                OUT.result({"ok": True, "action": "show", "already_running": True, "dry_run": True})
             return EXIT_OK
         ensure_dir(p.local_dir)
         _write_small(os.path.join(p.local_dir, "overlay.show"), "show\n")
         OUT.info("The overlay window of this project is open already. It comes to the front within a second, also "
                  "when it was minimized.")
+        if a.json:
+            OUT.result({"ok": True, "action": "show", "already_running": True, "dry_run": False})
         return EXIT_OK
     if OUT.dry_run:
         OUT.info("Would start the overlay window.")
+        if a.json:
+            OUT.result({"ok": True, "action": "start", "demo": bool(a.demo), "dry_run": True})
         return EXIT_OK
     started, why = overlay_launch(p, fresh=True, extra=["--demo"] if a.demo else [])
     if not started:
@@ -3084,10 +3145,14 @@ def cmd_overlay(ctx, a):
     if why == "app":
         OUT.info("The UE AgentKit app shows this project's overlay as a tab (it opens if it was not open). "
                  "`uak overlay --stop` closes the tab.")
+        if a.json:
+            OUT.result({"ok": True, "action": "start", "host": "app", "demo": bool(a.demo)})
         return EXIT_OK
     OUT.info("Overlay window started%s. Drag it anywhere, resize it at its lower right corner, double-click for the "
              "small view, right-click for the menu. The \"-\" button in its top bar minimizes it (`uak overlay` "
              "brings it back). `uak overlay --stop` closes it." % (" (demo)" if a.demo else ""))
+    if a.json:
+        OUT.result({"ok": True, "action": "start", "host": "standalone", "demo": bool(a.demo)})
     return EXIT_OK
 
 
@@ -3110,17 +3175,24 @@ def _overlay_delete_task(p, a):
         raise UakError("%s is still running: it can be deleted once it has ended." % what, EXIT_USAGE)
     if OUT.dry_run:
         OUT.info("Would delete %s (%d lines)." % (what, would["lines"]))
+        if a.json:
+            OUT.result(dict(would, ok=True, dry_run=True, deleted=False))
         return EXIT_OK
     if not would["lines"]:
         OUT.info("Nothing to delete: no lines of %s." % what)
+        if a.json:
+            OUT.result(dict(would, ok=True, deleted=False))
         return EXIT_OK
     if not a.yes:
         if not sys.stdin or not sys.stdin.isatty():
             raise UakError("deleting %s needs a yes: add --yes." % what, EXIT_USAGE)
-        sys.stdout.write("Delete %s? It cannot be brought back. Type yes: " % what)
-        sys.stdout.flush()
+        prompt_out = sys.stderr if a.json else sys.stdout
+        prompt_out.write("Delete %s? It cannot be brought back. Type yes: " % what)
+        prompt_out.flush()
         if sys.stdin.readline().strip().lower() not in ("y", "yes"):
             OUT.info("Nothing deleted.")
+            if a.json:
+                OUT.result({"ok": True, "deleted": False, "cancelled": True})
             return EXIT_OK
     done = delete_task(p, a.delete_task or "", t0, t1)
     clear_changes(p, None, session=a.delete_task or "", span=(t0, t1))      # 9.8: that task's kept changes too
@@ -3166,14 +3238,19 @@ def _overlay_history(p, a):
     if OUT.dry_run or not (would["files"] or would["trimmed"] or would["bytes"]):
         note = "Would delete %s: %d file%s, %s." if OUT.dry_run else "Nothing to delete (%s): %d file%s, %s."
         OUT.info(note % (what, would["files"], "" if would["files"] == 1 else "s", _size_words(would["bytes"])))
+        if a.json:
+            OUT.result(dict(would, ok=True, dry_run=OUT.dry_run, deleted=False))
         return EXIT_OK
     if not a.yes:
         if not sys.stdin or not sys.stdin.isatty():
             raise UakError("deleting %s (%s) needs a yes: add --yes." % (what, _size_words(would["bytes"])), EXIT_USAGE)
-        sys.stdout.write("Delete %s (%s)? It cannot be brought back. Type yes: " % (what, _size_words(would["bytes"])))
-        sys.stdout.flush()
+        prompt_out = sys.stderr if a.json else sys.stdout
+        prompt_out.write("Delete %s (%s)? It cannot be brought back. Type yes: " % (what, _size_words(would["bytes"])))
+        prompt_out.flush()
         if sys.stdin.readline().strip().lower() not in ("y", "yes"):
             OUT.info("Nothing deleted.")
+            if a.json:
+                OUT.result({"ok": True, "deleted": False, "cancelled": True})
             return EXIT_OK
     done = clear_history(p, cutoff)
     done["bytes"] += clear_changes(p, cutoff)       # 9.8: the kept changes of those tasks go with them
@@ -4491,6 +4568,9 @@ def cmd_touched(ctx, a):
             return True
         session = _update_session(p, _reset_task)
         OUT.info("touched-files log cleared (%s); task timer restarted at %s" % (path, session["task_started"]))
+        if a.json:
+            OUT.result({"ok": True, "action": "clear", "log": path, "task_started": session.get("task_started"),
+                        "dry_run": OUT.dry_run})
         return EXIT_OK
     if a.new_task:
         def _new_task(s):
@@ -4501,6 +4581,9 @@ def cmd_touched(ctx, a):
         session = _update_session(p, _new_task)
         OUT.info("new task started at %s (the log is kept; `uak touched` now lists only this task, --all every task)"
                  % session["task_started"])
+        if a.json:
+            OUT.result({"ok": True, "action": "new_task", "log": path, "task_started": session.get("task_started"),
+                        "dry_run": OUT.dry_run})
         return EXIT_OK
     since = a.since
     if not since and not a.all:          # the current task by default (`--new-task` marks where it starts)

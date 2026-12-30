@@ -1506,10 +1506,11 @@ def readonly_mcp_plan(det, answers, enabled, hooked=()):
     return plan
 
 
-def readonly_mcp_kept(plan, enabled, actions):
-    """{agent id: [(file, plain role name)]}: the read-only role files that should give the allowed servers but that
-    setup kept as the owner's own copy this run (the Writer's conflict or skip), so they give nothing."""
+def readonly_mcp_kept(plan, enabled, actions, workspace=None):
+    """{agent id: [(file, plain role name, has_new)]}: the read-only role files that should give the allowed servers
+    but that setup kept as the owner's own copy this run (the Writer's conflict or skip), so they give nothing."""
     kept = OrderedDict()
+    by_path = dict((a.path, a) for a in actions)
     paths = [a.path for a in actions if a.op in ("conflict", "skip")]
     for aid, names in ((plan or {}).get("grant") or {}).items():
         agents = enabled[aid].get("agents") if aid in enabled else None
@@ -1517,8 +1518,15 @@ def readonly_mcp_kept(plan, enabled, actions):
             continue
         for role, plain in (("code-reviewer", "the code reviewer"), ("kit-doctor", "the Kit Doctor")):
             rel = "%s/uak-%s%s" % (agents["dir"], role, agents.get("ext") or ".md")
-            if any(p == rel or p.endswith("/" + rel) for p in paths):
-                kept.setdefault(aid, []).append((rel, plain))
+            hit = next((p for p in paths if p == rel or p.endswith("/" + rel)), None)
+            if hit is not None:
+                new_p = hit + ".agentkit-new"
+                new_act = by_path.get(new_p)
+                has_new = (new_act is not None and new_act.op == "create") or (
+                    (new_act is None or new_act.op != "delete") and bool(workspace) and
+                    os.path.isfile(os.path.join(workspace, *new_p.split("/")))
+                )
+                kept.setdefault(aid, []).append((rel, plain, has_new))
     return kept
 
 
@@ -1557,11 +1565,17 @@ def readonly_mcp_notes(plan, enabled, kept=None):
         if why:
             parts.append("%s %s: %s." % (short_name(enabled[aid].name), "did not get" if names else "got none",
                                          "; ".join(why)))
-        for rel, plain in mine if names else []:
-            parts.append("%s's file for %s (%s) is your own copy, so it did not get %s: copy what changed from "
-                         "%s.agentkit-new into it, then run setup again." % (
-                             plain[0].upper() + plain[1:], short_name(enabled[aid].name), rel,
-                             join_names(["`%s`" % n for n in names]), rel))
+        for item in (mine if names else []):
+            rel, plain = item[0], item[1]
+            has_new = item[2] if len(item) > 2 else True
+            if has_new:
+                how = "copy what changed from %s.agentkit-new into it, then run setup again." % rel
+            else:
+                how = ("add the server to it yourself or run setup with --overwrite (setup keeps a backup of yours), "
+                       "then run setup again.")
+            parts.append("%s's file for %s (%s) is your own copy, so it did not get %s: %s" % (
+                plain[0].upper() + plain[1:], short_name(enabled[aid].name), rel,
+                join_names(["`%s`" % n for n in names]), how))
     for aid, skip in plan["skip"].items():
         if aid not in plan["grant"]:
             parts.append("%s: none, because %s." % (short_name(enabled[aid].name), skip[0][1]))

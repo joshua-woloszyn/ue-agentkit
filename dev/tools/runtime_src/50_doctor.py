@@ -795,12 +795,15 @@ def cmd_rules(ctx, a):
             raise UakError("AgentKit/custom/%s cannot be read (%s): put the file right first."
                            % (CUSTOM_RULES_FILE, bad), EXIT_FAIL)
         full = write_seal(p, rules["file_states"], rules["file_lists"])
-        OUT.text("Accepted: the rule files of this project as they are now.")
-        OUT.text("The copy is kept in %s" % full)
+        if not a.json:
+            OUT.text("Accepted: the rule files of this project as they are now.")
+            OUT.text("The copy is kept in %s" % full)
         rules = effective_rules(p)
     off = [r for r in HOOK_RULE_IDS if not rules["states"].get(r, True)]
-    doc = {"off": off, "lists": rules["lists"], "accepted_copy": rules["sealed"], "not_accepted": rules["diff"],
-           "problems": rules["problems"]}
+    doc = {"ok": True, "off": off, "lists": rules["lists"], "accepted_copy": rules["sealed"],
+           "not_accepted": rules["diff"], "problems": rules["problems"]}
+    if a.accept:
+        doc["accepted"] = True
     if a.json:
         OUT.result(doc)
         return EXIT_OK
@@ -1320,6 +1323,30 @@ def readonly_mcp_missing_files(ws, agent, name):
     return out
 
 
+def _manifest_kept_file(p, ws, rel):
+    """True when AgentKit/manifest.json shows `rel` was kept as the owner's own modified copy (even if no
+    .agentkit-new file sits beside it because setup skipped writing a duplicate copy)."""
+    mpath = os.path.join(p.agentkit_dir, "manifest.json")
+    doc = load_json_or(mpath, {}) or {}
+    entries = doc.get("entries") if isinstance(doc, dict) else None
+    if not isinstance(entries, list):
+        return False
+    ent = next((e for e in entries if isinstance(e, dict) and e.get("kind") == "file" and
+                (e.get("path") == rel or str(e.get("path") or "").endswith("/" + rel))), None)
+    if not ent:
+        return False
+    if ent.get("conflict"):
+        return True
+    want = ent.get("sha")
+    if not want:
+        return True
+    try:
+        text = read_text(os.path.join(ws, *rel.split("/"))).replace("\r\n", "\n").replace("\r", "\n")
+    except (OSError, IOError, ValueError):
+        return False
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:len(want)] != want
+
+
 def _doctor_readonly_mcp(checks, p):
     """One line on the MCP servers the owner let the read-only roles use (setup's --readonly-mcp; nothing when there
     are none): which agents give them to the code reviewer and the Kit Doctor, and a warning for a name that is in no
@@ -1363,14 +1390,18 @@ def _doctor_readonly_mcp(checks, p):
                 continue
             missing = readonly_mcp_missing_files(ws, a, name)
             for rel, plain in missing:
-                # 6.2: "your own copy" only when setup really kept the owner's file (it then wrote X.agentkit-new
-                # next to it). Else setup has not run since the server came into the MCP file, or setup's notes
-                # said why it did not give it: the copy advice would point at a file that is not there.
+                # 6.2 / 10.52: "your own copy" when setup kept the owner's file (with X.agentkit-new beside it, or
+                # recorded as modified/conflicting in manifest.json when AgentKit's output did not change again).
                 if os.path.isfile(os.path.join(ws, *(rel + ".agentkit-new").split("/"))):
                     bad.append(("`%s`: %s's file for %s (%s) is your own copy and does not give it, so %s gets "
                                 "nothing from it" % (name, plain, READONLY_MCP_AGENT_NAMES[a], rel, plain),
                                 "Copy what changed from %s.agentkit-new into %s (setup writes that copy when it "
                                 "keeps yours), then run setup again." % (rel, rel)))
+                elif _manifest_kept_file(p, ws, rel):
+                    bad.append(("`%s`: %s's file for %s (%s) is your own copy and does not give it, so %s gets "
+                                "nothing from it" % (name, plain, READONLY_MCP_AGENT_NAMES[a], rel, plain),
+                                "Add the server to %s yourself or run setup with --overwrite (setup keeps a backup "
+                                "of yours), then run setup again." % rel))
                 else:
                     waiting = True
                     bad.append(("`%s`: %s's file for %s (%s) does not give it yet, so %s gets nothing from it. "

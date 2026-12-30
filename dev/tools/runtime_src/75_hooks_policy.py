@@ -4250,8 +4250,22 @@ def start_folder_note(project, cwd):
     here = os.path.realpath(cwd)
     if os.path.normcase(here) == os.path.normcase(ws):
         return ""
-    return ("This session was started in %s, not in %s, the folder AgentKit was set up for: paths in AGENTS.md and "
-            "the rules are written from %s." % (here, ws, ws))
+    proj_real = os.path.realpath(project.dir)
+    ws_nc = os.path.normcase(ws).rstrip(os.sep)
+    proj_nc = os.path.normcase(proj_real).rstrip(os.sep)
+    here_nc = os.path.normcase(here).rstrip(os.sep)
+    inside_ws = here_nc == ws_nc or here_nc.startswith(ws_nc + os.sep)
+    inside_proj = here_nc == proj_nc or here_nc.startswith(proj_nc + os.sep)
+    extra = ""
+    if not inside_ws and not inside_proj:
+        eng = project.engine_root_hint()
+        if eng and os.path.isdir(eng):
+            eng_nc = os.path.normcase(os.path.realpath(eng)).rstrip(os.sep)
+            if here_nc == eng_nc or here_nc.startswith(eng_nc + os.sep):
+                extra = (" (inside the Unreal Engine folder; e.g. launched from the editor or Unreal Assistant "
+                         "panel - run project commands from %s)" % ws)
+    return ("This session was started in %s, not in %s, the folder AgentKit was set up for%s: paths in AGENTS.md "
+            "and the rules are written from %s." % (here, ws, extra, ws))
 
 
 def _session_context(project, session=None, crashes=None, cwd=None):

@@ -154,7 +154,14 @@ def _plugin_build(ctx, a, package_dir, label):
     rc = run_foreground(cmd, cwd=p.dir)
     if rc != 0:
         OUT.error("BuildPlugin failed (exit code %s)" % rc)
+        if getattr(a, "json", False):
+            OUT.result({"ok": False, "kind": "plugin", "plugin": p.name, "platform": plat,
+                        "package_dir": package_dir, "dry_run": OUT.dry_run, "exit_code": EXIT_FAIL,
+                        "tool_exit_code": rc})
         return EXIT_FAIL
+    if getattr(a, "json", False):
+        OUT.result({"ok": True, "kind": "plugin", "plugin": p.name, "platform": plat,
+                    "package_dir": package_dir, "dry_run": OUT.dry_run, "exit_code": EXIT_OK})
     return EXIT_OK
 
 
@@ -170,6 +177,9 @@ def _try_live_coding(ctx, a, st):
             announce_mcp(p.editor_url, "tools/call",
                          "ue_live_coding_compile" if p.editor_link == "bridge"
                          else "call_tool LiveCodingToolset.LiveCodingToolset.CompileLiveCoding")
+            if getattr(a, "json", False):
+                OUT.result({"ok": True, "mode": "live_coding", "editor_link": p.editor_link,
+                            "dry_run": True, "exit_code": EXIT_OK})
             return EXIT_OK
         client = McpClient(p.editor_url, timeout=900)
         try:
@@ -184,17 +194,24 @@ def _try_live_coding(ctx, a, st):
                 if ok is None and asynchronous:
                     OUT.info("Live Coding compile requested; waiting for LogLiveCoding results ...")
                     ok, text = wait_live_coding_log(client, 900, marker)
-                if text:
+                if text and not getattr(a, "json", False):
                     OUT.text(text)
                 if ok is None:
                     OUT.warn("could not determine the Live Coding result; check `uak logs --errors`")
+                    if getattr(a, "json", False):
+                        OUT.result({"ok": False, "mode": "live_coding", "output": text, "exit_code": EXIT_FAIL,
+                                    "error": "could not determine the Live Coding result"})
                     return EXIT_FAIL
                 OUT.info("Note: Live Coding cannot apply header/reflection changes (new UPROPERTY/UFUNCTION/"
                          "UCLASS); close the editor and run a full build for those.")
                 if not ok:
                     OUT.error("Live Coding compile failed (see the Live Coding console or `uak logs --errors`)")
+                    if getattr(a, "json", False):
+                        OUT.result({"ok": False, "mode": "live_coding", "output": text, "exit_code": EXIT_FAIL})
                     return EXIT_FAIL
                 OUT.info("Live Coding compile succeeded.")
+                if getattr(a, "json", False):
+                    OUT.result({"ok": True, "mode": "live_coding", "output": text, "exit_code": EXIT_OK})
                 return EXIT_OK
         except McpUnreachable as e:
             OUT.warn(e.message)
@@ -210,6 +227,9 @@ def _try_live_coding(ctx, a, st):
               "Coding owns the build).")
     OUT.info("Options: press Ctrl+Alt+F11 in the editor for Live Coding; close the editor and re-run "
              "`uak build`; or pass --force to build anyway.")
+    if getattr(a, "json", False):
+        OUT.result({"ok": False, "mode": "live_coding", "exit_code": EXIT_USAGE,
+                    "error": "refusing a full editor build while the editor is running"})
     return EXIT_USAGE
 
 
@@ -233,6 +253,8 @@ def cmd_build(ctx, a):
         plugins = code_plugins(p)
         if not plugins or ttype != "editor":
             OUT.info("Blueprint-only project (no Source/*.Target.cs): nothing to compile.")
+            if a.json:
+                OUT.result({"ok": True, "skipped": True, "reason": "Blueprint-only project", "exit_code": EXIT_OK})
             return EXIT_OK
         # the editor target of the engine itself, built for this project: that compiles the project's code plugins
         tname = "UnrealEditor" if e.major >= 5 else "UE4Editor"
@@ -251,15 +273,24 @@ def cmd_build(ctx, a):
     base = e.build_tool() + [tname, plat, config, "-Project=" + p.uproject, "-WaitMutex", "-FromMsBuild"]
     cmds = ([base + ["-Clean"]] if a.clean else []) + [base]
     if a.background:
-        start_job(p, "build", cmds, p.dir)
+        jid = start_job(p, "build", cmds, p.dir)
+        if a.json:
+            OUT.result({"ok": True, "background": True, "job_id": jid, "target": tname, "platform": plat,
+                        "config": config, "dry_run": OUT.dry_run, "exit_code": EXIT_OK})
         return EXIT_OK
     for cmd in cmds:
         rc = run_foreground(cmd, cwd=p.dir)
         if rc != 0:
             OUT.error("build of %s failed (exit code %s)" % (tname, rc))
+            if a.json:
+                OUT.result({"ok": False, "target": tname, "platform": plat, "config": config,
+                            "dry_run": OUT.dry_run, "exit_code": EXIT_FAIL, "tool_exit_code": rc})
             return EXIT_FAIL
     if not OUT.dry_run:
         OUT.info("Build of %s %s %s succeeded." % (tname, plat, config))
+    if a.json:
+        OUT.result({"ok": True, "target": tname, "platform": plat, "config": config,
+                    "dry_run": OUT.dry_run, "exit_code": EXIT_OK})
     return EXIT_OK
 
 
@@ -281,7 +312,11 @@ def cmd_gen_project_files(ctx, a):
     cmd = e.build_tool() + ["-projectfiles", "-project=" + p.uproject, "-game", "-progress"]
     cmd.append("-rocket" if e.installed else "-engine")
     rc = run_foreground(cmd, cwd=p.dir)
-    return EXIT_OK if rc == 0 else EXIT_FAIL
+    code = EXIT_OK if rc == 0 else EXIT_FAIL
+    if a.json:
+        OUT.result({"ok": code == EXIT_OK, "dry_run": OUT.dry_run, "command": cmd, "exit_code": code,
+                    "tool_exit_code": rc})
+    return code
 
 
 def find_windows_clang():
@@ -388,13 +423,16 @@ def cmd_clangdb(ctx, a):
                     "find that Visual Studio version, name the installed one (e.g. --compiler VisualStudio2022) "
                     "and run `doctor`.")
         raise UakError("UBT GenerateClangDatabase failed (exit code %s)" % rc, EXIT_FAIL, hint)
+    out = os.path.join(p.dir, "compile_commands.json")
     if not OUT.dry_run:
-        out = os.path.join(p.dir, "compile_commands.json")
         engine_copy = os.path.join(e.root, "compile_commands.json")
         if (not os.path.isfile(out) or os.path.getmtime(out) < started) and os.path.isfile(engine_copy) \
                 and os.path.getmtime(engine_copy) >= started:
             shutil.copyfile(engine_copy, out)  # older UBT ignores -OutputDir
         OUT.info("Wrote %s" % out)
+    if a.json:
+        OUT.result({"ok": True, "dry_run": OUT.dry_run, "target": tname, "platform": plat,
+                    "config": a.config or "Development", "output": out, "exit_code": EXIT_OK})
     return EXIT_OK
 
 
@@ -487,6 +525,9 @@ def _cmd_test_run(ctx, a, p):
              % (filt, timeout, "; Saved/ isolated in %s" % _isolated_userdir(p) if isolated else ""))
     rc, timed_out = run_logged(cmd, log_path, cwd=p.dir, echo=_test_echo, timeout=timeout)
     if OUT.dry_run:
+        if a.json:
+            OUT.result({"ok": True, "dry_run": True, "mode": "headless", "filter": filt,
+                        "report_dir": report_dir, "log": log_path, "command": cmd, "exit_code": EXIT_OK})
         return EXIT_OK
     result = {"filter": filt, "report_dir": report_dir, "log": log_path, "editor_exit_code": rc,
               "timed_out": timed_out}

@@ -85,6 +85,77 @@ def claude_server_spelling(name):
     return re.sub(r"[^A-Za-z0-9_-]", "_", str(name or ""))
 
 
+EMPTY_JSON_FORMATS = ("antigravity", "gemini")
+
+
+def _posix_walk_up(env_var, agent, extra="", missing_json=""):
+    """Build a POSIX sh hook command that starts from ${env_var} (converting Windows drive/UNC paths for Git Bash
+    without disturbing POSIX paths containing literal backslashes), walks up to find {uak}, falls back to $PWD if
+    not found, and exits cleanly with host-appropriate output when launched outside any AgentKit workspace."""
+    if env_var:
+        init = (
+            'd="${{%s}}"; [ -n "$d" ] || d="$PWD"; '
+            'case "$d" in [A-Za-z]:\\\\*|\\\\\\\\*) '
+            'd="$(cygpath -u "$d" 2>/dev/null || printf \'%%s\' "$d" | tr \'\\\\\' \'/\')" ;; esac; '
+            % env_var
+        )
+        fallback = (
+            'if [ ! -f "$d/{uak}" ]; then d="$PWD"; '
+            'while [ ! -f "$d/{uak}" ] && [ "$d" != "${{d%/*}}" ]; do d="${{d%/*}}"; done; fi; '
+        )
+    else:
+        init = 'd="$PWD"; '
+        fallback = ''
+    if missing_json:
+        # missing_json is pre-escaped for str.format (e.g. "{{}}" or '{{"continue": true}}')
+        miss = "{{ printf '%s\\n'; exit 0; }}" % missing_json
+    else:
+        miss = "exit 0"
+    return (
+        init +
+        'while [ ! -f "$d/{uak}" ] && [ "$d" != "${{d%/*}}" ]; do d="${{d%/*}}"; done; ' +
+        fallback +
+        '[ -f "$d/{uak}" ] || %s; ' % miss +
+        'exec sh "$d/{uak}" hook {event} --agent %s%s' % (agent, extra)
+    )
+
+
+def _win_py_walk_up(env_var, missing_json=""):
+    """Single-line Python -c launcher that resolves uak.py by checking sys.argv[1] first, then walking up from
+    env_var and os.getcwd() (deduplicated). Uses zero double quotes, $, backticks or newlines so it also embeds
+    safely inside PowerShell single quotes. Literal braces are doubled for str.format()."""
+    miss = "(print('%s'),sys.exit(0))" % missing_json if missing_json else "sys.exit(0)"
+    code = (
+        "import os,sys,runpy;"
+        "r=sys.argv[1];"
+        "e=os.environ.get('%s','');"
+        "q=r[len(e):].lstrip('/\\\\') if e and r.lower().startswith(e.lower()) "
+        "else (r.split('}/',1)[1] if r.startswith('${') and '}/' in r else r.lstrip('/\\\\'));"
+        "a=lambda d:[d]+(a(os.path.dirname(d)) if os.path.dirname(d)!=d else []);"
+        "f=next((p for p in [r]+[os.path.join(d,q) for s in dict.fromkeys((e,os.getcwd())) if s "
+        "for d in a(os.path.abspath(s))] if os.path.isfile(p)),None);"
+        "%s if not f else None;"
+        "sys.argv=[f]+sys.argv[2:];runpy.run_path(f,run_name='__main__')"
+    ) % (env_var, miss)
+    return code.replace("{", "{{").replace("}", "}}")
+
+
+def _ps_single_literal(text):
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+def _antigravity_cmd_chain(levels=8):
+    """Build an 8-level quote-free cmd.exe walk-up chain (. through 7 parent folders) with `else (echo {})`."""
+    parts = []
+    for depth in range(levels):
+        prefix = "..\\" * depth
+        p = prefix + "{uak_cmd}"
+        head = "if exist" if depth == 0 else "else if exist"
+        parts.append("%s %s (%s hook {event} --agent antigravity)" % (head, p, p))
+    parts.append("else (echo {{}})")
+    return " ".join(parts)
+
+
 BUILTIN = [
     # ---------------------------------------------------------------- tier A (golden-tested)
     {
@@ -124,17 +195,16 @@ BUILTIN = [
         # launcher path as that folder sees it: a session started next to the .uproject has the walls too.
         # .claude/settings.local.json (local files) is read from the git repository's root when Claude Code starts in
         # a subfolder (2.1.211 or newer, not on Windows), while $CLAUDE_PROJECT_DIR is still the start folder: the
-        # local-files line ("command_local") therefore looks for the launcher in the start folder and then in each
-        # folder above it, so it works from any folder of the repository.
+        # hook lines therefore look for the launcher in the start folder, walk up to the workspace, fall back to $PWD,
+        # and exit 0 cleanly if no launcher exists.
         # The variable is spelled "${CLAUDE_PROJECT_DIR}" inside double quotes, as the hooks page asks for a shell-form
         # line ("Reference scripts by path"): `sh` reads it like the bare spelling 5.8 wrote, and it is the one
         # spelling Claude Code rewrites for PowerShell.
         "hooks": {"path": ".claude/settings.json", "key": ["hooks"], "format": "claude", "project_copy": True,
-                  "command": "sh \"${{CLAUDE_PROJECT_DIR}}/{uak}\" hook {event} --agent claude", "attribution": True,
-                  "command_local": "d=\"${{CLAUDE_PROJECT_DIR}}\"; while [ ! -f \"$d/{uak}\" ] && [ \"$d\" != \"${{d%/*}}\" ]; "
-                                   "do d=\"${{d%/*}}\"; done; sh \"$d/{uak}\" hook {event} --agent claude",
-                  "command_exec": ["{python}", "-X", "utf8", "${{CLAUDE_PROJECT_DIR}}/{uak}.py", "hook", "{event}",
-                                   "--agent", "claude"],
+                  "command": _posix_walk_up("CLAUDE_PROJECT_DIR", "claude"), "attribution": True,
+                  "command_local": _posix_walk_up("CLAUDE_PROJECT_DIR", "claude"),
+                  "command_exec": ["{python}", "-X", "utf8", "-c", _win_py_walk_up("CLAUDE_PROJECT_DIR"),
+                                   "${{CLAUDE_PROJECT_DIR}}/{uak}.py", "hook", "{event}", "--agent", "claude"],
                   "events": [{"name": "PreToolUse", "event": "pre-tool",
                               "matcher": "Edit|Write|NotebookEdit|Bash|PowerShell|Monitor", "timeout": 20},
                              {"name": "PreToolUse", "event": "pre-tool", "matcher": CLAUDE_MCP_MATCHER,
@@ -327,7 +397,9 @@ BUILTIN = [
         # afterShellExecution feed the touched-files log. Cursor's "ask" is not reliably enforced, so uak answers
         # deny with instructions instead (HUMAN_OK_MARKER). $CURSOR_PROJECT_DIR is set for hook processes.
         "hooks": {"path": ".cursor/hooks.json", "key": ["hooks"], "format": "cursor",
-                  "command": "sh \"$CURSOR_PROJECT_DIR/{uak}\" hook {event} --agent cursor --cursor-event {name}",
+                  "command": _posix_walk_up("CURSOR_PROJECT_DIR", "cursor", extra=" --cursor-event {name}"),
+                  "command_prompt": _posix_walk_up("CURSOR_PROJECT_DIR", "cursor", extra=" --cursor-event {name}",
+                                                   missing_json='{{"continue": true}}'),
                   "events": [{"name": "preToolUse", "event": "pre-tool", "timeout": 20},
                              {"name": "afterFileEdit", "event": "post-tool", "timeout": 20},
                              {"name": "afterShellExecution", "event": "post-tool", "timeout": 20},
@@ -397,9 +469,10 @@ BUILTIN = [
         # was denied. The line now reads the real variable inside double quotes (the ${...} spelling, which the text
         # replace does not touch), so the whole launcher path is one word whatever it holds.
         "hooks": {"path": ".gemini/settings.json", "key": ["hooks"], "format": "gemini", "project_copy": True,
-                  "command": "sh \"${{GEMINI_PROJECT_DIR}}/{uak}\" hook {event} --agent gemini",
-                  "command_powershell": "& {python_ps} -X utf8 \"$env:GEMINI_PROJECT_DIR/{uak_ps}.py\" hook {event} "
-                                        "--agent gemini",
+                  "command": _posix_walk_up("GEMINI_PROJECT_DIR", "gemini", missing_json="{{}}"),
+                  "command_powershell": "& {python_ps} -X utf8 -c " +
+                                        _ps_single_literal(_win_py_walk_up("GEMINI_PROJECT_DIR", missing_json="{}")) +
+                                        " \"$env:GEMINI_PROJECT_DIR/{uak_ps}.py\" hook {event} --agent gemini",
                   "events": [{"name": "BeforeTool", "event": "pre-tool", "matcher": "write_file|replace|run_shell_command",
                               "timeout": 20},
                              {"name": "AfterTool", "event": "post-tool", "matcher": "write_file|replace|run_shell_command",
@@ -475,10 +548,8 @@ BUILTIN = [
         # PostToolUse.result, so uak attributes subagent calls and counts specialist runs.
         "hooks": {"path": ".agents/hooks.json", "key": [ANTIGRAVITY_HOOK_NAME], "format": "antigravity",
                   "project_copy": "non_git", "attribution": True, "counts_runs": True,
-                  "command": "d=\"$PWD\"; while [ ! -f \"$d/{uak}\" ] && [ \"$d\" != \"${{d%/*}}\" ]; "
-                             "do d=\"${{d%/*}}\"; done; sh \"$d/{uak}\" hook {event} --agent antigravity",
-                  "command_cmd": "if exist ..\\{uak_cmd} (..\\{uak_cmd} hook {event} --agent antigravity) else "
-                                 "({uak_cmd} hook {event} --agent antigravity)",
+                  "command": _posix_walk_up("", "antigravity", missing_json="{{}}"),
+                  "command_cmd": _antigravity_cmd_chain(8),
                   "events": [{"name": "PreToolUse", "event": "pre-tool", "matcher": "", "timeout": 20},
                              {"name": "PostToolUse", "event": "post-tool", "matcher": "", "timeout": 20},
                              {"name": "SessionStart", "event": "session-start", "timeout": 30},
@@ -579,8 +650,7 @@ BUILTIN = [
         # A launcher that is not there ends the line with 0 (no hooks), never with sh's own 2, which Droid reads as
         # "block" for every call. "project_copy": Droid started next to the .uproject reads that folder's file.
         "hooks": {"path": ".factory/hooks.json", "key": ["hooks"], "format": "claude", "project_copy": True,
-                  "command": "f=\"${{FACTORY_PROJECT_DIR}}/{uak}\"; [ -f \"$f\" ] || exit 0; "
-                             "exec sh \"$f\" hook {event} --agent factory",
+                  "command": _posix_walk_up("FACTORY_PROJECT_DIR", "factory"),
                   "events": [{"name": "PreToolUse", "event": "pre-tool", "timeout": 20},
                              {"name": "PostToolUse", "event": "post-tool",
                               "matcher": "Execute|Create|Edit|MultiEdit|ApplyPatch", "timeout": 20},
@@ -690,15 +760,12 @@ BUILTIN = [
         # at its first start in the folder).
         "hooks": {"path": ".qwen/settings.json", "key": ["hooks"], "format": "claude", "project_copy": True,
                   "attribution": True,
-                  "command": "f=\"${{QWEN_PROJECT_DIR}}/{uak}\"; [ -f \"$f\" ] || exit 0; "
-                             "exec sh \"$f\" hook {event} --agent qwen",
+                  "command": _posix_walk_up("QWEN_PROJECT_DIR", "qwen"),
                   # Qwen Code's own field: this line is for bash, also where its default shell is another (Windows)
                   "handler_extra": {"shell": "bash"},
                   # (the exec form too ends with 0 when the launcher is not there: Python's own exit code for a
                   # file it cannot open is 2, which Qwen Code reads as "block")
-                  "command_exec": ["{python}", "-X", "utf8", "-c",
-                                   "import os,sys,runpy;f=sys.argv[1];os.path.isfile(f) or sys.exit(0);"
-                                   "sys.argv=sys.argv[1:];runpy.run_path(f,run_name='__main__')",
+                  "command_exec": ["{python}", "-X", "utf8", "-c", _win_py_walk_up("QWEN_PROJECT_DIR"),
                                    "${{QWEN_PROJECT_DIR}}/{uak}.py", "hook", "{event}", "--agent", "qwen"],
                   "events": [{"name": "PreToolUse", "event": "pre-tool", "timeout": 20},
                              {"name": "PostToolUse", "event": "post-tool",
@@ -813,9 +880,9 @@ SCHEMA_KEYS = {"id", "name", "tier", "verified_against", "detect", "nested_agent
 # 9.9: "command_windows": the line a host with a per-system field runs on Windows (Codex's commandWindows, through
 # cmd.exe); "inner_quote": the `sh` line is one single-quoted word of an outer shell (Codex starts the user's own
 # shell, which need not be a POSIX one), so a single quote in the launcher's path is closed and reopened
-HOOKS_KEYS = {"path", "key", "format", "command", "command_powershell", "command_exec", "command_local",
-              "command_cmd", "command_windows", "inner_quote", "events", "attribution", "counts_runs",
-              "project_copy", "handler_extra", "no_session_line"}
+HOOKS_KEYS = {"path", "key", "format", "command", "command_prompt", "command_powershell", "command_exec",
+              "command_local", "command_cmd", "command_windows", "inner_quote", "events", "attribution",
+              "counts_runs", "project_copy", "handler_extra", "no_session_line"}
 # "claude" is also the file form of Codex (.codex/hooks.json), Qwen Code (.qwen/settings.json) and Factory Droid
 # (.factory/hooks.json): {event: [{"matcher", "hooks": [{"type": "command", "command", "timeout" in seconds}]}]}
 HOOK_FORMATS = ("claude", "cursor", "gemini", "copilot", "antigravity", "goose")
@@ -1548,7 +1615,8 @@ def hook_outputs(adapter, hooks, facts, project_copy=False):
         for ev in hooks["events"]:
             if ev.get("needs") and not facts.get(ev["needs"]):
                 continue            # 7.7: an overlay-only line, the overlay is off
-            item = OrderedDict([("command", command(ev)), ("timeout", int(ev.get("timeout", 20))),
+            tmpl = hooks.get("command_prompt") if ev.get("event") == "prompt" and hooks.get("command_prompt") else None
+            item = OrderedDict([("command", command(ev, tmpl)), ("timeout", int(ev.get("timeout", 20))),
                                 ("failClosed", False)])
             if ev.get("matcher"):
                 item["matcher"] = ev["matcher"]
@@ -1660,7 +1728,7 @@ def _cmd_line(template, uak_cmd):
     skipped a Windows hook command that had one); a path with a space or another character cmd.exe splits on gets its
     quotes, and then needs agy 1.5.8 or newer."""
     if template and re.search(r"[^A-Za-z0-9_.\\/:~-]", uak_cmd):
-        template = template.replace("..\\{uak_cmd}", "\"..\\{uak_cmd}\"").replace("({uak_cmd}", "(\"{uak_cmd}\"")
+        template = re.sub(r'(?:(?:\.\.\\)*)\{uak_cmd\}', lambda m: '"%s"' % m.group(0), template)
     return template
 
 

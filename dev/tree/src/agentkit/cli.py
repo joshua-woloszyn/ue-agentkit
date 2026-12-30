@@ -1185,7 +1185,7 @@ class Session(object):
                                     % (", ".join(refused), "It resolves" if len(refused) == 1 else "They resolve",
                                        workspace))
         ro_plan = result.facts.get("readonly_mcp") or {}
-        kept = editorlink.readonly_mcp_kept(ro_plan, enabled, plan.actions) if ro_plan and not uninstall else {}
+        kept = editorlink.readonly_mcp_kept(ro_plan, enabled, plan.actions, workspace=workspace) if ro_plan and not uninstall else {}
         if kept:
             # 6.1: a read-only role file setup kept as the owner's own copy gives none of the allowed servers; the
             # notes say so instead of naming it among the files that got them

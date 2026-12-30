@@ -240,6 +240,8 @@ def cmd_cl(ctx, a):
         cmd = ["reopen", "-c", current["number"]] + files
         announce(["p4"] + cmd)
         if OUT.dry_run:
+            if a.json:
+                OUT.result({"ok": True, "dry_run": True, "changelist": current["number"], "files": files})
             return EXIT_OK
         rc, out, err = _p4(p, cmd)
         if a.json:
@@ -250,6 +252,8 @@ def cmd_cl(ctx, a):
     if description and (a.new or not current):
         if OUT.dry_run:
             announce(["p4", "change", "-i", "(description: %s)" % description])
+            if a.json:
+                OUT.result({"ok": True, "dry_run": True, "description": description, "created": False})
             return EXIT_OK
         number = create_task_changelist(p, description)
         if a.json:

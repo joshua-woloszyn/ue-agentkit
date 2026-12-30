@@ -537,22 +537,70 @@ def kill_tree(proc):
 
 
 def run_foreground(cmd, cwd=None, env=None):
-    """Run with inherited stdio; returns the child's exit status (0 in dry-run)."""
+    """Run with inherited stdio (or stdout routed to stderr in --json mode); returns the child's exit status (0 in dry-run)."""
     announce(cmd)
     if OUT.dry_run:
         return 0
+    if not OUT.json_mode:
+        try:
+            proc = _popen(cmd, cwd=cwd, env=env)
+        except OSError as e:
+            raise UakError("could not start %s: %s" % (cmd[0], e), EXIT_ENV)
+        try:
+            return proc.wait()
+        except KeyboardInterrupt:
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                kill_tree(proc)
+            raise
+    import codecs
+    import io
+    err = sys.stderr
+    use_pipe = False
+    stdout_target = subprocess.DEVNULL
+    if err is not None:
+        try:
+            err.fileno()
+            stdout_target = err
+        except (io.UnsupportedOperation, AttributeError, ValueError, OSError):
+            if hasattr(err, "write"):
+                stdout_target = subprocess.PIPE
+                use_pipe = True
     try:
-        proc = _popen(cmd, cwd=cwd, env=env)
+        proc = _popen(cmd, cwd=cwd, env=env, stdout=stdout_target,
+                      stderr=subprocess.STDOUT if use_pipe else stdout_target)
     except OSError as e:
         raise UakError("could not start %s: %s" % (cmd[0], e), EXIT_ENV)
     try:
+        if use_pipe:
+            dec = codecs.getincrementaldecoder("utf-8")("replace")
+            while True:
+                chunk = proc.stdout.read(4096)
+                if not chunk:
+                    break
+                text = dec.decode(chunk)
+                if text:
+                    try:
+                        err.write(text)
+                    except (OSError, IOError, ValueError):
+                        pass
+            tail = dec.decode(b"", final=True)
+            if tail:
+                try:
+                    err.write(tail)
+                except (OSError, IOError, ValueError):
+                    pass
         return proc.wait()
     except KeyboardInterrupt:
-        try:
-            proc.wait(timeout=10)
-        except Exception:
-            kill_tree(proc)
+        kill_tree(proc)
         raise
+    finally:
+        if use_pipe and proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
 
 
 def run_logged(cmd, log_path, cwd=None, echo=None, timeout=None):
@@ -3000,7 +3048,14 @@ def _plugin_build(ctx, a, package_dir, label):
     rc = run_foreground(cmd, cwd=p.dir)
     if rc != 0:
         OUT.error("BuildPlugin failed (exit code %s)" % rc)
+        if getattr(a, "json", False):
+            OUT.result({"ok": False, "kind": "plugin", "plugin": p.name, "platform": plat,
+                        "package_dir": package_dir, "dry_run": OUT.dry_run, "exit_code": EXIT_FAIL,
+                        "tool_exit_code": rc})
         return EXIT_FAIL
+    if getattr(a, "json", False):
+        OUT.result({"ok": True, "kind": "plugin", "plugin": p.name, "platform": plat,
+                    "package_dir": package_dir, "dry_run": OUT.dry_run, "exit_code": EXIT_OK})
     return EXIT_OK
 
 
@@ -3016,6 +3071,9 @@ def _try_live_coding(ctx, a, st):
             announce_mcp(p.editor_url, "tools/call",
                          "ue_live_coding_compile" if p.editor_link == "bridge"
                          else "call_tool LiveCodingToolset.LiveCodingToolset.CompileLiveCoding")
+            if getattr(a, "json", False):
+                OUT.result({"ok": True, "mode": "live_coding", "editor_link": p.editor_link,
+                            "dry_run": True, "exit_code": EXIT_OK})
             return EXIT_OK
         client = McpClient(p.editor_url, timeout=900)
         try:
@@ -3030,17 +3088,24 @@ def _try_live_coding(ctx, a, st):
                 if ok is None and asynchronous:
                     OUT.info("Live Coding compile requested; waiting for LogLiveCoding results ...")
                     ok, text = wait_live_coding_log(client, 900, marker)
-                if text:
+                if text and not getattr(a, "json", False):
                     OUT.text(text)
                 if ok is None:
                     OUT.warn("could not determine the Live Coding result; check `uak logs --errors`")
+                    if getattr(a, "json", False):
+                        OUT.result({"ok": False, "mode": "live_coding", "output": text, "exit_code": EXIT_FAIL,
+                                    "error": "could not determine the Live Coding result"})
                     return EXIT_FAIL
                 OUT.info("Note: Live Coding cannot apply header/reflection changes (new UPROPERTY/UFUNCTION/"
                          "UCLASS); close the editor and run a full build for those.")
                 if not ok:
                     OUT.error("Live Coding compile failed (see the Live Coding console or `uak logs --errors`)")
+                    if getattr(a, "json", False):
+                        OUT.result({"ok": False, "mode": "live_coding", "output": text, "exit_code": EXIT_FAIL})
                     return EXIT_FAIL
                 OUT.info("Live Coding compile succeeded.")
+                if getattr(a, "json", False):
+                    OUT.result({"ok": True, "mode": "live_coding", "output": text, "exit_code": EXIT_OK})
                 return EXIT_OK
         except McpUnreachable as e:
             OUT.warn(e.message)
@@ -3056,6 +3121,9 @@ def _try_live_coding(ctx, a, st):
               "Coding owns the build).")
     OUT.info("Options: press Ctrl+Alt+F11 in the editor for Live Coding; close the editor and re-run "
              "`uak build`; or pass --force to build anyway.")
+    if getattr(a, "json", False):
+        OUT.result({"ok": False, "mode": "live_coding", "exit_code": EXIT_USAGE,
+                    "error": "refusing a full editor build while the editor is running"})
     return EXIT_USAGE
 
 
@@ -3079,6 +3147,8 @@ def cmd_build(ctx, a):
         plugins = code_plugins(p)
         if not plugins or ttype != "editor":
             OUT.info("Blueprint-only project (no Source/*.Target.cs): nothing to compile.")
+            if a.json:
+                OUT.result({"ok": True, "skipped": True, "reason": "Blueprint-only project", "exit_code": EXIT_OK})
             return EXIT_OK
         # the editor target of the engine itself, built for this project: that compiles the project's code plugins
         tname = "UnrealEditor" if e.major >= 5 else "UE4Editor"
@@ -3097,15 +3167,24 @@ def cmd_build(ctx, a):
     base = e.build_tool() + [tname, plat, config, "-Project=" + p.uproject, "-WaitMutex", "-FromMsBuild"]
     cmds = ([base + ["-Clean"]] if a.clean else []) + [base]
     if a.background:
-        start_job(p, "build", cmds, p.dir)
+        jid = start_job(p, "build", cmds, p.dir)
+        if a.json:
+            OUT.result({"ok": True, "background": True, "job_id": jid, "target": tname, "platform": plat,
+                        "config": config, "dry_run": OUT.dry_run, "exit_code": EXIT_OK})
         return EXIT_OK
     for cmd in cmds:
         rc = run_foreground(cmd, cwd=p.dir)
         if rc != 0:
             OUT.error("build of %s failed (exit code %s)" % (tname, rc))
+            if a.json:
+                OUT.result({"ok": False, "target": tname, "platform": plat, "config": config,
+                            "dry_run": OUT.dry_run, "exit_code": EXIT_FAIL, "tool_exit_code": rc})
             return EXIT_FAIL
     if not OUT.dry_run:
         OUT.info("Build of %s %s %s succeeded." % (tname, plat, config))
+    if a.json:
+        OUT.result({"ok": True, "target": tname, "platform": plat, "config": config,
+                    "dry_run": OUT.dry_run, "exit_code": EXIT_OK})
     return EXIT_OK
 
 
@@ -3127,7 +3206,11 @@ def cmd_gen_project_files(ctx, a):
     cmd = e.build_tool() + ["-projectfiles", "-project=" + p.uproject, "-game", "-progress"]
     cmd.append("-rocket" if e.installed else "-engine")
     rc = run_foreground(cmd, cwd=p.dir)
-    return EXIT_OK if rc == 0 else EXIT_FAIL
+    code = EXIT_OK if rc == 0 else EXIT_FAIL
+    if a.json:
+        OUT.result({"ok": code == EXIT_OK, "dry_run": OUT.dry_run, "command": cmd, "exit_code": code,
+                    "tool_exit_code": rc})
+    return code
 
 
 def find_windows_clang():
@@ -3234,13 +3317,16 @@ def cmd_clangdb(ctx, a):
                     "find that Visual Studio version, name the installed one (e.g. --compiler VisualStudio2022) "
                     "and run `doctor`.")
         raise UakError("UBT GenerateClangDatabase failed (exit code %s)" % rc, EXIT_FAIL, hint)
+    out = os.path.join(p.dir, "compile_commands.json")
     if not OUT.dry_run:
-        out = os.path.join(p.dir, "compile_commands.json")
         engine_copy = os.path.join(e.root, "compile_commands.json")
         if (not os.path.isfile(out) or os.path.getmtime(out) < started) and os.path.isfile(engine_copy) \
                 and os.path.getmtime(engine_copy) >= started:
             shutil.copyfile(engine_copy, out)  # older UBT ignores -OutputDir
         OUT.info("Wrote %s" % out)
+    if a.json:
+        OUT.result({"ok": True, "dry_run": OUT.dry_run, "target": tname, "platform": plat,
+                    "config": a.config or "Development", "output": out, "exit_code": EXIT_OK})
     return EXIT_OK
 
 
@@ -3333,6 +3419,9 @@ def _cmd_test_run(ctx, a, p):
              % (filt, timeout, "; Saved/ isolated in %s" % _isolated_userdir(p) if isolated else ""))
     rc, timed_out = run_logged(cmd, log_path, cwd=p.dir, echo=_test_echo, timeout=timeout)
     if OUT.dry_run:
+        if a.json:
+            OUT.result({"ok": True, "dry_run": True, "mode": "headless", "filter": filt,
+                        "report_dir": report_dir, "log": log_path, "command": cmd, "exit_code": EXIT_OK})
         return EXIT_OK
     result = {"filter": filt, "report_dir": report_dir, "log": log_path, "editor_exit_code": rc,
               "timed_out": timed_out}
@@ -4352,6 +4441,8 @@ def _check_code(ctx, a, p, kind):
 
     rc, timed_out = run_logged(cmd, log_path, cwd=p.dir, timeout=timeout, echo=echo)
     if OUT.dry_run:
+        if a.json:
+            OUT.result({"ok": True, "dry_run": True, "kind": kind, "command": cmd, "log": log_path, "exit_code": EXIT_OK})
         return EXIT_OK
     try:
         with open(log_path, "r", encoding="utf-8", errors="replace") as f:
@@ -4497,6 +4588,8 @@ def _check_assets(ctx, a, p):
     started = time.time()
     rc, timed_out = run_logged(cmd, log_path, cwd=p.dir, timeout=timeout, echo=lambda line: False)
     if OUT.dry_run:
+        if a.json:
+            OUT.result({"ok": True, "dry_run": True, "kind": "assets", "command": cmd, "log": log_path, "exit_code": EXIT_OK})
         return EXIT_OK
     lines, unread = [], None
     try:
@@ -4773,6 +4866,11 @@ def _check_refs(ctx, a, p):
     failed = None
     if live:
         text, is_error, _spec, _res = _live_tool_run(ctx, a, "python", code_text, "Python")
+        if OUT.dry_run:
+            if a.json:
+                OUT.result({"ok": True, "dry_run": True, "kind": "refs", "mode": "live", "root": root,
+                            "exit_code": EXIT_OK})
+            return EXIT_OK
         # the report file is the proof (the link does not always hand back what the script printed)
         if is_error or not os.path.isfile(out_file):
             failed = ("the editor's Python did not finish the report (on a large project the link's time limit can "
@@ -4784,6 +4882,9 @@ def _check_refs(ctx, a, p):
         r = _py_headless_run(ctx, a, code_text, log_name="check-refs", echo=lambda line: False,
                              command="check refs")
         if OUT.dry_run:
+            if a.json:
+                OUT.result({"ok": True, "dry_run": True, "kind": "refs", "mode": "headless", "root": root,
+                            "log": r["log"], "exit_code": EXIT_OK})
             return EXIT_OK
         doc["log"] = r["log"]
         if r["code"] != EXIT_OK and not os.path.isfile(out_file):
@@ -4837,6 +4938,9 @@ def cmd_editor(ctx, a):
                      "run `ModelContextProtocol.StartServer %d` in the editor's console, or to check %s (Auto Start "
                      "Server on, Server Port Number %d) and restart the editor."
                      % (p.editor_port, mcp_settings_place(project_engine_version(p)), p.editor_port))
+        if a.json:
+            OUT.result({"ok": True, "already_running": True, "pids": list(st.pids),
+                        "editor_link": p.editor_link, "editor_url": p.editor_url, "exit_code": EXIT_OK})
         return EXIT_OK
     editor = e.require(e.editor(), "Editor binary")
     cmd = [editor, p.uproject]
@@ -4850,12 +4954,18 @@ def cmd_editor(ctx, a):
         OUT.info("Editor starting (pid %d). Log: %s" % (pid, os.path.join(p.dir, "Saved", "Logs", p.name + ".log")))
     if p.editor_link != "none" and not a.no_mcp:
         OUT.info("Editor MCP (%s) will listen on %s once loading finishes." % (p.editor_link, p.editor_url))
+    if a.json:
+        OUT.result({"ok": True, "already_running": False, "pid": pid, "dry_run": OUT.dry_run,
+                    "editor_link": p.editor_link, "editor_url": p.editor_url if not a.no_mcp else None,
+                    "command": cmd, "exit_code": EXIT_OK})
     return EXIT_OK
 
 
 def _py_headless(ctx, a, code_text):
     r = _py_headless_run(ctx, a, code_text)
     if OUT.dry_run:
+        if a.json:
+            OUT.result({"ok": True, "dry_run": True, "mode": "headless", "log": r["log"], "exit_code": EXIT_OK})
         return EXIT_OK
     code = r["code"]
     if a.json:
@@ -4939,6 +5049,8 @@ def _py_headless_run(ctx, a, code_text, log_name="py", echo=None, command="py --
 def _live_tool_call(ctx, a, kind, value, label):
     text, is_error, spec, res = _live_tool_run(ctx, a, kind, value, label)
     if res is None:
+        if a.json:
+            OUT.result({"ok": True, "dry_run": True, "mode": "live", "kind": kind, "exit_code": EXIT_OK})
         return EXIT_OK              # dry run
     if a.json:
         OUT.result({"ok": not is_error, "mode": "live", "tool": describe_spec(spec), "text": text, "result": res})
@@ -5403,6 +5515,8 @@ def cmd_graph_selftest(ctx, a):
     if mode == "live":
         text, is_error, _spec, res = _live_tool_run(ctx, a, "python", code, "Python")
         if res is None:
+            if a.json:
+                OUT.result({"ok": True, "dry_run": True, "mode": "live", "asset": asset, "exit_code": EXIT_OK})
             return EXIT_OK
         lines = (text or "").splitlines()
         log = None
@@ -5413,6 +5527,9 @@ def cmd_graph_selftest(ctx, a):
                                                                     or "Fatal" in line)
         r = _py_headless_run(ctx, a, code, log_name="graph-selftest", echo=quiet, command="graph-selftest --headless")
         if OUT.dry_run:
+            if a.json:
+                OUT.result({"ok": True, "dry_run": True, "mode": "headless", "asset": asset, "log": r["log"],
+                            "exit_code": EXIT_OK})
             return EXIT_OK
         lines = list(r["lines"])
         log = r["log"]
@@ -5572,10 +5689,17 @@ def cmd_server(ctx, a):
     cmd = _server_cmd(ctx, port, map_arg(p, a.map), a.listen)
     OUT.info("Starting a local %s server on port %d" % ("listen" if a.listen else "dedicated", port))
     if a.background:
-        start_job(p, "server", [cmd], p.dir)
+        jid = start_job(p, "server", [cmd], p.dir)
+        if a.json:
+            OUT.result({"ok": True, "background": True, "job_id": jid, "port": port, "listen": bool(a.listen),
+                        "dry_run": OUT.dry_run, "command": cmd, "exit_code": EXIT_OK})
         return EXIT_OK
     rc = run_foreground(cmd, cwd=p.dir)
-    return EXIT_OK if rc == 0 else EXIT_FAIL
+    code = EXIT_OK if rc == 0 else EXIT_FAIL
+    if a.json:
+        OUT.result({"ok": code == EXIT_OK, "background": False, "port": port, "listen": bool(a.listen),
+                    "dry_run": OUT.dry_run, "command": cmd, "exit_code": code, "tool_exit_code": rc})
+    return code
 
 
 def udp_port_in_use(port):
@@ -5600,11 +5724,12 @@ def cmd_clients(ctx, a):
     hostname, _, port_s = host.partition(":")
     port = int(port_s) if port_s.isdigit() else 7777
     net_args = net_emulation_args(e, p, a.net)
+    server_job = None
     if a.map:
         local = hostname in ("127.0.0.1", "localhost", "0.0.0.0", "")
         if local and (OUT.dry_run or not udp_port_in_use(port)):
             OUT.info("No server on port %d: starting a dedicated server on %s first" % (port, a.map))
-            start_job(p, "server", [_server_cmd(ctx, port, map_arg(p, a.map), False)], p.dir)
+            server_job = start_job(p, "server", [_server_cmd(ctx, port, map_arg(p, a.map), False)], p.dir)
             if not OUT.dry_run:
                 for _ in range(240):
                     if udp_port_in_use(port):
@@ -5617,11 +5742,13 @@ def cmd_clients(ctx, a):
     editor = e.require(e.editor(), "Editor binary")
     warn_live_coding_pending(p, "each client")
     pids = []
+    cmds = []
     for i in range(n):
         col, row = i % 2, i // 2
         abslog = os.path.join(p.dir, "Saved", "Logs", "%s_Client%d.log" % (p.name, i + 1))
         cmd = [editor, p.uproject, host, "-game", "-windowed", "-ResX=960", "-ResY=540",
                "-WinX=%d" % (col * 960), "-WinY=%d" % (40 + row * 580), "-log", "-abslog=" + abslog] + net_args
+        cmds.append(cmd)
         pid = spawn_detached(cmd, cwd=p.dir)
         if pid:
             pids.append(pid)
@@ -5629,6 +5756,9 @@ def cmd_clients(ctx, a):
         OUT.info("Started %d client(s) (pid %s) connecting to %s%s. Logs: Saved/Logs/%s_Client<N>.log"
                  % (n, ", ".join(str(x) for x in pids), host,
                     (" with net emulation '%s'" % a.net) if net_args else "", p.name))
+    if a.json:
+        OUT.result({"ok": True, "count": n, "host": host, "pids": pids, "server_job": server_job,
+                    "dry_run": OUT.dry_run, "commands": cmds, "exit_code": EXIT_OK})
     return EXIT_OK
 
 
@@ -5713,9 +5843,15 @@ def cmd_package(ctx, a):
     rc = run_foreground(cmd, cwd=p.dir)
     if rc != 0:
         OUT.error("BuildCookRun failed (exit code %s)" % rc)
+        if a.json:
+            OUT.result({"ok": False, "platform": plat, "config": config, "archive": archive,
+                        "dry_run": OUT.dry_run, "exit_code": EXIT_FAIL, "tool_exit_code": rc})
         return EXIT_FAIL
     if not OUT.dry_run:
         OUT.info("Packaged to %s" % archive)
+    if a.json:
+        OUT.result({"ok": True, "platform": plat, "config": config, "archive": archive,
+                    "dry_run": OUT.dry_run, "exit_code": EXIT_OK})
     return EXIT_OK
 
 
@@ -6696,12 +6832,15 @@ def cmd_rules(ctx, a):
             raise UakError("AgentKit/custom/%s cannot be read (%s): put the file right first."
                            % (CUSTOM_RULES_FILE, bad), EXIT_FAIL)
         full = write_seal(p, rules["file_states"], rules["file_lists"])
-        OUT.text("Accepted: the rule files of this project as they are now.")
-        OUT.text("The copy is kept in %s" % full)
+        if not a.json:
+            OUT.text("Accepted: the rule files of this project as they are now.")
+            OUT.text("The copy is kept in %s" % full)
         rules = effective_rules(p)
     off = [r for r in HOOK_RULE_IDS if not rules["states"].get(r, True)]
-    doc = {"off": off, "lists": rules["lists"], "accepted_copy": rules["sealed"], "not_accepted": rules["diff"],
-           "problems": rules["problems"]}
+    doc = {"ok": True, "off": off, "lists": rules["lists"], "accepted_copy": rules["sealed"],
+           "not_accepted": rules["diff"], "problems": rules["problems"]}
+    if a.accept:
+        doc["accepted"] = True
     if a.json:
         OUT.result(doc)
         return EXIT_OK
@@ -7221,6 +7360,30 @@ def readonly_mcp_missing_files(ws, agent, name):
     return out
 
 
+def _manifest_kept_file(p, ws, rel):
+    """True when AgentKit/manifest.json shows `rel` was kept as the owner's own modified copy (even if no
+    .agentkit-new file sits beside it because setup skipped writing a duplicate copy)."""
+    mpath = os.path.join(p.agentkit_dir, "manifest.json")
+    doc = load_json_or(mpath, {}) or {}
+    entries = doc.get("entries") if isinstance(doc, dict) else None
+    if not isinstance(entries, list):
+        return False
+    ent = next((e for e in entries if isinstance(e, dict) and e.get("kind") == "file" and
+                (e.get("path") == rel or str(e.get("path") or "").endswith("/" + rel))), None)
+    if not ent:
+        return False
+    if ent.get("conflict"):
+        return True
+    want = ent.get("sha")
+    if not want:
+        return True
+    try:
+        text = read_text(os.path.join(ws, *rel.split("/"))).replace("\r\n", "\n").replace("\r", "\n")
+    except (OSError, IOError, ValueError):
+        return False
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:len(want)] != want
+
+
 def _doctor_readonly_mcp(checks, p):
     """One line on the MCP servers the owner let the read-only roles use (setup's --readonly-mcp; nothing when there
     are none): which agents give them to the code reviewer and the Kit Doctor, and a warning for a name that is in no
@@ -7264,14 +7427,18 @@ def _doctor_readonly_mcp(checks, p):
                 continue
             missing = readonly_mcp_missing_files(ws, a, name)
             for rel, plain in missing:
-                # 6.2: "your own copy" only when setup really kept the owner's file (it then wrote X.agentkit-new
-                # next to it). Else setup has not run since the server came into the MCP file, or setup's notes
-                # said why it did not give it: the copy advice would point at a file that is not there.
+                # 6.2 / 10.52: "your own copy" when setup kept the owner's file (with X.agentkit-new beside it, or
+                # recorded as modified/conflicting in manifest.json when AgentKit's output did not change again).
                 if os.path.isfile(os.path.join(ws, *(rel + ".agentkit-new").split("/"))):
                     bad.append(("`%s`: %s's file for %s (%s) is your own copy and does not give it, so %s gets "
                                 "nothing from it" % (name, plain, READONLY_MCP_AGENT_NAMES[a], rel, plain),
                                 "Copy what changed from %s.agentkit-new into %s (setup writes that copy when it "
                                 "keeps yours), then run setup again." % (rel, rel)))
+                elif _manifest_kept_file(p, ws, rel):
+                    bad.append(("`%s`: %s's file for %s (%s) is your own copy and does not give it, so %s gets "
+                                "nothing from it" % (name, plain, READONLY_MCP_AGENT_NAMES[a], rel, plain),
+                                "Add the server to %s yourself or run setup with --overwrite (setup keeps a backup "
+                                "of yours), then run setup again." % rel))
                 else:
                     waiting = True
                     bad.append(("`%s`: %s's file for %s (%s) does not give it yet, so %s gets nothing from it. "
@@ -16401,8 +16568,22 @@ def start_folder_note(project, cwd):
     here = os.path.realpath(cwd)
     if os.path.normcase(here) == os.path.normcase(ws):
         return ""
-    return ("This session was started in %s, not in %s, the folder AgentKit was set up for: paths in AGENTS.md and "
-            "the rules are written from %s." % (here, ws, ws))
+    proj_real = os.path.realpath(project.dir)
+    ws_nc = os.path.normcase(ws).rstrip(os.sep)
+    proj_nc = os.path.normcase(proj_real).rstrip(os.sep)
+    here_nc = os.path.normcase(here).rstrip(os.sep)
+    inside_ws = here_nc == ws_nc or here_nc.startswith(ws_nc + os.sep)
+    inside_proj = here_nc == proj_nc or here_nc.startswith(proj_nc + os.sep)
+    extra = ""
+    if not inside_ws and not inside_proj:
+        eng = project.engine_root_hint()
+        if eng and os.path.isdir(eng):
+            eng_nc = os.path.normcase(os.path.realpath(eng)).rstrip(os.sep)
+            if here_nc == eng_nc or here_nc.startswith(eng_nc + os.sep):
+                extra = (" (inside the Unreal Engine folder; e.g. launched from the editor or Unreal Assistant "
+                         "panel - run project commands from %s)" % ws)
+    return ("This session was started in %s, not in %s, the folder AgentKit was set up for%s: paths in AGENTS.md "
+            "and the rules are written from %s." % (here, ws, extra, ws))
 
 
 def _session_context(project, session=None, crashes=None, cwd=None):
@@ -19124,11 +19305,48 @@ def _read_report_input(a):
     return text.replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
-def report_facts(ctx, project):
+def report_facts(ctx, project, as_json=False):
     """`uak report --facts`: what the report is built from, in one place: the task (name, start, changelist), its
     time and runs, the files the hooks logged in it, and the version-control command to compare with."""
     session = load_session(project)
     name = session.get("task_name") or ""
+    vcs = cfg_get(project.config, "vcs") or ""
+    vcs_hint = {
+        "perforce": "`p4 opened` (files opened in Perforce)", "plastic": "`cm status` (files checked out in Plastic)",
+        "git": "`git status --short` (files modified or staged in git)"}.get(
+        vcs, "no version control: compare file timestamps")
+    if as_json:
+        since = session.get("task_started")
+        entries = read_touched(project)
+        if since:
+            entries = [e for e in entries if str(e.get("t", "")) >= since]
+        lost = touched_dropped(entries)
+        entries = [e for e in entries if e.get("event") != "trimmed"]
+        summary = touched_summary(project, entries, since=since)
+        summary["dropped_lines"] = lost
+        files = {}
+        commands, blocked = [], []
+        for e in entries:
+            if e.get("event") == "pre-tool":
+                blocked.append(e)
+            elif str(e.get("event", "")).startswith("subagent"):
+                continue
+            elif e.get("kind") == "vcs":
+                commands.append(e)
+            else:
+                for rel in e.get("paths") or []:
+                    info = files.setdefault(rel, {"path": rel, "count": 0, "who": [], "tools": [],
+                                                  "first": e.get("t"), "last": e.get("t")})
+                    info["count"] += 1
+                    info["last"] = e.get("t")
+                    for key, value in (("who", e.get("who")), ("tools", e.get("tool"))):
+                        if value and value not in info[key]:
+                            info[key].append(value)
+        OUT.result({"ok": True, "task_name": name or None, "task_started": since,
+                    "task_cl": session.get("task_cl"), "summary": summary,
+                    "files": sorted(files.values(), key=lambda x: x["path"]),
+                    "vcs_commands": commands, "blocked": blocked, "vcs": vcs or None, "vcs_compare": vcs_hint})
+        return EXIT_OK
     OUT.text("Task: %s (started %s)" % (name or "no name: `uak start \"<task name>\"` names it",
                                         session.get("task_started") or "unknown"))
     if session.get("task_cl"):
@@ -19139,12 +19357,8 @@ def report_facts(ctx, project):
     OUT.text("")
     OUT.text("Files the hooks logged in this task (agents without hooks are not in it):")
     cmd_touched(ctx, argparse.Namespace(**dict(vars(args), summary=False)))
-    vcs = cfg_get(project.config, "vcs") or ""
     OUT.text("")
-    OUT.text("Compare with version control: %s" % {
-        "perforce": "`p4 opened` (files opened in Perforce)", "plastic": "`cm status` (files checked out in Plastic)",
-        "git": "`git status --short` (files modified or staged in git)"}.get(
-        vcs, "no version control: compare file timestamps"))
+    OUT.text("Compare with version control: %s" % vcs_hint)
     return EXIT_OK
 
 
@@ -19154,13 +19368,20 @@ def cmd_report(ctx, a):
     built from; `--show` prints the last one."""
     p = ctx.project()
     if a.facts:
-        return report_facts(ctx, p)
+        return report_facts(ctx, p, as_json=bool(a.json))
     if a.show:
         doc = load_json_or(os.path.join(p.local_dir, PLANNED_REPORT_FILE_NAME if a.plan else REPORT_FILE_NAME), None)
         if not isinstance(doc, dict) or not isinstance(doc.get("body"), str):
-            OUT.text("No %s attached yet." % ("planned report" if a.plan else "report"))
+            if a.json:
+                OUT.result({"ok": True, "plan": bool(a.plan), "present": False, "body": None})
+            else:
+                OUT.text("No %s attached yet." % ("planned report" if a.plan else "report"))
             return EXIT_OK
-        OUT.text(doc["body"])
+        if a.json:
+            OUT.result({"ok": True, "plan": bool(a.plan), "present": True, "body": doc["body"],
+                        "time": doc.get("time"), "session": doc.get("session")})
+        else:
+            OUT.text(doc["body"])
         return EXIT_OK
     body = _read_report_input(a)
     what = "planned report" if a.plan else "report"
@@ -19173,9 +19394,16 @@ def cmd_report(ctx, a):
         raise UakError("this is not a %s: its first line is the \"Task: ...\" line of the `report` skill's template; "
                        "nothing was attached" % what, EXIT_USAGE)
     if OUT.dry_run:
-        OUT.text("would attach the %s (%d lines) to the task in the overlay window" % (what, body.count("\n") + 1))
+        if a.json:
+            OUT.result({"ok": True, "dry_run": True, "plan": bool(a.plan), "lines": body.count("\n") + 1})
+        else:
+            OUT.text("would attach the %s (%d lines) to the task in the overlay window" % (what, body.count("\n") + 1))
         return EXIT_OK
     attach_report(p, body, planned=a.plan, session=os.environ.get(SESSION_ENV, ""))
+    if a.json:
+        OUT.result({"ok": True, "plan": bool(a.plan), "attached": True, "lines": body.count("\n") + 1,
+                    "overlay_on": bool(overlay_on(p))})
+        return EXIT_OK
     OUT.text("The %s is attached to the task in the overlay window. Do not repeat it in the chat." % what)
     if not overlay_on(p):
         OUT.text("(The overlay is switched off in this project: `uak report --show%s` prints it.)" % (
@@ -19816,27 +20044,33 @@ def cmd_overlay(ctx, a):
         return EXIT_OK
     if a.reset:
         # the window is somewhere it cannot be seen or reached (a screen that is gone): back to its first place
+        running = overlay_running(p)
         if not OUT.dry_run:
             ensure_dir(p.local_dir)
-            if overlay_running(p):
+            if running:
                 _write_small(os.path.join(p.local_dir, "overlay.stop"), "reset\n")
             else:
                 doc = load_json_or(os.path.join(p.local_dir, "overlay.json"), None)
                 if isinstance(doc, dict) and doc.pop("geometry", None) is not None:
                     write_json_atomic(os.path.join(p.local_dir, "overlay.json"), doc)
         OUT.info("The overlay window moves back to the lower right corner of your main screen%s."
-                 % ("" if overlay_running(p) else " the next time it opens"))
+                 % ("" if running else " the next time it opens"))
+        if a.json:
+            OUT.result({"ok": True, "action": "reset", "running": running, "dry_run": OUT.dry_run})
         return EXIT_OK
     if a.delete_task is not None:
         return _overlay_delete_task(p, a)
     if a.history or a.clear_history is not None:
         return _overlay_history(p, a)
     if a.stop:
+        running = overlay_running(p)
         if not OUT.dry_run:
             ensure_dir(p.local_dir)
             _write_small(os.path.join(p.local_dir, "overlay.stop"), "stop\n")
-        OUT.info("The overlay window closes within a second." if overlay_running(p) else
+        OUT.info("The overlay window closes within a second." if running else
                  "No overlay window of this project is open.")
+        if a.json:
+            OUT.result({"ok": True, "action": "stop", "was_running": running, "dry_run": OUT.dry_run})
         return EXIT_OK
     if a.text:
         lines = activity_text(p, a.lines)
@@ -19866,18 +20100,26 @@ def cmd_overlay(ctx, a):
         if a.demo:
             OUT.info("The overlay window of this project is open already (close it with `uak overlay --stop`, then "
                      "start the demo).")
+            if a.json:
+                OUT.result({"ok": True, "action": "already_running", "demo": True, "dry_run": OUT.dry_run})
             return EXIT_OK
         # 7.1: the window may be minimized, or behind other windows: it watches for this file and comes back
         if OUT.dry_run:
             OUT.info("The overlay window of this project is open already. Would ask it to come to the front.")
+            if a.json:
+                OUT.result({"ok": True, "action": "show", "already_running": True, "dry_run": True})
             return EXIT_OK
         ensure_dir(p.local_dir)
         _write_small(os.path.join(p.local_dir, "overlay.show"), "show\n")
         OUT.info("The overlay window of this project is open already. It comes to the front within a second, also "
                  "when it was minimized.")
+        if a.json:
+            OUT.result({"ok": True, "action": "show", "already_running": True, "dry_run": False})
         return EXIT_OK
     if OUT.dry_run:
         OUT.info("Would start the overlay window.")
+        if a.json:
+            OUT.result({"ok": True, "action": "start", "demo": bool(a.demo), "dry_run": True})
         return EXIT_OK
     started, why = overlay_launch(p, fresh=True, extra=["--demo"] if a.demo else [])
     if not started:
@@ -19886,10 +20128,14 @@ def cmd_overlay(ctx, a):
     if why == "app":
         OUT.info("The UE AgentKit app shows this project's overlay as a tab (it opens if it was not open). "
                  "`uak overlay --stop` closes the tab.")
+        if a.json:
+            OUT.result({"ok": True, "action": "start", "host": "app", "demo": bool(a.demo)})
         return EXIT_OK
     OUT.info("Overlay window started%s. Drag it anywhere, resize it at its lower right corner, double-click for the "
              "small view, right-click for the menu. The \"-\" button in its top bar minimizes it (`uak overlay` "
              "brings it back). `uak overlay --stop` closes it." % (" (demo)" if a.demo else ""))
+    if a.json:
+        OUT.result({"ok": True, "action": "start", "host": "standalone", "demo": bool(a.demo)})
     return EXIT_OK
 
 
@@ -19912,17 +20158,24 @@ def _overlay_delete_task(p, a):
         raise UakError("%s is still running: it can be deleted once it has ended." % what, EXIT_USAGE)
     if OUT.dry_run:
         OUT.info("Would delete %s (%d lines)." % (what, would["lines"]))
+        if a.json:
+            OUT.result(dict(would, ok=True, dry_run=True, deleted=False))
         return EXIT_OK
     if not would["lines"]:
         OUT.info("Nothing to delete: no lines of %s." % what)
+        if a.json:
+            OUT.result(dict(would, ok=True, deleted=False))
         return EXIT_OK
     if not a.yes:
         if not sys.stdin or not sys.stdin.isatty():
             raise UakError("deleting %s needs a yes: add --yes." % what, EXIT_USAGE)
-        sys.stdout.write("Delete %s? It cannot be brought back. Type yes: " % what)
-        sys.stdout.flush()
+        prompt_out = sys.stderr if a.json else sys.stdout
+        prompt_out.write("Delete %s? It cannot be brought back. Type yes: " % what)
+        prompt_out.flush()
         if sys.stdin.readline().strip().lower() not in ("y", "yes"):
             OUT.info("Nothing deleted.")
+            if a.json:
+                OUT.result({"ok": True, "deleted": False, "cancelled": True})
             return EXIT_OK
     done = delete_task(p, a.delete_task or "", t0, t1)
     clear_changes(p, None, session=a.delete_task or "", span=(t0, t1))      # 9.8: that task's kept changes too
@@ -19968,14 +20221,19 @@ def _overlay_history(p, a):
     if OUT.dry_run or not (would["files"] or would["trimmed"] or would["bytes"]):
         note = "Would delete %s: %d file%s, %s." if OUT.dry_run else "Nothing to delete (%s): %d file%s, %s."
         OUT.info(note % (what, would["files"], "" if would["files"] == 1 else "s", _size_words(would["bytes"])))
+        if a.json:
+            OUT.result(dict(would, ok=True, dry_run=OUT.dry_run, deleted=False))
         return EXIT_OK
     if not a.yes:
         if not sys.stdin or not sys.stdin.isatty():
             raise UakError("deleting %s (%s) needs a yes: add --yes." % (what, _size_words(would["bytes"])), EXIT_USAGE)
-        sys.stdout.write("Delete %s (%s)? It cannot be brought back. Type yes: " % (what, _size_words(would["bytes"])))
-        sys.stdout.flush()
+        prompt_out = sys.stderr if a.json else sys.stdout
+        prompt_out.write("Delete %s (%s)? It cannot be brought back. Type yes: " % (what, _size_words(would["bytes"])))
+        prompt_out.flush()
         if sys.stdin.readline().strip().lower() not in ("y", "yes"):
             OUT.info("Nothing deleted.")
+            if a.json:
+                OUT.result({"ok": True, "deleted": False, "cancelled": True})
             return EXIT_OK
     done = clear_history(p, cutoff)
     done["bytes"] += clear_changes(p, cutoff)       # 9.8: the kept changes of those tasks go with them
@@ -21293,6 +21551,9 @@ def cmd_touched(ctx, a):
             return True
         session = _update_session(p, _reset_task)
         OUT.info("touched-files log cleared (%s); task timer restarted at %s" % (path, session["task_started"]))
+        if a.json:
+            OUT.result({"ok": True, "action": "clear", "log": path, "task_started": session.get("task_started"),
+                        "dry_run": OUT.dry_run})
         return EXIT_OK
     if a.new_task:
         def _new_task(s):
@@ -21303,6 +21564,9 @@ def cmd_touched(ctx, a):
         session = _update_session(p, _new_task)
         OUT.info("new task started at %s (the log is kept; `uak touched` now lists only this task, --all every task)"
                  % session["task_started"])
+        if a.json:
+            OUT.result({"ok": True, "action": "new_task", "log": path, "task_started": session.get("task_started"),
+                        "dry_run": OUT.dry_run})
         return EXIT_OK
     since = a.since
     if not since and not a.all:          # the current task by default (`--new-task` marks where it starts)
@@ -21627,6 +21891,8 @@ def cmd_cl(ctx, a):
         cmd = ["reopen", "-c", current["number"]] + files
         announce(["p4"] + cmd)
         if OUT.dry_run:
+            if a.json:
+                OUT.result({"ok": True, "dry_run": True, "changelist": current["number"], "files": files})
             return EXIT_OK
         rc, out, err = _p4(p, cmd)
         if a.json:
@@ -21637,6 +21903,8 @@ def cmd_cl(ctx, a):
     if description and (a.new or not current):
         if OUT.dry_run:
             announce(["p4", "change", "-i", "(description: %s)" % description])
+            if a.json:
+                OUT.result({"ok": True, "dry_run": True, "description": description, "created": False})
             return EXIT_OK
         number = create_task_changelist(p, description)
         if a.json:
@@ -25712,7 +25980,11 @@ def cmd_problems(ctx, a):
                 with open(path, "a", encoding="utf-8") as f:
                     f.write("### %d. %s\n- Kind: %s\n- Added: %s (kit %s)\n\n%s\n\n" % (
                         number, title, a.kind, iso_now(), UAK_VERSION, _no_headings(text[:4000])))
-        OUT.text("Filed item %d for the next kit problems file: %s" % (number, title))
+        if a.json:
+            OUT.result({"ok": True, "added": True, "dry_run": OUT.dry_run, "number": number,
+                        "title": title, "kind": a.kind, "file": path})
+        else:
+            OUT.text("Filed item %d for the next kit problems file: %s" % (number, title))
         return EXIT_OK
     # Run slow probe and doctor checks OUTSIDE problems.lock (also avoids nesting problems.lock -> session.lock).
     probe = None if a.show else report_scan_probe(p)
@@ -25723,7 +25995,11 @@ def cmd_problems(ctx, a):
         checks_err = type(exc).__name__
     if a.show or OUT.dry_run:
         text, items, groups = _report_markdown(p, ctx, probe, checks=checks, checks_err=checks_err)
-        OUT.text(text.rstrip())
+        if a.json:
+            OUT.result({"ok": True, "written": False, "dry_run": OUT.dry_run, "show": bool(a.show),
+                        "items": len(items), "error_groups": len(groups), "markdown": text.rstrip()})
+        else:
+            OUT.text(text.rstrip())
         return EXIT_OK
     with _LocalLock(lock_path, timeout=10.0):
         text, items, groups = _report_markdown(p, ctx, probe, checks=checks, checks_err=checks_err)
@@ -25742,6 +26018,10 @@ def cmd_problems(ctx, a):
         state["stamp"] = iso_now()
         write_json_atomic(os.path.join(p.local_dir, REPORT_STATE_FILE), state)
         left = unreported_counts(p)[0]
+    if a.json:
+        OUT.result({"ok": True, "written": True, "file": path, "items": len(items),
+                    "error_groups": len(groups), "remaining_error_groups": left})
+        return EXIT_OK
     OUT.text("Kit problems written: %s" % path)
     OUT.text("Read the items at the top, then give the file to the kit maintainer (the session that updates "
              "AgentKit). It holds %d new item(s) and %d new error group(s)." % (len(items), len(groups)))
@@ -25764,6 +26044,8 @@ def cmd_pystub(ctx, a):
     path = os.path.join(p.dir, *PYSTUB_REL)
     if OUT.dry_run:
         OUT.info("(dry run: would search %s)" % path)
+        if a.json:
+            OUT.result({"ok": True, "dry_run": True, "file": path, "pattern": a.pattern})
         return EXIT_OK
     if not os.path.isfile(path):
         raise UakError("no Python stub file at %s" % path, EXIT_ENV,
@@ -25824,16 +26106,47 @@ class _OnceAction(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
-def build_parser():
+def _argv_wants_json(argv):
+    """True when `argv` requests --json output for a non-hook command (and not -h/--help/--version)."""
+    args = list(argv or ())
+    if any(tok in ("-h", "--help", "--version") for tok in args):
+        return False
+    if "--json" not in args:
+        return False
+    sub = None
+    for tok in args:
+        if tok == "--":
+            break
+        if not tok.startswith("-"):
+            sub = tok
+            break
+    return sub != "hook"
+
+
+class _UakParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        self._json_errors = bool(kwargs.pop("json_errors", False))
+        argparse.ArgumentParser.__init__(self, *args, **kwargs)
+
+    def error(self, message):
+        if self._json_errors:
+            sys.stderr.write("%s: error: %s\n" % (self.prog, message))
+            print(json.dumps({"ok": False, "error": message, "exit_code": EXIT_USAGE}, indent=2, sort_keys=True))
+            self.exit(EXIT_USAGE)
+        argparse.ArgumentParser.error(self, message)
+
+
+def build_parser(json_errors=False):
     # allow_abbrev=False: `--rest --tas` must not mean `--restore --task`, which the hooks' ask rules would miss
-    ap = argparse.ArgumentParser(prog="uak", description="UE AgentKit: build, test and run this Unreal project.",
-                                 allow_abbrev=False)
+    ap = _UakParser(prog="uak", description="UE AgentKit: build, test and run this Unreal project.",
+                    allow_abbrev=False, json_errors=json_errors)
     ap.add_argument("--version", action="version", version="uak %s" % UAK_VERSION)
     _common(ap, False)
-    sp = ap.add_subparsers(dest="command", metavar="COMMAND")
+    sp = ap.add_subparsers(dest="command", metavar="COMMAND", parser_class=_UakParser)
 
     def add(name, func, help_text):
-        p = sp.add_parser(name, help=help_text, description=help_text, allow_abbrev=False)
+        p = sp.add_parser(name, help=help_text, description=help_text, allow_abbrev=False,
+                          json_errors=json_errors and name != "hook")
         _common(p, True)
         p.set_defaults(func=func)
         return p
@@ -26109,12 +26422,15 @@ def main(argv=None):
     _setup_streams()
     if argv and argv[0] == "_job":
         return job_runner(argv[1] if len(argv) > 1 else "")
-    parser = build_parser()
+    parser = build_parser(json_errors=_argv_wants_json(argv))
     args = parser.parse_args(argv)
     OUT.dry_run = bool(getattr(args, "dry_run", False)) or os.environ.get("UAK_DRY_RUN", "") not in ("", "0")
     OUT.json_mode = bool(getattr(args, "json", False)) or getattr(args, "command", None) == "mcp-proxy"
     if not getattr(args, "command", None):
-        parser.print_help()
+        if getattr(args, "json", False):
+            OUT.result({"ok": False, "error": "no command given", "exit_code": EXIT_USAGE})
+        else:
+            parser.print_help()
         return EXIT_USAGE
     ctx = Context(args)
     try:
