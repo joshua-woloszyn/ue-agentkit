@@ -35,6 +35,7 @@ import fnmatch
 import glob
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -13042,35 +13043,54 @@ def _rule_json(path):
 
 def hook_rule_states(project):
     """({rule id: on}, [problems]) from the switch FILES. Off only when a readable file says so ("on": false);
-    anything else (no file, a file that is not JSON, no "on") leaves the rule on. What counts for the hook is
-    effective_rules (the files and the accepted copy together)."""
+    anything else (no file, a file that is not JSON, no "on", or ambiguous case-variant files) leaves the rule on.
+    What counts for the hook is effective_rules (the files and the accepted copy together)."""
     states, problems = {}, []
     folder = hook_rules_dir(project)
+    by_rule = {}
+    listed = False
+    try:
+        for name in sorted(os.listdir(folder)):
+            if name.lower().endswith(".json"):
+                by_rule.setdefault(name[:-5].lower(), []).append(name)
+        listed = True
+    except (OSError, IOError):
+        pass
     for rule in HOOK_RULE_IDS:
         states[rule] = True
-        full = os.path.join(folder, rule + ".json")
-        if not os.path.isfile(full):
+        matches = by_rule.get(rule) or []
+        if len(matches) > 1:
+            problems.append("AgentKit/custom/%s has more than one file for %s (%s): the rule stays on" % (
+                HOOK_RULES_DIR, rule, ", ".join(matches)))
+            continue
+        if len(matches) == 1:
+            full = os.path.join(folder, matches[0])
+            shown = matches[0]
+        elif not listed:
+            full = os.path.join(folder, rule + ".json")
+            shown = rule + ".json"
+            if not os.path.isfile(full):
+                continue
+        else:
             continue
         try:
             doc = _rule_json(full)
         except (OSError, IOError, ValueError) as exc:
-            problems.append("AgentKit/custom/%s/%s.json cannot be read (%s): the rule stays on" % (
-                HOOK_RULES_DIR, rule, str(exc)[:80]))
+            problems.append("AgentKit/custom/%s/%s cannot be read (%s): the rule stays on" % (
+                HOOK_RULES_DIR, shown, str(exc)[:80]))
             continue
         value = doc.get("on") if isinstance(doc, dict) else None
         if value is False or (isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0) or \
                 (isinstance(value, str) and value.strip().lower() in _OFF_WORDS):
             states[rule] = False
         elif value is not True and not (isinstance(value, str) and value.strip().lower() in ("on", "yes", "true")):
-            problems.append('AgentKit/custom/%s/%s.json has no "on": true or "on": false: the rule stays on' % (
-                HOOK_RULES_DIR, rule))
-    try:
-        for name in sorted(os.listdir(folder)):
-            if name.lower().endswith(".json") and name[:-5].lower() not in HOOK_RULE_IDS:
+            problems.append('AgentKit/custom/%s/%s has no "on": true or "on": false: the rule stays on' % (
+                HOOK_RULES_DIR, shown))
+    for key in sorted(by_rule):
+        if key not in HOOK_RULE_IDS:
+            for name in by_rule[key]:
                 problems.append("AgentKit/custom/%s/%s is not a rule this AgentKit knows: it does nothing" % (
                     HOOK_RULES_DIR, name))
-    except (OSError, IOError):
-        pass
     return states, problems
 
 
@@ -19982,7 +20002,14 @@ def activity_text(project, count=12):
             continue
         lbl = str(e.get("label") or "").strip()
         who = lbl if lbl else (role_plain(e.get("who"))[4:].capitalize() if e.get("who") else "Director")
-        when = time.strftime("%H:%M:%S", time.localtime(float(e.get("ts") or 0)))
+        try:
+            raw_ts = float(e.get("ts") or 0)
+            if not math.isfinite(raw_ts) or raw_ts < 0 or raw_ts > 4102444800.0:
+                when = "--:--:--"
+            else:
+                when = time.strftime("%H:%M:%S", time.localtime(raw_ts))
+        except (TypeError, ValueError, OSError, OverflowError):
+            when = "--:--:--"
         if e["kind"] == "say":
             text = "%s%s" % (e.get("what", ""), ("  (why: %s)" % e["why"]) if e.get("why") else "")
         elif e["kind"] == "result":

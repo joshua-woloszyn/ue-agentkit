@@ -221,6 +221,9 @@ def _write(path, doc, project_dir=None):
     """Write a rule file: beside it first, then in its place. 10.3: a read-only file is checked out or made
     writable (make_writable); Windows saying "in use" (a hook reading it, a virus scanner) is tried again a few
     times; whatever fails, the half-written file beside it is taken away and the error names the rule file."""
+    if project_dir is not None:
+        if not os.path.isdir(project_dir) or not os.path.isdir(os.path.join(project_dir, "AgentKit")):
+            raise OSError("the project folder is no longer there (%s)" % project_dir)
     folder = os.path.dirname(path)
     if not os.path.isdir(folder):
         os.makedirs(folder)
@@ -265,6 +268,22 @@ def is_off(value):
     return isinstance(value, str) and value.strip().lower() in ("off", "no", "false", "0")
 
 
+def _is_valid_on(value):
+    """Matches uak.py hook_rule_states valid-on check (True or 'on'/'yes'/'true')."""
+    return value is True or (isinstance(value, str) and value.strip().lower() in ("on", "yes", "true"))
+
+
+def _find_switch_files(folder, rule_id):
+    """All files in `folder` whose lowercase filename matches `<rule_id>.json`."""
+    want = str(rule_id).lower() + ".json"
+    if not os.path.isdir(folder):
+        return []
+    try:
+        return sorted(n for n in os.listdir(folder) if n.lower() == want)
+    except OSError:
+        return []
+
+
 def read_switches(project_dir):
     """The switches of a project, in the page's order: a list of {id, name, on, enforces, keep_on, known, problem}.
     First the stock rules this app knows whose file is there, then files it does not know (a newer kit's rule: named
@@ -277,34 +296,71 @@ def read_switches(project_dir):
         names = sorted(n for n in os.listdir(folder) if n.lower().endswith(".json"))
     except OSError:
         return None
-    found = dict((n[:-5].lower(), n) for n in names)
+    grouped = {}
+    for n in names:
+        grouped.setdefault(n[:-5].lower(), []).append(n)
     out = []
     for rule_id, enforces, keep in RULES:
+        matches = grouped.get(rule_id) or []
+        chosen = matches[0] if len(matches) == 1 else (rule_id + ".json")
         row = {"id": rule_id, "name": rule_name(rule_id), "on": True, "enforces": enforces, "keep_on": keep,
-               "known": True, "problem": "", "path": os.path.join(folder, found.get(rule_id, rule_id + ".json"))}
-        if rule_id in found:
+               "known": True, "problem": "", "path": os.path.join(folder, chosen)}
+        if len(matches) > 1:
+            row["problem"] = ("More than one file matches this rule (%s), so the rule stays on. Delete the extra file."
+                              % ", ".join(matches))
+        elif len(matches) == 1:
             doc, why = _read(row["path"])
             if not isinstance(doc, dict):
                 row["problem"] = "The file cannot be read (%s), so the rule is on." % (why or "it is not a JSON object")
             else:
-                row["on"] = not is_off(doc.get("on"))
+                val = doc.get("on")
+                if is_off(val):
+                    row["on"] = False
+                elif not _is_valid_on(val):
+                    row["problem"] = 'The file has no "on": true or "on": false, so the rule stays on.'
         out.append(row)
-    for key in sorted(found):
+    for key in sorted(grouped):
         if key in RULE_IDS:
             continue
-        path = os.path.join(folder, found[key])
-        doc, _why = _read(path)
-        doc = doc if isinstance(doc, dict) else {}
-        out.append({"id": key, "name": rule_name(key), "on": not is_off(doc.get("on")),
+        matches = grouped[key]
+        path = os.path.join(folder, matches[0])
+        if len(matches) > 1:
+            out.append({"id": key, "name": rule_name(key), "on": True,
+                        "enforces": "This app does not know this rule (it may be from a newer AgentKit).",
+                        "keep_on": "", "known": False,
+                        "problem": "More than one file matches this rule (%s), so the rule stays on." % ", ".join(matches),
+                        "path": path})
+            continue
+        doc, why = _read(path)
+        problem = ""
+        on = True
+        if not isinstance(doc, dict):
+            problem = "The file cannot be read (%s), so the rule is on." % (why or "it is not a JSON object")
+            doc = {}
+        else:
+            val = doc.get("on")
+            if is_off(val):
+                on = False
+            elif not _is_valid_on(val):
+                problem = 'The file has no "on": true or "on": false, so the rule stays on.'
+        out.append({"id": key, "name": rule_name(key), "on": on,
                     "enforces": str(doc.get("enforces") or "This app does not know this rule (it may be from a "
                                                            "newer AgentKit)."),
-                    "keep_on": str(doc.get("keep_on") or ""), "known": False, "problem": "", "path": path})
+                    "keep_on": str(doc.get("keep_on") or ""), "known": False, "problem": problem, "path": path})
     return out
+
+
+def _resolve_switch_path(folder, rule_id):
+    matches = _find_switch_files(folder, rule_id)
+    if len(matches) > 1:
+        raise ValueError("More than one file matches %s (%s). Delete the extra file first"
+                         % (rule_id, ", ".join(matches)))
+    return os.path.join(folder, matches[0] if len(matches) == 1 else (rule_id + ".json"))
 
 
 def set_switch(project_dir, rule_id, on):
     """Write "on" into the rule's file, keeping what else it holds (a new file gets the rule's own words)."""
-    path = os.path.join(rules_dir(project_dir), rule_id + ".json")
+    path = _resolve_switch_path(rules_dir(project_dir), rule_id)
     doc, _why = _read(path) if os.path.isfile(path) else (None, "")
     if not isinstance(doc, dict):
         doc = json.loads(rule_file_text(rule_id, on), object_pairs_hook=OrderedDict) if rule_id in RULE_IDS \
@@ -317,10 +373,11 @@ def set_switches(project_dir, changes):
     """Several switches at once ({rule id: on}), all or none (10.3: "All off..." left some checks off and some on
     when one file could not be written). Raises OSError / ValueError with nothing changed."""
     folder = rules_dir(project_dir)
+    # Resolve all paths first so an ambiguity aborts before any file is touched
+    targets = [(rule_id, _resolve_switch_path(folder, rule_id)) for rule_id in sorted(changes)]
     done = []
     try:
-        for rule_id in sorted(changes):
-            path = os.path.join(folder, rule_id + ".json")
+        for rule_id, path in targets:
             old = None
             if os.path.isfile(path):
                 with open(path, "rb") as f:
@@ -346,7 +403,7 @@ def _list_key(raw):
     return key if key in LIST_KEYS else ""
 
 
-def lists_of(doc):
+def lists_of(doc, problems=None):
     """{list: [entries]} of a parsed hooks.json, as the hook reads it (uak.py _custom_lists): a list's name in any
     letter case, one line of text for a list of one, entries that are no line of text left out, MAX_ENTRIES."""
     out = OrderedDict((key, []) for key in LIST_KEYS)
@@ -355,15 +412,31 @@ def lists_of(doc):
     for raw, value in doc.items():
         key = _list_key(raw)
         if not key:
+            if problems is not None and not str(raw).startswith("_"):
+                problems.append('"%s" is not a list AgentKit knows: it does nothing.' % str(raw)[:40])
+            continue
+        if value is None:
             continue
         if isinstance(value, str):
             value = [value]
         if not isinstance(value, list):
+            if problems is not None:
+                problems.append('"%s" must be a list of lines, not %s.' % (str(raw)[:40], type(value).__name__))
             continue
+        if problems is not None and len(value) > MAX_ENTRIES:
+            problems.append('"%s" has %d entries (only the first %d are read).' % (str(raw)[:40], len(value),
+                                                                                   MAX_ENTRIES))
+        bad = 0
         for item in value[:MAX_ENTRIES]:
             text = item.strip() if isinstance(item, str) else ""
-            if text and len(text) <= MAX_ENTRY and "\n" not in text and text not in out[key]:
-                out[key].append(text)
+            if text and len(text) <= MAX_ENTRY and "\n" not in text:
+                if text not in out[key]:
+                    out[key].append(text)
+            else:
+                bad += 1
+        if problems is not None and bad:
+            problems.append('"%s" has %d unreadable or blank %s that the hook ignores.'
+                            % (str(raw)[:40], bad, "entry" if bad == 1 else "entries"))
     return out
 
 
@@ -378,6 +451,19 @@ def read_custom(project_dir):
         return out, ("AgentKit/custom/%s cannot be read (%s). Until it is put right, none of its rules is in force "
                      "and every change an agent makes is put to you." % (CUSTOM_FILE, why or "it is not a JSON object"))
     return lists_of(doc), ""
+
+
+def read_custom_problems(project_dir):
+    """Non-fatal warnings about hand-edited AgentKit/custom/hooks.json (unknown keys, bad entries) for RulesPage."""
+    path = custom_path(project_dir)
+    if not os.path.isfile(path):
+        return []
+    doc, _why = _read(path)
+    if not isinstance(doc, dict):
+        return []
+    problems = []
+    lists_of(doc, problems=problems)
+    return problems
 
 
 def clean_entry(key, text):
@@ -401,7 +487,8 @@ def clean_entry(key, text):
         return "", "Type something first."
     if len(entry) > MAX_ENTRY or "\n" in entry:
         return "", "That is too long (%d characters at most, one line)." % MAX_ENTRY
-    if key in ("never_touch", "ask_first") and entry in (".", "*", "**", "/", "*.*"):
+    if key in ("never_touch", "ask_first") and (
+            entry.strip("*?/") == "" or entry in (".", "..", "*.*", "/*.*", "**/*.*")):
         return "", "That would be every file of the project. Name a folder, a file or an ending (*.pem)."
     if key in ("never_run", "ask_before_run") and entry.strip("*? ") == "":
         return "", "That would be every command. Type the words of the command (git reset --hard)."
@@ -417,9 +504,20 @@ def _change_custom(project_dir, key, change):
     if not isinstance(doc, dict):
         doc = json.loads(custom_file_text(), object_pairs_hook=OrderedDict)
     entries = lists_of(doc)[key]
-    for raw in [k for k in doc if _list_key(k) == key and k != key]:
-        del doc[raw]                # the same list under another spelling: one list, under its own name
-    doc[key] = change(entries)
+    preserved_invalid = []
+    for raw in list(doc.keys()):
+        if _list_key(raw) == key:
+            raw_val = doc[raw]
+            if isinstance(raw_val, list):
+                for item in raw_val:
+                    text = item.strip() if isinstance(item, str) else ""
+                    if not (text and len(text) <= MAX_ENTRY and "\n" not in text):
+                        preserved_invalid.append(item)
+            if raw != key:
+                del doc[raw]        # the same list under another spelling: one list, under its own name
+    updated = change(entries)
+    # Keep all valid entries first (within MAX_ENTRIES) and any preserved invalid raw entries after them
+    doc[key] = updated[:MAX_ENTRIES] + preserved_invalid
     _write(path, doc, project_dir)
 
 

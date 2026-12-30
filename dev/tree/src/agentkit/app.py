@@ -731,6 +731,7 @@ class App(object):
         # area)": the overlay's "Fade under the cursor" for the app (set_fade, _fade_poll)
         self.fade = settings.get("fade") is True
         self.fading, self.pinned, self.unfaded_at, self.restored_at = False, False, 0.0, 0.0
+        self._fade_job = None
         try:
             self.zoom = float(settings.get("zoom") or 0) or None
         except (TypeError, ValueError):
@@ -860,7 +861,7 @@ class App(object):
         if settings.get("companion") is True:
             self.companion_start()
         root.after(TICK_MS, self.tick)
-        root.after(FADE_MS, self._fade_poll)
+        self._ensure_fade_poll()
         root.after(5000, self._auto_check)
 
     def _apply_start_minimized(self):
@@ -1145,6 +1146,8 @@ class App(object):
         self._details()
 
     def _double_pick(self):
+        if self.page is not self.home_page:
+            return
         p = self.selected
         if p and p.kit_version not in (None, "?"):
             self.do_open_overlay()
@@ -1376,6 +1379,15 @@ class App(object):
         self._fit_view()
         if getattr(page, "uak_inner", None) is not None:
             self._update_render()       # 10.3: the update's line is on whichever page of the home tab is shown
+        try:
+            if page is self.home_page and getattr(self, "plist", None) is not None:
+                self.plist.canvas.focus_set()
+            elif self.rules_page is not None and page is self.rules_page.page:
+                self.rules_page.canvas.focus_set()
+            else:
+                page.focus_set()
+        except self.tk.TclError:
+            pass
 
     def show_home(self):
         """The home icon: the list of projects (or a setup or check up that is running on it)."""
@@ -2535,22 +2547,30 @@ class App(object):
         its page faded away as tall as the top row (the full height is kept), else the full height again."""
         try:
             w, h = self.root.winfo_width(), self.root.winfo_height()
+            x, y = self.root.winfo_x(), self.root.winfo_y()
         except self.tk.TclError:
             return
         if w <= 1:
             return
+        orig_w, orig_h, orig_x, orig_y = w, h, x, y
         small = self.short()
+        unmax = False
         if small == "small" and self.maximized:     # the small view is never a maximized window
             g = self.normal_geo
             self._maximize(False)
-            if g:                   # (its size before, as asked for: the system sizes the window a moment later)
-                w, h = g[0], g[1]
+            unmax = True
+            if g:                   # (its size and place before, as asked for: the system sizes the window a moment later)
+                w, h, x, y = g[0], g[1], g[2], g[3]
+                orig_w, orig_h, orig_x, orig_y = w, h, x, y
+        try:
+            left, top, right, bottom = self.ovmod.Overlay.screen_box(self, x, y, w, h)
+        except Exception:  # noqa: BLE001
+            left, top, right, bottom = 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        max_w, max_h = max(200, right - left), max(80, bottom - top)
+        need_w = False
         if self.current is None and not self.maximized and w < self.home_min_w():
-            w = self.home_min_w()   # 9.4: a width made for the small view is too narrow for the list of projects
-            try:
-                self.root.geometry("%dx%d" % (w, self.full_h if (self.shrunk and self.full_h) else h))
-            except self.tk.TclError:
-                pass
+            w = min(self.home_min_w(), max_w)   # 9.4: a width made for the small view is too narrow for the list of projects
+            need_w = True
         if small:
             if not self.shrunk:
                 # (not while the full height was asked for a moment ago and the window is not that tall yet: the
@@ -2559,14 +2579,29 @@ class App(object):
                     self.full_h = h
                 if not self.maximized:
                     self.settings["full_h"] = self.full_h
-            _side, top, bottom = self._pads()
-            want, self.shrunk = self.short_h(small) + top + bottom, True
+            _side, top_p, bottom_p = self._pads()
+            want, self.shrunk = self.short_h(small) + top_p + bottom_p, True
         elif self.shrunk:
             want, self.shrunk, self.restored_at = (self.full_h or h), False, time.time()
+        elif need_w:
+            want = h
         else:
             return
-        if abs(want - h) > 1:
-            self.root.geometry("%dx%d" % (w, want))
+        if not self.maximized:
+            w = min(w, max_w)
+            want = min(want, max_h)
+            nx = max(left, min(x, right - w))
+            ny = max(top, min(y, bottom - want))
+        else:
+            nx, ny = x, y
+        if abs(want - orig_h) > 1 or w != orig_w or (nx, ny) != (orig_x, orig_y) or unmax:
+            try:
+                if not self.maximized and ((nx, ny) != (orig_x, orig_y) or unmax):
+                    self.root.geometry("%dx%d+%d+%d" % (w, want, nx, ny))
+                else:
+                    self.root.geometry("%dx%d" % (w, want))
+            except self.tk.TclError:
+                pass
 
     # -- 9.3: the window without a frame: its edge, moving, maximizing, minimizing -------------------------------
     def edge_w(self):
@@ -2748,6 +2783,18 @@ class App(object):
         projects.save_settings(self.home, self.settings)
         self._layout()
         self._fit_view()
+        self._ensure_fade_poll()
+
+    def _ensure_fade_poll(self):
+        """Start the 75ms pointer poll only when fade is enabled or a faded view is still unwinding."""
+        if self.closing or self._fade_job is not None:
+            return
+        if not (self.fade or self.fading):
+            return
+        try:
+            self._fade_job = self.root.after(FADE_MS, self._fade_poll)
+        except self.tk.TclError:
+            self._fade_job = None
 
     def pin(self):
         """A click on the top row: the faded page is back until the pointer leaves the window."""
@@ -2783,6 +2830,7 @@ class App(object):
         return over and not self.pinned
 
     def _fade_poll(self):
+        self._fade_job = None
         if self.closing:
             return
         try:
@@ -2800,10 +2848,8 @@ class App(object):
                     self._fit_view()
         except Exception:  # noqa: BLE001
             log_exception("app: fade")
-        try:
-            self.root.after(FADE_MS, self._fade_poll)
-        except self.tk.TclError:
-            pass
+        if self.fade or self.fading:
+            self._ensure_fade_poll()
 
     # -- 9.6: updates ---------------------------------------------------------------------------------------------
     def _bar(self):
@@ -3493,7 +3539,13 @@ class ProjectList(object):
         c.bind("<Button-5>", lambda e: self._wheel(1))
         c.bind("<Up>", lambda e: self.move(-1))
         c.bind("<Down>", lambda e: self.move(1))
-        c.bind("<Return>", lambda e: self.on_open())
+        c.bind("<Return>", lambda e: self._open_key())
+
+    def _open_key(self):
+        if not self.canvas.winfo_ismapped() or self.app.page is not self.app.home_page:
+            return
+        self.on_open()
+        return "break"
 
     def row_h(self):
         return int(round(56 * self.k))
@@ -3536,6 +3588,8 @@ class ProjectList(object):
             c.yview_moveto(max(0.0, (y1 - h + 2) / total))
 
     def move(self, d):
+        if not self.canvas.winfo_ismapped() or self.app.page is not self.app.home_page:
+            return
         if not self.items:
             return
         i = 0 if self.sel is None else max(0, min(len(self.items) - 1, self.sel + d))
@@ -3936,10 +3990,23 @@ class RulesPage(object):
         try:
             w = max(260, self.canvas.winfo_width())
             self.canvas.itemconfigure(self.body_id, width=w)
-            for label, margin in self.wraps + self.head_wraps:
-                label.configure(wraplength=max(200, w - int(margin * self.app.k)))
         except self.app.tk.TclError:
-            pass
+            return
+        alive = []
+        for label, margin in self.wraps:
+            try:
+                if label.winfo_exists():
+                    label.configure(wraplength=max(200, w - int(margin * self.app.k)))
+                    alive.append((label, margin))
+            except self.app.tk.TclError:
+                pass
+        self.wraps = alive
+        for label, margin in self.head_wraps:
+            try:
+                if label.winfo_exists():
+                    label.configure(wraplength=max(200, w - int(margin * self.app.k)))
+            except self.app.tk.TclError:
+                pass
 
     def _wheel(self, widget):
         """The mouse wheel scrolls the page from anywhere on it."""
@@ -3991,18 +4058,88 @@ class RulesPage(object):
                 state["unhooked"]), AMBER
         return text, DIM
 
-    def fill(self):
-        """Build the page from the files (after every change: what is shown is what is on disk)."""
+    def _make_entry_row(self, parent, key, entry):
+        """Build one custom-list entry row inside `parent` and return its frame."""
+        app, tk, k = self.app, self.app.tk, self.app.k
+        row_box = tk.Frame(parent, bg=PANEL)
+        row_box.pack(fill="x", pady=(int(2 * k), 0))
+        line = tk.Frame(row_box, bg=PANEL)
+        line.pack(fill="x")
+        b = app.make_button(line, "Remove", lambda key=key, entry=entry: self.remove(key, entry))
+        b.configure(padx=int(8 * k), pady=int(2 * k))
+        b.pack(side="right")
+        tk.Label(line, text=entry, bg=PANEL, fg=TEXT, font=app.f, anchor="w").pack(side="left", fill="x",
+                                                                                   expand=True)
+        try:
+            nothing = hookrules.names_nothing(self.project.dir, key, entry)
+        except Exception:  # noqa: BLE001
+            nothing = False
+        if nothing:     # 10.3: an entry that fits nothing was "Saved" and protected nothing
+            self.words(row_box, "! Nothing in the project has this name now, so this protects nothing yet. A "
+                                "path is written from the project folder (Content/Core).", AMBER, app.f_small,
+                       margin=120)
+        return row_box
+
+    def _summary_text(self):
+        off = [r for r in (self.switches or []) if not r["on"]]
+        return ("Each check has a switch. Its name is the name of its file in AgentKit/custom/hooks/. Off "
+                "means: the hook no longer stops or asks. The written rules the agents read stay the same, "
+                "so an agent may still ask you in the chat. "
+                + ("All %d are on." % len(self.switches) if not off else
+                   "%d of %d are off." % (len(off), len(self.switches))))
+
+    def _refresh_switch_summary(self):
+        """Update the switch summary count and dynamic '! Off, but should stay on:' warning in place."""
+        k = self.app.k
+        if getattr(self, "summary_label", None) is None:
+            return
+        try:
+            self.summary_label.configure(text=self._summary_text())
+            risky = [r for r in (self.switches or []) if not r["on"] and r["keep_on"]]
+            if risky:
+                self.risky_label.configure(text="! Off, but should stay on: %s." % ", ".join(r["name"] for r in risky))
+                if not self.risky_label.winfo_manager():
+                    self.risky_label.pack(fill="x", pady=(0, int(2 * k)), after=self.summary_label)
+            else:
+                self.risky_label.configure(text="")
+                if self.risky_label.winfo_manager():
+                    self.risky_label.pack_forget()
+        except self.app.tk.TclError:
+            pass
+
+    def fill(self, clear_entry=None):
+        """Build the page from the files, preserving unsaved drafts, focused input, cursor index, and scroll offset."""
         app, tk, k = self.app, self.app.tk, self.app.k
         try:
             top = self.canvas.yview()[0]
         except tk.TclError:
             top = 0.0
+        drafts, focus_key, focus_idx = {}, None, None
+        try:
+            focused = app.root.focus_get()
+        except tk.TclError:
+            focused = None
+        for key, field in list(getattr(self, "entries", {}).items()):
+            if key == clear_entry:
+                continue
+            try:
+                if field.winfo_exists():
+                    val = field.get()
+                    if val:
+                        drafts[key] = val
+                    if focused is field:
+                        focus_key = key
+                        focus_idx = field.index("insert")
+            except tk.TclError:
+                pass
         for w in self.body.winfo_children():
             w.destroy()
         self.wraps, self.entries, self.notes = [], {}, {}
+        self.list_hosts, self.list_row_frames, self.row_widgets = {}, {}, {}
+        self.summary_label = self.risky_label = self.spawn_desc_label = None
         self.switches = hookrules.read_switches(self.project.dir)
         self.lists, self.lists_problem = hookrules.read_custom(self.project.dir)
+        self.lists_warnings = hookrules.read_custom_problems(self.project.dir) if not self.lists_problem else []
         body = self.body
         if self.switches is None:
             old = self.project.status()[0] in ("older",)
@@ -4079,11 +4216,12 @@ class RulesPage(object):
             b.configure(padx=int(10 * k), pady=int(3 * k))
             b.pack(side="left", padx=(0 if idx == 0 else int(8 * k), 0))
             self.spawn_buttons[mode] = b
-        if cur_desc:
-            self.words(pad, cur_desc, DIM, app.f_small, pady=(int(2 * k), 0))
+        self.spawn_desc_label = self.words(pad, cur_desc, DIM, app.f_small, pady=(int(2 * k), 0))
         self.words(body, "Your own rules", TEXT, app.f_big, pady=(0, int(2 * k)))
         if self.lists_problem:
             self.words(body, "! " + self.lists_problem, AMBER, pady=(0, int(6 * k)))
+        for warn in self.lists_warnings[:6]:
+            self.words(body, "! AgentKit/custom/hooks.json: " + warn, AMBER, app.f_small, pady=(0, int(3 * k)))
         for key, title, what, example in hookrules.LISTS:
             card = tk.Frame(body, bg=PANEL, highlightthickness=1, highlightbackground=LINE, highlightcolor=LINE)
             card.pack(fill="x", pady=(int(6 * k), 0))
@@ -4091,24 +4229,18 @@ class RulesPage(object):
             pad.pack(fill="x", padx=int(12 * k), pady=int(10 * k))
             self.words(pad, title, TEXT, app.f_bold)
             self.words(pad, what, DIM, pady=(0, int(4 * k)))
+            entries_box = tk.Frame(pad, bg=PANEL)
+            entries_box.pack(fill="x")
+            row_map = {}
             for entry in self.lists[key]:
-                line = tk.Frame(pad, bg=PANEL)
-                line.pack(fill="x", pady=(int(2 * k), 0))
-                b = app.make_button(line, "Remove", lambda key=key, entry=entry: self.remove(key, entry))
-                b.configure(padx=int(8 * k), pady=int(2 * k))
-                b.pack(side="right")
-                tk.Label(line, text=entry, bg=PANEL, fg=TEXT, font=app.f, anchor="w").pack(side="left", fill="x",
-                                                                                           expand=True)
-                try:
-                    nothing = hookrules.names_nothing(self.project.dir, key, entry)
-                except Exception:  # noqa: BLE001
-                    nothing = False
-                if nothing:     # 10.3: an entry that fits nothing was "Saved" and protected nothing
-                    self.words(pad, "! Nothing in the project has this name now, so this protects nothing yet. A "
-                                    "path is written from the project folder (Content/Core).", AMBER, app.f_small,
-                               margin=120)
+                row_map[entry] = self._make_entry_row(entries_box, key, entry)
+            empty_lbl = tk.Label(entries_box, text="Nothing yet." if not self.lists[key] else "", bg=PANEL, fg=FAINT,
+                                 font=app.f, anchor="w", justify="left")
             if not self.lists[key]:
-                self.words(pad, "Nothing yet.", FAINT)
+                empty_lbl.pack(fill="x")
+            self.wraps.append((empty_lbl, 60))
+            self.list_hosts[key] = (entries_box, empty_lbl, example)
+            self.list_row_frames[key] = row_map
             line = tk.Frame(pad, bg=PANEL)
             line.pack(fill="x", pady=(int(6 * k), 0))
             b = app.make_button(line, "Add", lambda key=key: self.add(key))
@@ -4118,6 +4250,8 @@ class RulesPage(object):
                              highlightbackground=LINE, highlightcolor=ACCENT)
             field.pack(side="left", fill="x", expand=True, ipady=int(4 * k))
             field.bind("<Return>", lambda e, key=key: self.add(key))
+            if key in drafts:
+                field.insert(0, drafts[key])
             self.entries[key] = field
             self.notes[key] = self.words(pad, "For example: %s" % example, FAINT, app.f_small, pady=(int(3 * k), 0))
         head = tk.Frame(body, bg=BG)
@@ -4129,16 +4263,13 @@ class RulesPage(object):
         b_on = app.make_button(head, "All on", lambda: self.set_all(True))
         b_on.configure(padx=int(10 * k), pady=int(3 * k))
         b_on.pack(side="right", padx=(0, int(8 * k)))
-        off = [r for r in self.switches if not r["on"]]
-        risky = [r for r in off if r["keep_on"]]
-        self.words(body, "Each check has a switch. Its name is the name of its file in AgentKit/custom/hooks/. Off "
-                         "means: the hook no longer stops or asks. The written rules the agents read stay the same, "
-                         "so an agent may still ask you in the chat. "
-                         + ("All %d are on." % len(self.switches) if not off else
-                            "%d of %d are off." % (len(off), len(self.switches))), DIM, pady=(0, int(2 * k)))
+        self.summary_label = self.words(body, self._summary_text(), DIM, pady=(0, int(2 * k)))
+        risky = [r for r in self.switches if not r["on"] and r["keep_on"]]
+        self.risky_label = tk.Label(body, text=("! Off, but should stay on: %s." % ", ".join(r["name"] for r in risky))
+                                    if risky else "", bg=BG, fg=AMBER, font=app.f, anchor="w", justify="left")
+        self.wraps.append((self.risky_label, 60))
         if risky:
-            self.words(body, "! Off, but should stay on: %s." % ", ".join(r["name"] for r in risky), AMBER,
-                       pady=(0, int(2 * k)))
+            self.risky_label.pack(fill="x", pady=(0, int(2 * k)))
         self.rows = {}
         for r in self.switches:
             card = tk.Frame(body, bg=PANEL, highlightthickness=1, highlightbackground=LINE, highlightcolor=LINE)
@@ -4148,17 +4279,19 @@ class RulesPage(object):
             b.pack(side="right", padx=int(12 * k), pady=int(10 * k), anchor="n")
             pad = tk.Frame(card, bg=PANEL)
             pad.pack(side="left", fill="x", expand=True, padx=int(12 * k), pady=int(10 * k))
-            self.words(pad, r["name"], TEXT if r["on"] else DIM, app.f_bold, margin=170)
+            name_lbl = self.words(pad, r["name"], TEXT if r["on"] else DIM, app.f_bold, margin=170)
             self.words(pad, r["enforces"], DIM, margin=170)
             if r["problem"]:
                 self.words(pad, "! " + r["problem"], AMBER, margin=170)
+            keep_lbl = None
             if r["keep_on"] and not r["on"]:
-                self.words(pad, "! This one should stay on. " + r["keep_on"], AMBER, margin=170,
-                           pady=(int(3 * k), 0))
+                keep_lbl = self.words(pad, "! This one should stay on. " + r["keep_on"], AMBER, margin=170,
+                                      pady=(int(3 * k), 0))
             elif r["keep_on"]:
-                self.words(pad, "Keep this one on. " + r["keep_on"], FAINT, app.f_small, margin=170,
-                           pady=(int(3 * k), 0))
+                keep_lbl = self.words(pad, "Keep this one on. " + r["keep_on"], FAINT, app.f_small, margin=170,
+                                      pady=(int(3 * k), 0))
             self.rows[r["id"]] = b
+            self.row_widgets[r["id"]] = {"row": r, "btn": b, "name": name_lbl, "keep": keep_lbl}
         self.words(body, "Two things have no switch: agents can never change the rules on this page, and while "
                          "AgentKit/project.json or your own rules file cannot be read every change is put to you. "
                          "The app keeps its own copy of what you set here; a change to the files that was not made "
@@ -4166,6 +4299,13 @@ class RulesPage(object):
                    app.f_small, pady=(int(10 * k), int(12 * k)))
         self._wheel(self.canvas)
         self._width()
+        if focus_key and focus_key in self.entries:
+            try:
+                self.entries[focus_key].focus_set()
+                if focus_idx is not None:
+                    self.entries[focus_key].icursor(focus_idx)
+            except tk.TclError:
+                pass
         self.app.root.after(30, lambda: self._back_to(top))
 
     def _back_to(self, top):
@@ -4175,8 +4315,15 @@ class RulesPage(object):
         except self.app.tk.TclError:
             pass
 
+    def _changes_changed(self):
+        try:
+            now_changes = hookrules.diff(self.project.dir, self.app.home)
+        except Exception:  # noqa: BLE001
+            now_changes = []
+        return now_changes != getattr(self, "changes", [])
+
     # -- what the buttons do -------------------------------------------------------------------------------------------
-    def _write(self, what, job, seal=None):
+    def _write(self, what, job, seal=None, on_ok=None, clear_entry=None):
         """Do one change: `job` writes the project's file(s), `seal` then makes the same change in the app's own
         accepted copy. What went wrong is said in full under the title (10.3: it stood cut off at the right)."""
         try:
@@ -4194,7 +4341,13 @@ class RulesPage(object):
                 log("rules: the accepted copy: %s" % exc)
                 note = (" ! The app could not keep its own copy of this (%s), so the hook may not count it yet."
                         % str(exc)[:200])
-        self.fill()
+        if on_ok is not None and not self._changes_changed():
+            try:
+                on_ok()
+            except self.app.tk.TclError:
+                self.fill(clear_entry=clear_entry)
+        else:
+            self.fill(clear_entry=clear_entry)
         self.say("Saved: %s.%s" % (what, note), AMBER if note else GREEN)
         return True
 
@@ -4211,21 +4364,70 @@ class RulesPage(object):
             return
         title = next(row[1] for row in hookrules.LISTS if row[0] == key)
         d, home = self.project.dir, self.app.home
+
+        def apply_add():
+            self.lists[key].append(entry)
+            field.delete(0, "end")
+            host = self.list_hosts.get(key)
+            if host is not None:
+                entries_box, empty_lbl, example = host
+                if empty_lbl.winfo_manager():
+                    empty_lbl.configure(text="")
+                    empty_lbl.pack_forget()
+                row_frame = self._make_entry_row(entries_box, key, entry)
+                self.list_row_frames.setdefault(key, {})[entry] = row_frame
+                self._wheel(row_frame)
+                self.notes[key].configure(text="For example: %s" % example, fg=FAINT)
+                self._width()
+
         self._write("%s: %s" % (title, entry), lambda: hookrules.add_custom(d, key, entry),
-                    lambda: hookrules.seal_entry(d, home, key, entry, True))
+                    lambda: hookrules.seal_entry(d, home, key, entry, True),
+                    on_ok=apply_add, clear_entry=key)
 
     def remove(self, key, entry):
         title = next(row[1] for row in hookrules.LISTS if row[0] == key)
         d, home = self.project.dir, self.app.home
+
+        def apply_remove():
+            self.lists[key] = [x for x in self.lists[key] if x != entry]
+            row_frame = self.list_row_frames.get(key, {}).pop(entry, None)
+            if row_frame is not None:
+                row_frame.destroy()
+            host = self.list_hosts.get(key)
+            if host is not None and not self.lists[key]:
+                _box, empty_lbl, _example = host
+                empty_lbl.configure(text="Nothing yet.")
+                if not empty_lbl.winfo_manager():
+                    empty_lbl.pack(fill="x")
+            self._width()
+
         self._write("removed from %s: %s" % (title, entry), lambda: hookrules.remove_custom(d, key, entry),
-                    lambda: hookrules.seal_entry(d, home, key, entry, False))
+                    lambda: hookrules.seal_entry(d, home, key, entry, False), on_ok=apply_remove)
 
     def toggle(self, row):
         on = not row["on"]
         d, home = self.project.dir, self.app.home
+
+        def apply_toggle():
+            row["on"] = on
+            w = self.row_widgets.get(row["id"])
+            if w is not None:
+                w["btn"].configure(text="On" if on else "Off")
+                self.app.paint_button(w["btn"], on)
+                w["name"].configure(fg=TEXT if on else DIM)
+                if w["keep"] is not None and row["keep_on"]:
+                    if on:
+                        w["keep"].configure(text="Keep this one on. " + row["keep_on"], fg=FAINT, font=self.app.f_small)
+                    else:
+                        w["keep"].configure(text="! This one should stay on. " + row["keep_on"], fg=AMBER,
+                                            font=self.app.f)
+            self._refresh_switch_summary()
+            self._width()
+
         self._write("%s is %s" % (row["name"], "on" if on else "off"),
                     lambda: hookrules.set_switch(d, row["id"], on),
-                    lambda: hookrules.seal_switch(d, home, row["id"], on))
+                    lambda: hookrules.seal_switch(d, home, row["id"], on),
+                    on_ok=apply_toggle)
 
     def confirm_all_off(self):
         from tkinter import messagebox
@@ -4254,9 +4456,20 @@ class RulesPage(object):
     def set_spawn_agents(self, mode):
         if mode == getattr(self, "spawn_agents", None):
             return
-        label = next((row[1] for row in hookrules.SPAWN_AGENT_MODES if row[0] == mode), mode)
+        row_info = next((row for row in hookrules.SPAWN_AGENT_MODES if row[0] == mode), (mode, mode, ""))
+        label, desc = row_info[1], row_info[2]
         d = self.project.dir
-        self._write("spawning extra agents: %s" % label, lambda: hookrules.set_spawn_agents(d, mode))
+
+        def apply_spawn():
+            self.spawn_agents = mode
+            for m, btn in self.spawn_buttons.items():
+                self.app.paint_button(btn, m == mode)
+            if self.spawn_desc_label is not None:
+                self.spawn_desc_label.configure(text=desc)
+            self._width()
+
+        self._write("spawning extra agents: %s" % label, lambda: hookrules.set_spawn_agents(d, mode),
+                    on_ok=apply_spawn)
 
     def accept(self):
         """The changes made outside the page become the owner's own."""

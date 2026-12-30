@@ -21586,6 +21586,163 @@ def t_wave3_setup_json_hooks():
           (missing_checks, eng_hint, note_eng))
 
 
+def t_wave4_rules_and_overlay():
+    """Wave 4: hookrules/uak switch ambiguity & validation, overlay wait_settled/corrupt-ts/offset/vanish-close."""
+    import math
+    print("\n== Wave 4: hookrules hardening and overlay CPU/offset/robustness")
+    sys.path.insert(0, os.path.join(SRC, "src"))
+    try:
+        from agentkit import hookrules
+        uak_mod = load("uak_w4", os.path.join(SRC, "content", "runtime", "uak.py"))
+        ov_mod = load("ov_w4", os.path.join(SRC, "content", "runtime", "overlay.py"))
+
+        # W4-1: hookrules + uak.hook_rule_states ambiguity, case-insensitive in-place, clean_entry, moved-dir, custom preservation
+        p1, e1 = new_project("w4_rules")
+        rc1, _ = setup(p1, e1, ["--yes", "--agents", "claude", "--editor-link", "none"])
+        rdir = hookrules.rules_dir(p1)
+        # Single case-variant file (POSIX)
+        os.remove(os.path.join(rdir, "mcp-servers.json"))
+        write(os.path.join(rdir, "MCP-Servers.json"), '{"on": false}\n')
+        sw_ci = dict((r["id"], r) for r in hookrules.read_switches(p1))
+        st_ci, pr_ci = uak_mod.hook_rule_states(uak_mod.Project(p1))
+        hookrules.set_switch(p1, "mcp-servers", True)
+        ci_inplace = (os.path.isfile(os.path.join(rdir, "MCP-Servers.json")) and
+                      not os.path.exists(os.path.join(rdir, "mcp-servers.json")) and
+                      json.loads(read(os.path.join(rdir, "MCP-Servers.json")))["on"] is True)
+        # Ambiguous case-variant files -> both fail closed on=True & refuse write
+        write(os.path.join(rdir, "binary-assets.json"), '{"on": false}\n')
+        write(os.path.join(rdir, "Binary-Assets.json"), '{"on": false}\n')
+        sw_amb = dict((r["id"], r) for r in hookrules.read_switches(p1))
+        st_amb, pr_amb = uak_mod.hook_rule_states(uak_mod.Project(p1))
+        refused_amb = False
+        try:
+            hookrules.set_switch(p1, "binary-assets", False)
+        except ValueError as exc:
+            refused_amb = "Binary-Assets.json" in str(exc) and "binary-assets.json" in str(exc)
+        # Invalid "on" value flagged in hookrules too
+        os.remove(os.path.join(rdir, "Binary-Assets.json"))
+        write(os.path.join(rdir, "binary-assets.json"), '{"on": "maybe"}\n')
+        sw_bad = dict((r["id"], r) for r in hookrules.read_switches(p1))
+        bad_on_flagged = sw_bad["binary-assets"]["on"] is True and bool(sw_bad["binary-assets"]["problem"])
+        # clean_entry rejects ?*, */*, **/* but keeps .* and Config/*
+        ce_ok = (not hookrules.clean_entry("never_touch", "?*")[0] and
+                 not hookrules.clean_entry("never_touch", "*/*")[0] and
+                 not hookrules.clean_entry("never_touch", "**/*")[0] and
+                 not hookrules.clean_entry("never_touch", "**/*.*")[0] and
+                 hookrules.clean_entry("never_touch", ".*")[0] == ".*" and
+                 hookrules.clean_entry("never_touch", "Config/*")[0] == "Config/*")
+        # _change_custom preserves invalid raw entries AFTER valid entries & read_custom_problems warns
+        write(hookrules.custom_path(p1), json.dumps({"never_touch": [999, "Content/A"], "unknown_k": ["x"]}))
+        hookrules.add_custom(p1, "never_touch", "Content/B")
+        raw_after = json.loads(read(hookrules.custom_path(p1)))["never_touch"]
+        custom_ok = (raw_after == ["Content/A", "Content/B", 999] and
+                     len(hookrules.read_custom_problems(p1)) >= 2)
+        # Moved project folder guard refuses write
+        gone = os.path.join(WORK, "w4_moved_gone")
+        moved_refused = False
+        try:
+            hookrules._write(os.path.join(gone, "AgentKit", "custom", "hooks.json"), {}, project_dir=gone)
+        except OSError:
+            moved_refused = True
+        check("W4-1 hookrules & uak share ambiguity-safe switch resolution, clean_entry tightening, invalid-entry preservation, and moved-dir guard",
+              rc1 == 0 and sw_ci["mcp-servers"]["on"] is False and st_ci["mcp-servers"] is False and ci_inplace and
+              sw_amb["binary-assets"]["on"] is True and bool(sw_amb["binary-assets"]["problem"]) and
+              st_amb["binary-assets"] is True and any("binary-assets" in x for x in pr_amb) and refused_amb and
+              bad_on_flagged and ce_ok and custom_ok and moved_refused,
+              (ci_inplace, refused_amb, bad_on_flagged, ce_ok, custom_ok, moved_refused))
+
+        # W4-2: overlay wait_settled silences all animations, done is non-busy, corrupt timestamps never crash
+        board_w = ov_mod.Board(["uak-gameplay-engineer"])
+        t0 = 1700000000.0
+        board_w.add({"ts": t0, "kind": "prompt", "who": "director", "what": "Check door"})
+        board_w.add({"ts": t0 + 1, "kind": "wait", "who": "director", "what": "Run git push?"})
+        win_w = overlay_window_71(ov_mod, board_w, w=460, h=520)
+        win_w.status = {"editor": "running", "link": "connected", "crashes": 1}
+        win_w.now = lambda: t0 + 5.0
+        wp5, ws5 = win_w._wait_state(t0 + 5.0)
+        win_w.draw()
+        anims_fresh = len(getattr(win_w, "anims", None) or [])
+        win_w.now = lambda: t0 + 45.0
+        wp45, ws45 = win_w._wait_state(t0 + 45.0)
+        win_w.draw()
+        anims_settled = len(getattr(win_w, "anims", None) or [])
+        # Active subagent in others_at_work keeps animations alive even if headline waits
+        board_w.add({"ts": t0 + 45.5, "kind": "sub-start", "who": "uak-gameplay-engineer"})
+        board_w.add({"ts": t0 + 46, "kind": "edit", "who": "uak-gameplay-engineer", "what": "Editing door"})
+        wp_act, ws_act = win_w._wait_state(t0 + 47.0)
+        # Corrupt timestamps never crash Feed.add, Board._adopt, clock, ago, or activity_text
+        bad_ts_ok = True
+        try:
+            for bad in (float("nan"), float("inf"), float("-inf"), -500.0, 1e20, "bogus"):
+                board_w.add({"ts": bad, "kind": "say", "who": "director", "what": "hi"})
+            c_ok = (ov_mod.clock(float("nan")) == "0:00" and ov_mod.clock(float("inf")) == "0:00" and
+                    ov_mod.ago(float("nan")) == "" and ov_mod.ago(float("inf")) == "")
+            p2, e2 = new_project("w4_ts")
+            setup(p2, e2, ["--yes", "--agents", "claude", "--editor-link", "none"])
+            write(os.path.join(p2, "AgentKit", ".local", "activity.jsonl"),
+                  json.dumps({"ts": 1e20, "kind": "say", "who": "director", "what": "big"}) + "\n" +
+                  json.dumps({"ts": -999, "kind": "say", "who": "director", "what": "neg"}) + "\n")
+            lines_ts = uak_mod.activity_text(uak_mod.Project(p2))
+            bad_ts_ok = c_ok and len(lines_ts) == 2 and all("--:--:--" in ln for ln in lines_ts)
+        except Exception:
+            bad_ts_ok = False
+        check("W4-2 wait_settled silences all moving animations after 30s, active work stays animated, and corrupt timestamps stay safe",
+              (wp5, ws5) == (True, False) and anims_fresh >= 1 and
+              (wp45, ws45) == (False, True) and anims_settled == 0 and
+              (wp_act, ws_act) == (False, False) and bad_ts_ok,
+              (wp5, ws5, anims_fresh, wp45, ws45, anims_settled, wp_act, ws_act, bad_ts_ok))
+
+        # W4-3: multi-project standalone overlay offset, corner() exact, and .local vanish auto-close
+        old_home = os.environ.get("UAK_APP_HOME")
+        os.environ["UAK_APP_HOME"] = os.path.join(WORK, "w4_apphome")
+        try:
+            ov_mod._LIVE_OVERLAY_IDS.clear()
+            box = (0, 0, 1920, 1080)
+            w1 = overlay_window_71(ov_mod, ov_mod.Board([]), w=460, h=520)
+            w2 = overlay_window_71(ov_mod, ov_mod.Board([]), w=460, h=520)
+            w1.dpi, w2.dpi = 1.0, 1.0
+            x0, y0 = 1400, 500
+            p1_xy = w1._offset_standalone(x0, y0, 460, 520, box)
+            p2_xy = w2._offset_standalone(x0, y0, 460, 520, box)
+            w1._unregister_window()
+            w2._unregister_window()
+            # After unregistering both, a 3rd window lands at (x0, y0) again
+            w3 = overlay_window_71(ov_mod, ov_mod.Board([]), w=460, h=520)
+            w3.dpi = 1.0
+            p3_xy = w3._offset_standalone(x0, y0, 460, 520, box)
+            w3._unregister_window()
+            # .local vanish auto-close (only when _local_seen was True)
+            vanish_dir = os.path.join(WORK, "w4_vanish_local")
+            os.makedirs(vanish_dir, exist_ok=True)
+            w4 = overlay_window_71(ov_mod, ov_mod.Board([]), w=460, h=520)
+            w4.embedded, w4.demo, w4.frozen, w4.local = False, False, None, vanish_dir
+            w4._local_seen, w4._local_missing = True, 0
+            closed = []
+            w4.close = lambda: closed.append(1)
+            shutil.rmtree(vanish_dir)
+            for _ in range(3):
+                w4.tick()
+            # Mock overlay with _local_seen=False never auto-closes
+            w5 = overlay_window_71(ov_mod, ov_mod.Board([]), w=460, h=520)
+            w5.embedded, w5.demo, w5.frozen, w5.local = False, False, None, vanish_dir
+            w5._local_seen, w5._local_missing = False, 0
+            closed5 = []
+            w5.close = lambda: closed5.append(1)
+            for _ in range(4):
+                w5.tick()
+        finally:
+            if old_home is None:
+                os.environ.pop("UAK_APP_HOME", None)
+            else:
+                os.environ["UAK_APP_HOME"] = old_home
+        check("W4-3 standalone overlays cascade up-left when another is live, clear on unregister, and auto-close after 3 missing .local ticks",
+              p1_xy == (x0, y0) and p2_xy == (x0 - 36, y0 - 36) and p3_xy == (x0, y0) and
+              len(closed) == 1 and len(closed5) == 0,
+              (p1_xy, p2_xy, p3_xy, closed, closed5))
+    finally:
+        sys.path.remove(os.path.join(SRC, "src"))
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -21628,7 +21785,7 @@ def main():
                t_1043_overlay_and_antigravity, t_1044_sweep_bar, t_1045_multisession,
                t_1046_antigravity_and_ephemeral, t_1047_antigravity_hardening, t_1049_kit_problems,
                t_1050_codex_astra, t_ue5_skills, t_prompt_facts_and_role_refs,
-               t_wave2_runtime_and_backup, t_wave3_setup_json_hooks):
+               t_wave2_runtime_and_backup, t_wave3_setup_json_hooks, t_wave4_rules_and_overlay):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

@@ -2999,7 +2999,14 @@ def activity_text(project, count=12):
             continue
         lbl = str(e.get("label") or "").strip()
         who = lbl if lbl else (role_plain(e.get("who"))[4:].capitalize() if e.get("who") else "Director")
-        when = time.strftime("%H:%M:%S", time.localtime(float(e.get("ts") or 0)))
+        try:
+            raw_ts = float(e.get("ts") or 0)
+            if not math.isfinite(raw_ts) or raw_ts < 0 or raw_ts > 4102444800.0:
+                when = "--:--:--"
+            else:
+                when = time.strftime("%H:%M:%S", time.localtime(raw_ts))
+        except (TypeError, ValueError, OSError, OverflowError):
+            when = "--:--:--"
         if e["kind"] == "say":
             text = "%s%s" % (e.get("what", ""), ("  (why: %s)" % e["why"]) if e.get("why") else "")
         elif e["kind"] == "result":
