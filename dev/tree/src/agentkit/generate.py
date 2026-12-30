@@ -289,8 +289,21 @@ def build(det, answers, facts, enabled, custom_dir, setup_source=None, strict=Fa
     facts["hooks_who_careful"] = bool(facts.get("hooks_some")) or facts["hooks_who_partial"]
     # MCP client files that already reach the editor under another name (Epic's proxy): no second entry is written
     # there, and CLAUDE.md names the server Claude Code really has (mcp_proxy)
+    facts["readonly_editor_mcp"] = bool(answers.get("readonly_editor_mcp"))
     mcp_kept, kept_notes, kept_fine = editorlink.kept_connections(det, answers, facts, enabled)
     facts["mcp_proxy"] = mcp_kept.get(".mcp.json", "") if "claude" in enabled else ""
+    ed_servers = {}
+    for aid, a in enabled.items():
+        for m in a.get("mcp") or []:
+            if m["path"] in mcp_kept:
+                ed_servers[aid] = mcp_kept[m["path"]]
+                break
+    facts["editor_mcp_servers"] = ed_servers
+    if facts["readonly_editor_mcp"] and facts.get("editor_link") and "claude" in enabled:
+        facts["claude_editor_deny_others"] = editorlink.claude_other_editor_denies(
+            det, answers, ed_servers.get("claude") or adapters_mod.SERVER_KEY)
+    else:
+        facts["claude_editor_deny_others"] = []
     facts.update(readonly_mcp_facts(enabled, hooked))
     # 6.1 (--readonly-mcp): the MCP servers the owner let the read-only roles use, per agent (editorlink.
     # readonly_mcp_plan; None, and every fact empty, when the owner named none: the files are then as without it)
@@ -567,6 +580,7 @@ def build(det, answers, facts, enabled, custom_dir, setup_source=None, strict=Fa
                          "nothing blocks a wrong call and "
                          "agent-safety relies on the rule text alone.")
     ctx.notes.extend((plan or {}).get("notes") or [])
+    ctx.notes.extend(editorlink.readonly_editor_mcp_notes(facts, enabled))
     epic_note = editorlink.epic_skills_note(det, answers, facts, claude="claude" in enabled)
     if epic_note:
         ctx.notes.append(epic_note)

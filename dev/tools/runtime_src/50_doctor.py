@@ -1265,6 +1265,7 @@ def _doctor_mcp(checks, p):
         _check(checks, "editor MCP", "info", "editor.link is none (live editor access disabled)")
         _doctor_mcp_clients(checks, p)          # an agent's MCP file may still hold an entry for the editor
         _doctor_readonly_mcp(checks, p)
+        _doctor_readonly_editor_mcp(checks, p)
         return
     client = McpClient(p.editor_url, timeout=3)
     try:
@@ -1291,6 +1292,7 @@ def _doctor_mcp(checks, p):
         client.close()
     _doctor_mcp_clients(checks, p)
     _doctor_readonly_mcp(checks, p)
+    _doctor_readonly_editor_mcp(checks, p)
 
 
 READONLY_MCP_AGENT_NAMES = {"claude": "Claude Code", "copilot": "GitHub Copilot", "gemini": "Gemini CLI"}
@@ -1424,6 +1426,107 @@ def _doctor_readonly_mcp(checks, p):
                                                "(set with setup's --readonly-mcp): %s" % "; ".join(good))
     for detail, hint in bad:
         _check(checks, "read-only MCP", "warn", detail, hint)
+
+
+_READONLY_EDITOR_MCP_AGENTS = (
+    ("claude", "Claude Code", ".claude/agents/%s.md", "tools"),
+    ("copilot", "GitHub Copilot", ".github/agents/%s.agent.md", "tools"),
+    ("gemini", "Gemini CLI", ".gemini/agents/%s.md", "tools"),
+    ("devin", "Devin", ".devin/agents/%s.md", "allowed-tools"),
+    ("kiro", "Kiro", ".kiro/agents/%s.md", "tools"),
+)
+
+
+def _frontmatter_field_values(text, field):
+    """Extract raw string tokens from a single YAML frontmatter key (inline CSV, inline list, or block list)."""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return []
+    fm = []
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        fm.append(line)
+    out = []
+    in_list = False
+    prefix = field + ":"
+    for line in fm:
+        s = line.strip()
+        if in_list:
+            if s.startswith("- "):
+                out.append(s[2:].strip().strip("'\""))
+                continue
+            if line and not line[0].isspace():
+                in_list = False
+            else:
+                continue
+        if line.startswith(prefix):
+            val = line[len(prefix):].strip()
+            if not val:
+                in_list = True
+            elif val.startswith("[") and val.endswith("]"):
+                for item in val[1:-1].split(","):
+                    t = item.strip().strip("'\"")
+                    if t:
+                        out.append(t)
+            else:
+                for item in val.split(","):
+                    t = item.strip().strip("'\"")
+                    if t:
+                        out.append(t)
+    return out
+
+
+def _doctor_readonly_editor_mcp(checks, p):
+    """Report opt-in --readonly-editor-mcp status and verify allowlist role files match (silent when off)."""
+    if not cfg_get(p.config, "readonly_editor_mcp"):
+        return
+    if p.editor_link == "none":
+        _check(checks, "read-only editor MCP", "warn",
+               "--readonly-editor-mcp is on, but this project has no editor link",
+               "Enable a native or bridge editor link in setup, or turn it off with --no-readonly-editor-mcp.")
+        return
+    ws = os.path.normpath(os.path.join(p.dir, str(cfg_get(p.config, "workspace") or ".")))
+    agents = _enabled_agents(p)
+    want_tool = "list_toolsets" if p.editor_link == "native" else "ue_status"
+    bad_tool = "call_tool" if p.editor_link == "native" else "ue_run_python"
+    takers, bad = [], []
+    for aid, label, pat, field in _READONLY_EDITOR_MCP_AGENTS:
+        if aid not in agents:
+            continue
+        ok_any = False
+        for role, plain in READONLY_MCP_ROLE_NAMES:
+            rel = pat % role
+            full = os.path.join(ws, *rel.split("/"))
+            if not os.path.isfile(full):
+                continue
+            try:
+                text = read_text(full)
+            except (OSError, IOError, ValueError):
+                continue
+            vals = _frontmatter_field_values(text, field)
+            if any(v.endswith(bad_tool) for v in vals):
+                bad.append(("%s's file for %s (%s) lists `%s` in `%s` (unsafe for a read-only role)"
+                            % (plain, label, rel, bad_tool, field),
+                            "Run setup again (AgentKit/agentkit --yes --overwrite) to restore the read-only tool list."))
+            elif any(v.endswith(want_tool) for v in vals):
+                ok_any = True
+            else:
+                bad.append(("%s's file for %s (%s) does not list `%s` yet" % (plain, label, rel, want_tool),
+                            "Run setup again (AgentKit/agentkit --yes) or copy changes from %s.agentkit-new." % rel))
+        if ok_any:
+            takers.append(label)
+    what = ("Epic's read-only discovery tools only (call_tool stays denied)" if p.editor_link == "native"
+            else "AgentKitBridge's read-only tools")
+    if takers:
+        _check(checks, "read-only editor MCP", "info",
+               "--readonly-editor-mcp is on (%s): granted on %s" % (what, ", ".join(takers)))
+    else:
+        _check(checks, "read-only editor MCP", "warn",
+               "--readonly-editor-mcp is on (%s), but no enabled agent role file grants those tools yet" % what,
+               "Run setup again (AgentKit/agentkit --yes) or use Claude Code, Copilot, Gemini CLI, Devin or Kiro.")
+    for detail, hint in bad:
+        _check(checks, "read-only editor MCP", "warn", detail, hint)
 
 
 # Epic's own skills for Claude Code (the plugin "Unreal Engine Skills for Claude Code": skills unreal-mcp,

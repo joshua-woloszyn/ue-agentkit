@@ -6,11 +6,11 @@ Companion reference for `{{ paths.agentkit }}roles/kit-doctor.md`. Read-only: in
 - **Claude Code:**
   - Specialists: `disallowedTools` includes `Agent, Task`.
   - Read-only (`code-reviewer`, `kit-doctor`): `disallowedTools` includes `Write, Edit, NotebookEdit, Monitor, SendMessage, TaskStop`; `tools` lists reading tools only (`Read, Grep, Glob, LSP, Bash, PowerShell, WebFetch, WebSearch, TodoWrite, Skill, ToolSearch`).
-  - Editor MCP on Claude read-only roles: {% if bridge %}only read-only bridge tools (`mcp__unreal-mcp__ue_status`, etc.) may appear in `tools`, with writer tools (`ue_run_python`, `ue_console`, `ue_live_coding_compile`, `ue_run_tests`, `ue_graph_import`, `ue_graph_edit`, `ue_graph_compile`, `ue_graph_screenshot`) in `disallowedTools`.{% else %}{% if native_mcp %}`mcp__unreal-mcp__call_tool`, {% endif %}`mcp__unreal-mcp` and `mcp__*` in `disallowedTools` (unless `--readonly-mcp` replaces `mcp__*` with individual editor-server denials).{% endif %}
+  - Editor MCP on Claude read-only roles: {% if bridge %}only read-only bridge tools (`mcp__unreal-mcp__ue_status`, etc.) may appear in `tools`, with writer tools (`ue_run_python`, `ue_console`, `ue_live_coding_compile`, `ue_run_tests`, `ue_graph_import`, `ue_graph_edit`, `ue_graph_compile`, `ue_graph_screenshot`) in `disallowedTools`.{% elif native_mcp, readonly_editor_mcp %}only Epic's read-only discovery tools (`list_toolsets`, `describe_toolset`, `describe_toolsets`, `describe_tools`, `unreal_mcp_status`) may appear in `tools` via `--readonly-editor-mcp`, with `call_tool` and other editor servers in `disallowedTools`.{% else %}{% if native_mcp %}`mcp__unreal-mcp__call_tool`, {% endif %}`mcp__unreal-mcp` and `mcp__*` in `disallowedTools` (unless `--readonly-mcp` replaces `mcp__*` with individual editor-server denials).{% endif %}
 - **Other agents (read-only roles):**
   - Cursor: `readonly: true`.
   - Antigravity: `tools: [read_file, run_command]` with `inheritMcp: false`.
-  - Copilot / Gemini / Kiro / Devin: `tools` holds read/search only{% if bp_only, bridge %} (plus allowed bridge read-only tools `ue_status`, `ue_find_assets`, `ue_asset_info`, `ue_level_actors`, `ue_selected`, `ue_log_tail`, `ue_graph_list`, `ue_graph_nodes`, `ue_graph_export`; any writer tool there is a finding){% endif %}.
+  - Copilot / Gemini / Kiro / Devin: `tools` holds read/search only{% if bp_only, bridge %} (plus allowed bridge read-only tools `ue_status`, `ue_find_assets`, `ue_asset_info`, `ue_level_actors`, `ue_selected`, `ue_log_tail`, `ue_graph_list`, `ue_graph_nodes`, `ue_graph_export`; any writer tool there is a finding){% elif readonly_editor_mcp, bridge %} (plus allowed bridge read-only tools `ue_status`, `ue_find_assets`, `ue_asset_info`, `ue_level_actors`, `ue_selected`, `ue_log_tail`, `ue_graph_list`, `ue_graph_nodes`, `ue_graph_export` via `--readonly-editor-mcp`; any writer tool there is a finding){% elif readonly_editor_mcp, native_mcp %} (plus Epic's read-only discovery tools `list_toolsets`, `describe_toolset`, `describe_toolsets`, `describe_tools`, `unreal_mcp_status` via `--readonly-editor-mcp`; `call_tool` or any writer tool there is a finding){% endif %}.
 {% if kit_doctor_readonly_mcp_line %}
 - {{ kit_doctor_readonly_mcp_line }}
 {% endif %}
@@ -44,7 +44,7 @@ Companion reference for `{{ paths.agentkit }}roles/kit-doctor.md`. Read-only: in
   - Full read-only MCP wall ({{ mcp_walls_full }}): {% if mcp_walls_hooked %}hooks and {% endif %}read-only tool lists cover editor MCP under any name{% if !mcp_walls_hooked %} (hooks not installed here){% endif %}.
 {% endif %}
 {% if mcp_walls_list %}
-  - Tool-list wall ({{ mcp_walls_list }}): read-only roles receive only explicitly named tools, never editor MCP tools.
+  - Tool-list wall ({{ mcp_walls_list }}): read-only roles receive only explicitly named tools{% if !readonly_editor_mcp %}, never editor MCP tools{% endif %}.
 {% endif %}
 {% if mcp_walls_none %}
   - Rule-text only ({{ mcp_walls_none }}): no hook or tool-list wall covers third-party/proxy MCP names (`uak doctor` marks such entries with a warning; kit limit, not a setup fault).

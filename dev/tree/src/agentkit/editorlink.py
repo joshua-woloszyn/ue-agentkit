@@ -664,9 +664,21 @@ def proxy_cover(agents, facts):
                      % (generate.short_name(a.name), "hooks and the " if hooked else "",
                         "" if hooked else " (its hooks are not installed)"))
     if listed:
-        parts.append("In %s the read-only roles (code reviewer, Kit Doctor) get no tool of that server: their tool "
-                     "list names each tool they may use." % generate.join_names(generate.short_name(a.name)
-                                                                                for a in listed))
+        if facts.get("readonly_editor_mcp") and facts.get("native_mcp"):
+            meta_ones = [a for a in listed if isinstance((a.get("agents") or {}).get("readonly_editor"), dict)]
+            none_ones = [a for a in listed if a not in meta_ones]
+            if meta_ones:
+                parts.append("In %s the read-only roles (code reviewer, Kit Doctor) get only Epic's read-only "
+                             "discovery tools of that server (--readonly-editor-mcp; call_tool stays withheld)."
+                             % generate.join_names(generate.short_name(a.name) for a in meta_ones))
+            if none_ones:
+                parts.append("In %s the read-only roles (code reviewer, Kit Doctor) get no tool of that server: their "
+                             "tool list names each tool they may use."
+                             % generate.join_names(generate.short_name(a.name) for a in none_ones))
+        else:
+            parts.append("In %s the read-only roles (code reviewer, Kit Doctor) get no tool of that server: their tool "
+                         "list names each tool they may use." % generate.join_names(generate.short_name(a.name)
+                                                                                    for a in listed))
     if none:
         parts.append("AgentKit has no hook or tool list for %s that covers this server: a read-only role (code "
                      "reviewer, Kit Doctor) may reach the editor through it there, and only the rule text holds it "
@@ -1612,3 +1624,64 @@ def readonly_mcp_notes(plan, enabled, kept=None):
                  "Epic's MCP proxy, any entry that runs a proxy to the editor or points at the editor's port on this "
                  "computer, and any entry whose address is filled in later from a variable." + again)
     return notes
+
+
+def claude_other_editor_denies(det, answers, keep_server):
+    """Claude Code `disallowedTools` server entries for every editor MCP server OTHER than `keep_server` (used when
+    --readonly-editor-mcp replaces `mcp__*` on Claude Code's read-only roles with explicit statically read-only tools
+    on `keep_server`)."""
+    from agentkit import adapters
+    uak = kit_uak()
+    keep_spelled = uak.claude_server_spelling(keep_server or adapters.SERVER_KEY)
+    deny = []
+    for base in (adapters.SERVER_KEY, uak.EDITOR_PROXY_SERVER):
+        sp = uak.claude_server_spelling(base)
+        if sp != keep_spelled:
+            form = _claude_deny_form(sp)
+            if form not in deny:
+                deny.append(form)
+    servers = uak.readonly_mcp_servers(_mcp_dirs(det, answers))
+    ports = uak.readonly_mcp_editor_ports(servers, _port(answers))
+    for name, entries in servers.items():
+        sp = uak.claude_server_spelling(name)
+        if sp == keep_spelled:
+            continue
+        is_ed = any(uak.readonly_mcp_entry_problem(name, e, ports) for _r, _rs, e in entries) or \
+            uak.readonly_mcp_name_problem(name).startswith("it is named like")
+        if is_ed:
+            form = _claude_deny_form(sp)
+            if form not in deny:
+                deny.append(form)
+    return deny
+
+
+def readonly_editor_mcp_notes(facts, enabled):
+    """Plain setup notes for opt-in --readonly-editor-mcp (empty when the option is off)."""
+    if not facts.get("readonly_editor_mcp"):
+        return []
+    from agentkit import adapters
+    from agentkit.generate import join_names, short_name
+    if not facts.get("editor_link"):
+        return ["Read-only editor MCP (--readonly-editor-mcp): no editor link is enabled in this project yet, so "
+                "read-only roles got no editor MCP tools."]
+    link = (facts.get("editor") or {}).get("link") or "none"
+    takers = [short_name(a.name) for a in enabled.values()
+              if isinstance((a.get("agents") or {}).get("readonly_editor"), dict)
+              and (a.get("agents") or {})["readonly_editor"].get("field")]
+    skipped = [short_name(a.name) for a in enabled.values()
+               if a.get("agents") and short_name(a.name) not in takers]
+    what = ("Epic's read-only discovery tools only (%s; `call_tool` stays denied)"
+            % ", ".join("`%s`" % t for t in adapters.EDITOR_META_READ_TOOLS)
+            if link == "native" else "AgentKitBridge's read-only tools")
+    notes = []
+    if takers:
+        notes.append("Read-only editor MCP (--readonly-editor-mcp): the code reviewer and Kit Doctor got %s on %s."
+                     % (what, join_names(takers)))
+    else:
+        notes.append("Read-only editor MCP (--readonly-editor-mcp): none of the enabled agents support per-tool "
+                     "editor MCP allowlists (Claude Code, Copilot, Gemini CLI, Devin and Kiro do).")
+    if skipped:
+        notes.append("Read-only editor MCP (--readonly-editor-mcp) left %s unchanged (no per-tool editor MCP allowlist "
+                     "in their read-only role files)." % join_names(skipped))
+    return notes
+

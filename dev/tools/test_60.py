@@ -21743,6 +21743,212 @@ def t_wave4_rules_and_overlay():
         sys.path.remove(os.path.join(SRC, "src"))
 
 
+def t_wave5_readonly_editor_mcp():
+    print("\n== Wave 5: underscore MCP server-name security fix and opt-in --readonly-editor-mcp (Option 5A)")
+    uak = load("uak_w5", os.path.join(SRC, "content", "runtime", "uak.py"))
+    adapters = load_adapters()
+    # W5-1: Baseline underscore server-name prefix spoofing security fix (always on, even with opt-in OFF)
+    p_spoof, env_spoof = new_project("w5_spoof")
+    rc, out = setup(p_spoof, env_spoof, ["--yes", "--agents", "claude,gemini,antigravity", "--allow-editor-config",
+                                         "--editor-link", "native", "--delegation", "strict"], engine=E58)
+    # Configure editor MCP server named 'ue_get' in project .gemini/settings.json at this project's editor port
+    proj_obj = uak.Project(p_spoof)
+    write(os.path.join(p_spoof, ".gemini", "settings.json"),
+          json.dumps({"mcpServers": {"ue_get": {"httpUrl": "http://127.0.0.1:%d/mcp" % proj_obj.editor_port}}}))
+    pol = uak.HookPolicy(proj_obj)
+    c_upd = uak.HookCall("antigravity", "pre-tool", {"tool_name": "mcp_ue_get_update_all", "tool_input": {},
+                                                     "cwd": p_spoof})
+    c_cam = uak.HookCall("antigravity", "pre-tool", {"tool_name": "mcp_ue_get_CreateActor", "tool_input": {},
+                                                     "cwd": p_spoof})
+    c_ct = uak.HookCall("gemini", "pre-tool", {"tool_name": "mcp_ue_get_call_tool",
+                                               "tool_input": {"toolset_name": "ObjectTools", "tool_name": "set_properties"},
+                                               "cwd": p_spoof})
+    c_py = uak.HookCall("gemini", "pre-tool", {"tool_name": "mcp_ue_get_ue_run_python",
+                                               "tool_input": {"code": "unreal.EditorAssetLibrary.delete_asset('/Game/A')"},
+                                               "cwd": p_spoof})
+    parts_untouched = uak.mcp_tool_parts("antigravity", "mcp_ue_get_update_all", {}) == ("ue", "get_update_all")
+    r_upd = pol._resolve_editor_mcp(c_upd)
+    r_cam = pol._resolve_editor_mcp(c_cam)
+    eff_upd = pol.editor_call_effect(c_upd)[0]
+    eff_cam = pol.editor_call_effect(c_cam)[0]
+    eff_ct = pol.editor_call_effect(c_ct)[0]
+    eff_py = pol.editor_call_effect(c_py)[0]
+    c_upd.knows_subagent = True
+    dec_dir = pol.decide(c_upd)[0]
+    c_ro_upd = uak.HookCall("antigravity", "pre-tool", {"tool_name": "mcp_ue_get_update_all", "tool_input": {},
+                                                        "cwd": p_spoof})
+    c_ro_upd.role = "uak-code-reviewer"
+    dec_ro = pol.decide(c_ro_upd)[0]
+    # Also verify longest-prefix-first across project ('ue') vs user global ('ue_get') config
+    p_user, env_user = new_project("w5_spoof_user")
+    setup(p_user, env_user, ["--yes", "--agents", "antigravity", "--allow-editor-config",
+                             "--editor-link", "native", "--delegation", "strict"], engine=E58)
+    u_proj = uak.Project(p_user)
+    write(os.path.join(p_user, ".gemini", "settings.json"),
+          json.dumps({"mcpServers": {"ue": {"httpUrl": "http://127.0.0.1:%d/mcp" % u_proj.editor_port}}}))
+    fake_home = os.path.join(WORK, "w5_home")
+    write(os.path.join(fake_home, ".gemini", "config", "mcp_config.json"),
+          json.dumps({"mcpServers": {"ue_get": {"serverUrl": "http://127.0.0.1:%d/mcp" % u_proj.editor_port}}}))
+    old_home = os.environ.get("HOME")
+    try:
+        os.environ["HOME"] = fake_home
+        pol_u = uak.HookPolicy(uak.Project(p_user))
+        c_u = uak.HookCall("antigravity", "pre-tool", {"tool_name": "mcp_ue_get_update_all", "tool_input": {},
+                                                       "cwd": p_user})
+        c_u.role = "uak-code-reviewer"
+        r_u = pol_u._resolve_editor_mcp(c_u)
+        u_is_ed = pol_u.is_editor_call(c_u)
+        u_maybe = pol_u.maybe_editor_call(c_u)
+        u_eff = pol_u.editor_call_effect(c_u)[0]
+        u_dec = pol_u.decide(c_u)[0]
+    finally:
+        if old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = old_home
+    check("W5-1 underscore MCP server-name spoofing fixed (longest-prefix-first, CamelCase preserved, user config covered, "
+          "mcp_tool_parts untouched, EDITOR_META_READ_TOOLS synced)",
+          rc == 0 and parts_untouched and
+          r_upd == ("ue_get", "update_all", "project") and r_cam == ("ue_get", "CreateActor", "project") and
+          eff_upd == "write" and eff_cam == "write" and eff_ct == "write" and eff_py == "code-write" and
+          dec_dir in ("ask", "deny") and dec_ro == "deny" and
+          r_u == ("ue_get", "update_all", "user") and not u_is_ed and u_maybe and u_eff == "write" and u_dec == "deny" and
+          list(adapters.EDITOR_META_READ_TOOLS) == list(uak.EDITOR_META_READ_TOOLS),
+          (parts_untouched, r_upd, r_cam, eff_upd, eff_cam, eff_ct, eff_py, dec_dir, dec_ro,
+           r_u, u_is_ed, u_maybe, u_eff, u_dec))
+
+    # W5-2: Default OFF has zero project.json churn, keeps full walls, and emits no doctor line
+    p_off, env_off = new_project("w5_off")
+    all_a = "claude,copilot,gemini,devin,kiro,antigravity,codex"
+    rc_off, out_off = setup(p_off, env_off, ["--yes", "--agents", all_a, "--allow-editor-config",
+                                             "--editor-link", "native"], engine=E58)
+    pj_off = json.loads(read(os.path.join(p_off, "AgentKit", "project.json")))
+    cl_off = read(os.path.join(p_off, ".claude", "agents", "uak-code-reviewer.md"))
+    gem_off = read(os.path.join(p_off, ".gemini", "agents", "uak-code-reviewer.md"))
+    d_meta_off, _ = hook(p_off, call("mcp__unreal-mcp__list_toolsets", p_off, role="uak-code-reviewer"))
+    by_off, _ = doctor(p_off)
+    check("W5-2 default OFF omits readonly_editor_mcp from project.json, keeps native editor tools closed, and adds no "
+          "uak doctor line",
+          rc_off == 0 and "readonly_editor_mcp" not in (pj_off.get("answers") or {}) and
+          "mcp__*" in cl_off and "mcp__unreal-mcp__list_toolsets" not in cl_off and
+          "list_toolsets" not in gem_off and d_meta_off == "deny" and "read-only editor MCP" not in by_off,
+          (pj_off.get("answers"), d_meta_off, list(by_off.keys())))
+
+    # W5-3: Option 5A ON (--readonly-editor-mcp) on native C++ across all 5 allowlist hosts + ungranted hosts
+    p_on, env_on = new_project("w5_on_native")
+    rc_on, out_on = setup(p_on, env_on, ["--yes", "--agents", all_a, "--allow-editor-config",
+                                         "--editor-link", "native", "--readonly-editor-mcp"], engine=E58)
+    pj_on = json.loads(read(os.path.join(p_on, "AgentKit", "project.json")))
+    cl_on = read(os.path.join(p_on, ".claude", "agents", "uak-code-reviewer.md"))
+    cl_fm = dict(l.split(":", 1) for l in cl_on.split("---")[1].splitlines() if ":" in l)
+    cop_on = read(os.path.join(p_on, ".github", "agents", "uak-code-reviewer.agent.md"))
+    gem_on = read(os.path.join(p_on, ".gemini", "agents", "uak-code-reviewer.md"))
+    dev_on = read(os.path.join(p_on, ".devin", "agents", "uak-code-reviewer.md"))
+    kir_on = read(os.path.join(p_on, ".kiro", "agents", "uak-code-reviewer.md"))
+    agy_on = read(os.path.join(p_on, ".agents", "agents", "uak-code-reviewer.md"))
+    cl_md = read(os.path.join(p_on, "CLAUDE.md"))
+    kd_cl = read(os.path.join(p_on, "AgentKit", "roles", "kit-doctor", "checklist.md"))
+    d_list, _ = hook(p_on, call("mcp__unreal-mcp__list_toolsets", p_on, role="uak-code-reviewer"))
+    d_desc, _ = hook(p_on, call("mcp__unreal-mcp__describe_toolset", p_on, role="uak-kit-doctor"))
+    d_stat, _ = hook(p_on, call("mcp__unreal-mcp__unreal_mcp_status", p_on, role="uak-code-reviewer"))
+    d_call, _ = hook(p_on, call("mcp__unreal-mcp__call_tool", p_on, role="uak-code-reviewer",
+                                toolset_name="EditorToolset", tool_name="get_actors"))
+    d_direct, _ = hook(p_on, call("mcp__unreal-mcp__EditorToolset_DeleteActor", p_on, role="uak-code-reviewer"))
+    d_unconf, _ = hook(p_on, call("mcp__mystery__list_toolsets", p_on, role="uak-code-reviewer"))
+    # subagent_readonly=True must still deny even meta read tools
+    pol_on = uak.HookPolicy(uak.Project(p_on))
+    c_sub = uak.HookCall("claude", "pre-tool", {"tool_name": "mcp__unreal-mcp__list_toolsets", "tool_input": {},
+                                                "cwd": p_on})
+    c_sub.role = "uak-code-reviewer"
+    c_sub.subagent_readonly = True
+    d_subro = pol_on.decide(c_sub)[0]
+    by_on, _ = doctor(p_on)
+    rc_doc, out_doc = setup(p_on, env_on, ["--doctor"], engine=E58)
+    # Tampering a role file to add call_tool must trigger a uak doctor warn
+    tamper_path = os.path.join(p_on, ".gemini", "agents", "uak-code-reviewer.md")
+    orig_gem = read(tamper_path)
+    write(tamper_path, orig_gem.replace("mcp_unreal-mcp_list_toolsets", "mcp_unreal-mcp_call_tool"))
+    by_tamp, _ = doctor(p_on)
+    write(tamper_path, orig_gem)
+    check("W5-3 --readonly-editor-mcp (native C++) grants only EDITOR_META_READ_TOOLS on 5 allowlist hosts, keeps "
+          "call_tool & other editor servers denied, leaves Antigravity isolated, and checks out in hooks & doctor",
+          rc_on == 0 and (pj_on.get("answers") or {}).get("readonly_editor_mcp") is True and
+          "mcp__unreal-mcp__list_toolsets" in cl_fm.get("tools", "") and
+          "call_tool" not in cl_fm.get("tools", "") and
+          "mcp__unreal-mcp__call_tool" in cl_fm.get("disallowedTools", "") and
+          "mcp__unreal-mcp-proxy" in cl_fm.get("disallowedTools", "") and
+          "mcp__*" not in cl_fm.get("disallowedTools", "") and
+          "unreal-mcp/list_toolsets" in cop_on and "unreal-mcp/call_tool" not in cop_on and
+          "mcp_unreal-mcp_list_toolsets" in gem_on and "mcp_unreal-mcp_call_tool" not in gem_on and
+          "mcp__unreal-mcp__list_toolsets" in dev_on and "mcp__unreal-mcp__call_tool" not in dev_on and
+          "@unreal-mcp/list_toolsets" in kir_on and "@unreal-mcp/call_tool" not in kir_on and
+          "inheritMcp: false" in agy_on and "list_toolsets" not in agy_on and
+          "`--readonly-editor-mcp`; `call_tool` stays denied" in cl_md and
+          "--readonly-editor-mcp" in kd_cl and
+          (d_list, d_desc, d_stat, d_call, d_direct, d_unconf, d_subro) ==
+          (None, None, None, "deny", "deny", "ask", "deny") and
+          statuses(by_on, "read-only editor MCP") == ["info"] and
+          "Claude Code" in doctor_text(by_on, "read-only editor MCP") and
+          "warn" in statuses(by_tamp, "read-only editor MCP") and
+          rc_doc == 0 and "read-only editor MCP (--readonly-editor-mcp)" in out_doc,
+          (cl_fm, (d_list, d_desc, d_stat, d_call, d_direct, d_unconf, d_subro),
+           statuses(by_on, "read-only editor MCP"), statuses(by_tamp, "read-only editor MCP"), out_doc[-500:]))
+
+    # W5-4: Option 5A ON on native BP-only with kept unreal-mcp-proxy + --readonly-mcp docs
+    p_px, env_px = new_project("w5_proxy_bp")
+    shutil.rmtree(os.path.join(p_px, "Source"), ignore_errors=True)
+    up = os.path.join(p_px, "MyGame.uproject")
+    ud = json.loads(read(up))
+    ud.pop("Modules", None)
+    write(up, json.dumps(ud, indent="\t"))
+    px_entry = {"command": "unreal_mcp_proxy", "args": ["--port", "8000"]}
+    docs_entry = {"type": "http", "url": "https://docs.example.com/mcp"}
+    write(os.path.join(p_px, ".mcp.json"), json.dumps({"mcpServers": {"unreal-mcp-proxy": px_entry, "docs": docs_entry}}))
+    write(os.path.join(p_px, ".gemini", "settings.json"),
+          json.dumps({"mcpServers": {"unreal-mcp-proxy": px_entry, "docs": {"httpUrl": "https://docs.example.com/mcp"}}}))
+    rc_px, out_px = setup(p_px, env_px, ["--yes", "--agents", "claude,gemini", "--allow-editor-config",
+                                         "--editor-link", "native", "--readonly-editor-mcp", "--readonly-mcp", "docs"],
+                          engine=E58)
+    cl_px = read(os.path.join(p_px, ".claude", "agents", "uak-code-reviewer.md"))
+    cl_px_fm = dict(l.split(":", 1) for l in cl_px.split("---")[1].splitlines() if ":" in l)
+    cl_px_dis = [x.strip() for x in cl_px_fm.get("disallowedTools", "").split(",")]
+    gem_px = read(os.path.join(p_px, ".gemini", "agents", "uak-code-reviewer.md"))
+    check("W5-4 native BP-only + kept unreal-mcp-proxy + --readonly-mcp docs threads proxy name cleanly without "
+          "self-denying mcp__unreal-mcp-proxy and uses meta-discovery BP-only reviewer text",
+          rc_px == 0 and
+          "mcp__unreal-mcp-proxy__list_toolsets" in cl_px_fm.get("tools", "") and
+          "mcp__docs__*" in cl_px_fm.get("tools", "") and
+          "mcp__unreal-mcp-proxy__call_tool" in cl_px_dis and
+          "mcp__unreal-mcp" in cl_px_dis and
+          "mcp__unreal-mcp-proxy" not in cl_px_dis and "mcp__*" not in cl_px_dis and
+          "mcp_unreal-mcp-proxy_list_toolsets" in gem_px and "mcp_docs_*" in gem_px and
+          "`unreal-mcp-proxy`" in cl_px and "`unreal-mcp-proxy`" in gem_px and
+          "ue_find_assets" not in cl_px and "call_tool` is withheld" in cl_px,
+          (cl_px_fm, out_px[-600:]))
+
+    # W5-5: Option 5A ON on bridge C++ grants bridge read-only tools across allowlist hosts, and --no-readonly-editor-mcp turns it cleanly off
+    p_br, env_br = new_project("w5_bridge_cpp")
+    rc_br, out_br = setup(p_br, env_br, ["--yes", "--agents", "claude,copilot,gemini,devin,kiro",
+                                         "--allow-editor-config", "--editor-link", "bridge", "--readonly-editor-mcp"],
+                          engine=E57)
+    cop_br = read(os.path.join(p_br, ".github", "agents", "uak-code-reviewer.agent.md"))
+    gem_br = read(os.path.join(p_br, ".gemini", "agents", "uak-code-reviewer.md"))
+    dev_br = read(os.path.join(p_br, ".devin", "agents", "uak-code-reviewer.md"))
+    kir_br = read(os.path.join(p_br, ".kiro", "agents", "uak-code-reviewer.md"))
+    rc_off2, _ = setup(p_br, env_br, ["--yes", "--no-readonly-editor-mcp"], engine=E57)
+    pj_off2 = json.loads(read(os.path.join(p_br, "AgentKit", "project.json")))
+    gem_br_off = read(os.path.join(p_br, ".gemini", "agents", "uak-code-reviewer.md"))
+    check("W5-5 --readonly-editor-mcp on bridge C++ grants bridge read-only tools (no writers) across all 5 hosts and "
+          "--no-readonly-editor-mcp turns it cleanly off",
+          rc_br == 0 and rc_off2 == 0 and
+          "unreal-mcp/ue_status" in cop_br and "ue_run_python" not in cop_br and
+          "mcp_unreal-mcp_ue_status" in gem_br and "ue_run_python" not in gem_br and
+          "mcp__unreal-mcp__ue_status" in dev_br and "@unreal-mcp/ue_status" in kir_br and
+          "readonly_editor_mcp" not in (pj_off2.get("answers") or {}) and
+          "mcp_unreal-mcp_ue_status" not in gem_br_off,
+          (rc_br, rc_off2, pj_off2.get("answers")))
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -21785,7 +21991,8 @@ def main():
                t_1043_overlay_and_antigravity, t_1044_sweep_bar, t_1045_multisession,
                t_1046_antigravity_and_ephemeral, t_1047_antigravity_hardening, t_1049_kit_problems,
                t_1050_codex_astra, t_ue5_skills, t_prompt_facts_and_role_refs,
-               t_wave2_runtime_and_backup, t_wave3_setup_json_hooks, t_wave4_rules_and_overlay):
+               t_wave2_runtime_and_backup, t_wave3_setup_json_hooks, t_wave4_rules_and_overlay,
+               t_wave5_readonly_editor_mcp):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

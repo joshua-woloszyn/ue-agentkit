@@ -7303,6 +7303,7 @@ def _doctor_mcp(checks, p):
         _check(checks, "editor MCP", "info", "editor.link is none (live editor access disabled)")
         _doctor_mcp_clients(checks, p)          # an agent's MCP file may still hold an entry for the editor
         _doctor_readonly_mcp(checks, p)
+        _doctor_readonly_editor_mcp(checks, p)
         return
     client = McpClient(p.editor_url, timeout=3)
     try:
@@ -7329,6 +7330,7 @@ def _doctor_mcp(checks, p):
         client.close()
     _doctor_mcp_clients(checks, p)
     _doctor_readonly_mcp(checks, p)
+    _doctor_readonly_editor_mcp(checks, p)
 
 
 READONLY_MCP_AGENT_NAMES = {"claude": "Claude Code", "copilot": "GitHub Copilot", "gemini": "Gemini CLI"}
@@ -7462,6 +7464,107 @@ def _doctor_readonly_mcp(checks, p):
                                                "(set with setup's --readonly-mcp): %s" % "; ".join(good))
     for detail, hint in bad:
         _check(checks, "read-only MCP", "warn", detail, hint)
+
+
+_READONLY_EDITOR_MCP_AGENTS = (
+    ("claude", "Claude Code", ".claude/agents/%s.md", "tools"),
+    ("copilot", "GitHub Copilot", ".github/agents/%s.agent.md", "tools"),
+    ("gemini", "Gemini CLI", ".gemini/agents/%s.md", "tools"),
+    ("devin", "Devin", ".devin/agents/%s.md", "allowed-tools"),
+    ("kiro", "Kiro", ".kiro/agents/%s.md", "tools"),
+)
+
+
+def _frontmatter_field_values(text, field):
+    """Extract raw string tokens from a single YAML frontmatter key (inline CSV, inline list, or block list)."""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return []
+    fm = []
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        fm.append(line)
+    out = []
+    in_list = False
+    prefix = field + ":"
+    for line in fm:
+        s = line.strip()
+        if in_list:
+            if s.startswith("- "):
+                out.append(s[2:].strip().strip("'\""))
+                continue
+            if line and not line[0].isspace():
+                in_list = False
+            else:
+                continue
+        if line.startswith(prefix):
+            val = line[len(prefix):].strip()
+            if not val:
+                in_list = True
+            elif val.startswith("[") and val.endswith("]"):
+                for item in val[1:-1].split(","):
+                    t = item.strip().strip("'\"")
+                    if t:
+                        out.append(t)
+            else:
+                for item in val.split(","):
+                    t = item.strip().strip("'\"")
+                    if t:
+                        out.append(t)
+    return out
+
+
+def _doctor_readonly_editor_mcp(checks, p):
+    """Report opt-in --readonly-editor-mcp status and verify allowlist role files match (silent when off)."""
+    if not cfg_get(p.config, "readonly_editor_mcp"):
+        return
+    if p.editor_link == "none":
+        _check(checks, "read-only editor MCP", "warn",
+               "--readonly-editor-mcp is on, but this project has no editor link",
+               "Enable a native or bridge editor link in setup, or turn it off with --no-readonly-editor-mcp.")
+        return
+    ws = os.path.normpath(os.path.join(p.dir, str(cfg_get(p.config, "workspace") or ".")))
+    agents = _enabled_agents(p)
+    want_tool = "list_toolsets" if p.editor_link == "native" else "ue_status"
+    bad_tool = "call_tool" if p.editor_link == "native" else "ue_run_python"
+    takers, bad = [], []
+    for aid, label, pat, field in _READONLY_EDITOR_MCP_AGENTS:
+        if aid not in agents:
+            continue
+        ok_any = False
+        for role, plain in READONLY_MCP_ROLE_NAMES:
+            rel = pat % role
+            full = os.path.join(ws, *rel.split("/"))
+            if not os.path.isfile(full):
+                continue
+            try:
+                text = read_text(full)
+            except (OSError, IOError, ValueError):
+                continue
+            vals = _frontmatter_field_values(text, field)
+            if any(v.endswith(bad_tool) for v in vals):
+                bad.append(("%s's file for %s (%s) lists `%s` in `%s` (unsafe for a read-only role)"
+                            % (plain, label, rel, bad_tool, field),
+                            "Run setup again (AgentKit/agentkit --yes --overwrite) to restore the read-only tool list."))
+            elif any(v.endswith(want_tool) for v in vals):
+                ok_any = True
+            else:
+                bad.append(("%s's file for %s (%s) does not list `%s` yet" % (plain, label, rel, want_tool),
+                            "Run setup again (AgentKit/agentkit --yes) or copy changes from %s.agentkit-new." % rel))
+        if ok_any:
+            takers.append(label)
+    what = ("Epic's read-only discovery tools only (call_tool stays denied)" if p.editor_link == "native"
+            else "AgentKitBridge's read-only tools")
+    if takers:
+        _check(checks, "read-only editor MCP", "info",
+               "--readonly-editor-mcp is on (%s): granted on %s" % (what, ", ".join(takers)))
+    else:
+        _check(checks, "read-only editor MCP", "warn",
+               "--readonly-editor-mcp is on (%s), but no enabled agent role file grants those tools yet" % what,
+               "Run setup again (AgentKit/agentkit --yes) or use Claude Code, Copilot, Gemini CLI, Devin or Kiro.")
+    for detail, hint in bad:
+        _check(checks, "read-only editor MCP", "warn", detail, hint)
 
 
 # Epic's own skills for Claude Code (the plugin "Unreal Engine Skills for Claude Code": skills unreal-mcp,
@@ -14161,23 +14264,51 @@ class HookPolicy(object):
             self._editor_ports = ports
         return self._editor_servers
 
+    def _resolve_editor_mcp(self, call):
+        """Resolve (server, real_tool, source) for an MCP call reaching the Unreal editor.
+        Handles single-underscore hosts (gemini/antigravity) where server names containing '_' (for example 'ue_get' ->
+        'mcp_ue_get_update_all') were split at the first '_' by mcp_tool_parts(). Matches BOTH project editor_servers
+        and user_editor_servers sorted longest-prefix-first and slices real_tool from original-case call.tool so
+        CamelCase is preserved for _TOOL_WORDS_RX. source is 'editor', 'project', 'name', 'user', or ''."""
+        if call.kind == "editor":
+            return (call.mcp_server or EDITOR_SERVER, call.editor_tool or call.mcp_tool or call.tool, "editor")
+        if not call.mcp_server:
+            return ("", "", "")
+        proj_srvs = self.editor_servers(call.cwd)
+        user_srvs = self.user_editor_servers(call)
+        raw_tool = str(call.tool or "")
+        low_tool = raw_tool.lower()
+        if call.format in ("gemini", "antigravity") and low_tool.startswith("mcp_"):
+            raw_rest = raw_tool[4:]
+            low_rest = raw_rest.lower()
+            cands = []
+            for src, srvs in (("project", proj_srvs), ("user", user_srvs)):
+                for srv in srvs:
+                    cands.append((srv, srv, src))
+                    alt = srv.replace("-", "_")
+                    if alt != srv:
+                        cands.append((alt, srv, src))
+            for known_prefix in ("unreal-mcp-proxy", "unreal_mcp_proxy", "unreal-mcp", "unreal_mcp"):
+                cands.append((known_prefix, known_prefix, "name"))
+            order = {"project": 0, "user": 1, "name": 2}
+            cands.sort(key=lambda item: (-len(item[0]), order[item[2]], item[0]))
+            for prefix, srv, src in cands:
+                if prefix and low_rest.startswith(prefix + "_") and len(raw_rest) > len(prefix) + 1:
+                    return (srv, raw_rest[len(prefix) + 1:], src)
+        key = _server_key(call.mcp_server)
+        tool = call.mcp_tool or call.editor_tool or call.tool
+        if key in proj_srvs:
+            return (call.mcp_server, tool, "project")
+        if editor_server_name(call.mcp_server):
+            return (call.mcp_server, tool, "name")
+        if key in user_srvs:
+            return (call.mcp_server, tool, "user")
+        return ("", "", "")
+
     def is_editor_call(self, call):
         """True when the call goes to the Unreal editor's MCP server, whatever the server is named."""
-        if call.kind == "editor":
-            return True
-        if not call.mcp_server:
-            return False
-        servers = self.editor_servers(call.cwd)
-        if editor_server_name(call.mcp_server) or _server_key(call.mcp_server) in servers:
-            return True
-        # 10.46: eager Antigravity/Gemini MCP tools (`mcp_<server>_<tool>`) where `<server>` contains `_`
-        low_tool = str(call.tool or "").lower()
-        if call.format in ("gemini", "antigravity") and low_tool.startswith("mcp_"):
-            rest = low_tool[len("mcp_"):]
-            for srv in servers:
-                if rest.startswith(srv + "_") or rest.startswith(srv.replace("-", "_") + "_"):
-                    return True
-        return False
+        _srv, _tool, src = self._resolve_editor_mcp(call)
+        return src in ("editor", "project", "name")
 
     def user_editor_servers(self, call):
         """{server name as hosts spell it: why} of the MCP servers that Claude Code's or Antigravity's global user
@@ -14229,16 +14360,8 @@ class HookPolicy(object):
         or Antigravity's global config points the server at the editor (user_editor_servers)."""
         if not call.mcp_server:
             return False
-        user_srvs = self.user_editor_servers(call)
-        if editor_like_call(call) or _server_key(call.mcp_server) in user_srvs:
-            return True
-        low_tool = str(call.tool or "").lower()
-        if call.format in ("gemini", "antigravity") and low_tool.startswith("mcp_"):
-            rest = low_tool[len("mcp_"):]
-            for srv in user_srvs:
-                if rest.startswith(srv + "_") or rest.startswith(srv.replace("-", "_") + "_"):
-                    return True
-        return False
+        _srv, _tool, src = self._resolve_editor_mcp(call)
+        return src == "user" or editor_like_call(call)
 
     def own_data_dirs(self, call):
         """The folders under the home folder where the calling agent keeps its own work files, which it writes with
@@ -14995,8 +15118,10 @@ class HookPolicy(object):
         Director runs itself: compile, tests, screenshots), "write" (it changes the project or the editor), "code-write"
         (a script or console command whose text names a change) or "unknown" (the hook cannot tell). label names the
         tool as the reason shows it."""
-        tool = call.mcp_tool or call.editor_tool or call.tool
-        label = "%s (MCP server %s)" % (tool, call.mcp_server) if call.mcp_server else tool
+        srv, real_tool, _src = self._resolve_editor_mcp(call)
+        tool = real_tool or call.mcp_tool or call.editor_tool or call.tool
+        srv_name = srv or call.mcp_server
+        label = "%s (MCP server %s)" % (tool, srv_name) if srv_name else tool
         if tool in READONLY_EDITOR_TOOLS or tool in EDITOR_META_READ_TOOLS:
             return "read", label
         if tool in EDITOR_GATE_TOOLS:
@@ -15279,17 +15404,29 @@ class HookPolicy(object):
             return "deny", "%s: it never changes files.%s" % (who, tail)
         if known or self.maybe_editor_call(call):
             # a server that only looks like the editor's (maybe_editor_call) is denied the same way; one of the
-            # bridge's read-only tool names on such a server is asked about below, like any unknown server
-            tool = call.mcp_tool or call.editor_tool
+            # bridge's read-only tool names (or opt-in native discovery tool) on such a server is asked about below,
+            # like any unknown server
+            srv, real_tool, _src = self._resolve_editor_mcp(call)
+            tool = real_tool or call.mcp_tool or call.editor_tool
+            srv_name = srv or call.mcp_server or EDITOR_SERVER
+            meta_on = self.p.editor_link == "native" and bool(cfg_get(self.p.config, "readonly_editor_mcp"))
             if tool in READONLY_EDITOR_TOOLS and known and not call.subagent_readonly:
                 return "allow", ""
-            if tool not in READONLY_EDITOR_TOOLS or call.subagent_readonly:
+            if meta_on and tool in EDITOR_META_READ_TOOLS and known and not call.subagent_readonly:
+                return "allow", ""
+            if (tool not in READONLY_EDITOR_TOOLS and not (meta_on and tool in EDITOR_META_READ_TOOLS)) or \
+                    call.subagent_readonly:
                 # the bridge's read-only tools are named only where the bridge is this project's editor link
-                may = ("of the editor link it may call only AgentKitBridge's read-only tools (%s)"
-                       % ", ".join(READONLY_EDITOR_TOOLS)) if self.p.editor_link == "bridge" else \
-                    "it has no editor tools in this project"
+                if self.p.editor_link == "bridge":
+                    may = ("of the editor link it may call only AgentKitBridge's read-only tools (%s)"
+                           % ", ".join(READONLY_EDITOR_TOOLS))
+                elif meta_on:
+                    may = ("of the editor link it may call only Epic's read-only discovery tools (%s); call_tool is "
+                           "denied" % ", ".join(EDITOR_META_READ_TOOLS))
+                else:
+                    may = "it has no editor tools in this project"
                 return "deny", ("%s: %s; %s of the MCP server %s can change the editor or the project.%s"
-                                % (who, may, tool or call.tool, call.mcp_server or EDITOR_SERVER, tail))
+                                % (who, may, tool or call.tool, srv_name, tail))
         if call.mcp_server:
             # 6.1: a server the owner allowed for the read-only roles at setup, while its entry is not the editor's
             granted = self.readonly_mcp_grant(call, role)
