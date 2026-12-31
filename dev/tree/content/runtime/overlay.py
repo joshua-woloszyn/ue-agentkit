@@ -2218,6 +2218,8 @@ class Feed(object):
         self.finished = 0.0         # when the last turn ended
         self.last = 0.0
         self.plan = []              # the agent's own step list: [{"id", "text", "status"}], in its order
+        self.plan_options = []      # multiple plan options: [{"label", "title", "recommended", "steps", "report"}]
+        self.plan_opt_sel = 0       # index of the currently selected plan option in plan_options
         self.now_by = {}            # actor key -> the latest work line of each specialist/helper running right now
         self.task_started = 0.0     # when the task began (the timer)
         self.list_ts = 0.0          # when an agent sent this task's touched-files list
@@ -2251,8 +2253,9 @@ class Feed(object):
 
     # what belongs to one task; everything else (the roles, the history) goes on from task to task
     PER_TASK = ("current", "say", "task", "steps", "step_keys", "worked", "ephemeral", "actor_meta", "static_note",
-                "files", "build", "tests", "finished", "last", "plan", "task_started", "list_ts", "list_body",
-                "list_planned", "list_passed", "hint", "session", "own_start", "provisional", "asked")
+                "files", "build", "tests", "finished", "last", "plan", "plan_options", "plan_opt_sel", "task_started",
+                "list_ts", "list_body", "list_planned", "list_passed", "hint", "session", "own_start", "provisional",
+                "asked")
 
     def base_role(self, key):
         """Base role id for an actor key (resolves ephemeral instance IDs to their underlying role, never a UUID)."""
@@ -2329,6 +2332,8 @@ class Feed(object):
                 value = dict((k, dict(v)) for k, v in value.items())
             elif key == "plan":
                 value = [dict(x) for x in value]
+            elif key == "plan_options":
+                value = [dict(x, steps=[dict(s) for s in x.get("steps", ())]) for x in value]
             elif isinstance(value, (list, set, dict)):
                 value = type(value)(value)
             setattr(past, key, value)
@@ -2393,6 +2398,9 @@ class Feed(object):
         self.static_note = merged_notes
         self.build, self.tests = self.build or prev.build, self.tests or prev.tests
         self.plan = self.plan or [dict(x) for x in prev.plan]
+        if not self.plan_options and getattr(prev, "plan_options", None):
+            self.plan_options = [dict(x, steps=[dict(s) for s in x.get("steps", ())]) for x in prev.plan_options]
+            self.plan_opt_sel = getattr(prev, "plan_opt_sel", 0)
         if not self.list_ts or self.list_passed:
             self.list_ts, self.list_body = prev.list_ts, prev.list_body
             self.list_planned, self.list_passed = prev.list_planned, prev.list_passed
@@ -2503,7 +2511,7 @@ class Feed(object):
                 "title": self.title(), "n": len(self.steps),
                 "ch": sum(1 for x in self.files.values() if x["edit"]),
                 "tests": bool(self.tests.get("ok")) if self.tests else None,
-                "list": bool(self.list_ts and self.list_body), "ph": self.phase()}
+                "list": bool(self.list_ts and (self.list_body or self.plan_options)), "ph": self.phase()}
 
     def news(self):
         """When the task last gave a sign of life."""
@@ -2714,7 +2722,24 @@ class Feed(object):
                     self.list_body = (form, e[form])
                     break
             if self.list_planned:
-                self._report_steps(e.get("steps"), who)     # 7.99
+                if isinstance(e.get("plan_options"), list) and e["plan_options"]:
+                    self._set_plan_options(e["plan_options"], who)
+                    sel_opt = self.active_plan_option()
+                    if sel_opt and sel_opt.get("report"):
+                        self.list_body = ("report", sel_opt["report"])
+                elif isinstance(e.get("option"), str) and e["option"].strip():
+                    self._merge_plan_option(
+                        e["option"].strip(), str(e.get("option_title") or e["option"]).strip(),
+                        bool(e.get("recommended")), e.get("steps"),
+                        e.get("report") if isinstance(e.get("report"), str) else "", who)
+                    sel_opt = self.active_plan_option()
+                    if sel_opt and sel_opt.get("report"):
+                        self.list_body = ("report", sel_opt["report"])
+                else:
+                    self.plan_options, self.plan_opt_sel = [], 0
+                    self._report_steps(e.get("steps"), who)     # 7.99
+            else:
+                self.plan_options, self.plan_opt_sel = [], 0
             # 7.6: a new plan made at a word on the plan: it joins the planning group (the newest plan is its plan)
             prev = self._open_before() if self.list_planned and self.provisional else None
             if prev is not None and not self.own_start and not self.has_work() and (prev.planning() or prev.own_start):
@@ -2725,7 +2750,10 @@ class Feed(object):
             return
         if kind == "approved":      # 7.99: the human said yes to the plan; the line carries its steps
             self.approved_at = ts
-            if isinstance(e.get("todos"), list):
+            if isinstance(e.get("plan_options"), list) and e["plan_options"]:
+                self._set_plan_options(e["plan_options"], who)
+            elif isinstance(e.get("todos"), list):
+                self.plan_options, self.plan_opt_sel = [], 0
                 self._todos(e, who)
             return
         if kind == "task":          # one step of the agent's own list was added or changed its state
@@ -2803,7 +2831,9 @@ class Feed(object):
         why = self.why_for(who, ts, key=actor_key)
         if actor_key != DIRECTOR:
             self.now_by[actor_key] = {"ts": ts, "who": who, "kind": kind, "what": what, "why": why}
-        if isinstance(e.get("todos"), list):        # the whole list at once (TodoWrite)
+        if isinstance(e.get("plan_options"), list) and e["plan_options"]:
+            self._set_plan_options(e["plan_options"], who)
+        elif isinstance(e.get("todos"), list):        # the whole list at once (TodoWrite)
             self._todos(e, who)
         if is_static and not ephemeral and who not in self.roles:
             self.roles.append(who)
@@ -2909,11 +2939,130 @@ class Feed(object):
         # 7.99: a list put aside before stays aside while no newer list came (a carry line, a request without a list)
         self.plan_prev = [] if carry else (unfinished or ([] if self.plan else self.plan_prev))
         self.plan = [dict(p) for p in self.plan if p.get("src") in BORROWED] if carry else []
+        if carry:
+            self.plan_options = [dict(o, steps=[dict(s) for s in o.get("steps", ())]) for o in self.plan_options]
+        else:
+            self.plan_options, self.plan_opt_sel = [], 0
 
     def _borrowed(self):
         """7.99: the PLAN box holds steps the agent did not make itself: the plan's (ExitPlanMode) or the planned
         report's. The agent's own list takes their place; a helper's never does."""
         return bool(self.plan) and all(p.get("src") in BORROWED for p in self.plan)
+
+    def _norm_plan_options(self, raw_opts):
+        out = []
+        for idx, o in enumerate(raw_opts[:8]):
+            if not isinstance(o, dict):
+                continue
+            label = str(o.get("label") or ("Option %d" % (idx + 1))).strip()[:24]
+            title = str(o.get("title") or label).strip()[:120]
+            raw_steps = o.get("steps") if isinstance(o.get("steps"), list) else []
+            steps = []
+            for si, st in enumerate(raw_steps[:40]):
+                if isinstance(st, dict):
+                    txt = str(st.get("text") or "").strip()
+                    status = str(st.get("status") or "pending")
+                else:
+                    txt = str(st or "").strip()
+                    status = "pending"
+                if txt:
+                    steps.append({"id": "opt%d_%d" % (idx, si), "text": txt, "status": status, "src": "plan"})
+            rep = o.get("report") if isinstance(o.get("report"), str) and o["report"].strip() else (
+                o.get("body") if isinstance(o.get("body"), str) and o["body"].strip() else "")
+            if steps or rep:
+                out.append({"label": label, "title": title, "recommended": bool(o.get("recommended")),
+                            "steps": steps, "report": rep})
+        return out
+
+    def _sync_plan_from_option(self, who=DIRECTOR):
+        if who != DIRECTOR or not self.plan_options:
+            return
+        if self.plan and not self._borrowed():
+            return
+        sel = max(0, min(len(self.plan_options) - 1, int(self.plan_opt_sel)))
+        self.plan_opt_sel = sel
+        steps = self.plan_options[sel].get("steps") or []
+        if steps:
+            self.plan = [dict(s) for s in steps]
+
+    def _set_plan_options(self, raw_opts, who=DIRECTOR):
+        if who != DIRECTOR:
+            return
+        prev_label = ""
+        if self.plan_options and 0 <= self.plan_opt_sel < len(self.plan_options):
+            prev_label = str(self.plan_options[self.plan_opt_sel].get("label") or "").lower()
+        prev_reports = dict((str(o.get("label") or "").lower(), o.get("report") or "") for o in self.plan_options)
+        norm = self._norm_plan_options(raw_opts)
+        if not norm:
+            return
+        # Keep existing option report bodies when a lightweight tool event updates only option steps/titles.
+        for o in norm:
+            if not o["report"] and prev_reports.get(o["label"].lower()):
+                o["report"] = prev_reports[o["label"].lower()]
+        self.plan_options = norm
+        keep_i = next((i for i, o in enumerate(norm) if o["label"].lower() == prev_label), None)
+        if keep_i is not None:
+            self.plan_opt_sel = keep_i
+        else:
+            rec_i = next((i for i, o in enumerate(norm) if o.get("recommended")), 0)
+            self.plan_opt_sel = rec_i
+        self._sync_plan_from_option(who)
+
+    def _merge_plan_option(self, label, title, recommended, raw_steps, report, who=DIRECTOR):
+        if who != DIRECTOR or not label:
+            return
+        item_list = self._norm_plan_options([{"label": label, "title": title or label, "recommended": recommended,
+                                              "steps": raw_steps or [], "report": report or ""}])
+        if not item_list:
+            return
+        entry = item_list[0]
+        opts = [dict(o, steps=[dict(s) for s in o.get("steps", ())]) for o in self.plan_options]
+        idx = next((i for i, o in enumerate(opts) if o["label"].lower() == entry["label"].lower()), None)
+        if idx is not None:
+            if not entry["report"] and opts[idx].get("report"):
+                entry["report"] = opts[idx]["report"]
+            opts[idx] = entry
+        elif len(opts) < 8:
+            opts.append(entry)
+        else:
+            opts[-1] = entry
+        self.plan_options = opts
+        if len(opts) == 1:
+            self.plan_opt_sel = 0
+        elif entry.get("recommended") and not any(o.get("recommended") for i, o in enumerate(opts)
+                                                  if i != (idx if idx is not None else len(opts) - 1)):
+            self.plan_opt_sel = idx if idx is not None else len(opts) - 1
+        self.plan_opt_sel = max(0, min(len(opts) - 1, self.plan_opt_sel))
+        self._sync_plan_from_option(who)
+
+    def active_plan_options(self):
+        """Return multiple plan options for the PLAN box only while the plan is still draft/borrowed (2+ options)."""
+        opts = getattr(self, "plan_options", None) or []
+        if len(opts) < 2:
+            return []
+        if self.plan and not self._borrowed():
+            return []
+        return opts
+
+    def active_plan_option(self):
+        opts = getattr(self, "plan_options", None) or []
+        if not opts:
+            return None
+        sel = max(0, min(len(opts) - 1, int(getattr(self, "plan_opt_sel", 0))))
+        return opts[sel]
+
+    def select_plan_option(self, index):
+        opts = getattr(self, "plan_options", None) or []
+        if not opts:
+            return
+        sel = max(0, min(len(opts) - 1, int(index)))
+        self.plan_opt_sel = sel
+        opt = opts[sel]
+        if opt.get("report"):
+            self.list_body = ("report", opt["report"])
+        if not self.plan or self._borrowed():
+            steps = opt.get("steps") or []
+            self.plan = [dict(s) for s in steps]
 
     def _report_steps(self, steps, who):
         """7.99: the planned report's steps in the PLAN box when it is empty or holds borrowed steps (an agent
@@ -2948,11 +3097,16 @@ class Feed(object):
             self.list_planned, self.list_passed = True, False
             body = planned.get("report")
             self.list_body = ("report", body) if isinstance(body, str) and body.strip() else None
+            if isinstance(planned.get("plan_options"), list) and planned["plan_options"]:
+                self._set_plan_options(planned["plan_options"], DIRECTOR)
+                sel_opt = self.active_plan_option()
+                if sel_opt and sel_opt.get("report"):
+                    self.list_body = ("report", sel_opt["report"])
         if e.get("begins"):
             self.plan_prev = unfinished
             if plan:
                 self.plan = plan
-            elif planned and not unfinished:
+            elif planned and not unfinished and not self.plan:
                 self._report_steps(planned.get("steps"), DIRECTOR)
         else:
             self.plan = unfinished or plan or self.plan
@@ -3226,6 +3380,9 @@ class Board(object):
             return
         if any(p.get("status") != "completed" for p in donor.plan):
             feed.plan = [dict(p) for p in donor.plan]
+        if getattr(donor, "plan_options", None):
+            feed.plan_options = [dict(o, steps=[dict(s) for s in o.get("steps", ())]) for o in donor.plan_options]
+            feed.plan_opt_sel = getattr(donor, "plan_opt_sel", 0)
         feed.plan_names.update(donor.plan_names)
         feed.plan_prev = [dict(p) for p in donor.plan_prev]
         if donor.list_planned and donor.list_ts:
@@ -5705,6 +5862,9 @@ class Overlay(object):
         self.status_at, self.polling = 0.0, False
         # the last touched-files list an agent sent (6.6): its blocks, the icon's place in the top bar, its window
         self.list_doc, self.list_key, self.list_checked, self.list_file = None, None, 0.0, None
+        self.list_compare = False
+        self.list_tab_bar, self.list_tab_sep, self.list_body_host = None, None, None
+        self.list_single_frame, self.list_cmp_frame, self.list_cmp_rules, self.list_cmp_bars = None, None, [], []
         self.list_new, self.list_zone, self.list_win, self.list_text = 0.0, None, None, None
         self.list_clicked, self.list_rules, self.list_note = 0.0, [], None
         # the history (6.7): the task on view (None: the task of now; else an earlier task's start time), the page
@@ -7197,6 +7357,16 @@ class Overlay(object):
         if not moved and zone == "plist":                  # 7.5: the plan's preview, from the PLAN heading
             self.toggle_list()
             return
+        if not moved and zone.startswith("planopt:"):      # multi-option plan tabs and Compare chip in PLAN box
+            arg = zone.split(":", 1)[1]
+            if arg == "cmp":
+                self.open_list_compare()
+            else:
+                try:
+                    self.select_plan_option(int(arg))
+                except ValueError:
+                    pass
+            return
         if not moved and zone.startswith("task:"):
             if zone in self.targets:
                 target = self.targets[zone]
@@ -8312,6 +8482,35 @@ class Overlay(object):
         self.sync_list()
 
     # -- the touched-files list --------------------------------------------------------------------------------------
+    @staticmethod
+    def _blocks_file_count(blocks):
+        count, counting = 0, True
+        for b in blocks or ():
+            if b["t"] == "h":
+                counting = not b["text"].lower().startswith("affected")
+            elif b["t"] == "file" and counting:
+                count += 1
+        return count
+
+    def _parse_option_blocks(self, opt, ts):
+        rep = opt.get("report") or opt.get("body") or ""
+        if isinstance(rep, str) and rep.strip():
+            parsed = parse_list({"ts": ts, "format": "report", "body": rep})
+            if parsed and parsed.get("blocks"):
+                return parsed["blocks"]
+        blocks = []
+        title = str(opt.get("title") or opt.get("label") or "").strip()
+        if title:
+            blocks.append({"t": "meta", "text": "Task: %s \u00b7 plan, nothing changed yet" % title})
+        steps = opt.get("steps") or []
+        if steps:
+            blocks.append({"t": "h", "text": "What I will do and why"})
+            for st in steps:
+                txt = st.get("text") if isinstance(st, dict) else str(st)
+                if txt and str(txt).strip():
+                    blocks.append({"t": "step", "text": str(txt).strip()})
+        return blocks
+
     def sync_list(self):
         """Take in the touched-files list of the task on view. A task's list is in its own `list` line of the log.
         A line without the list itself (one too large for a line, or a log written by 6.6) means the newest list, the
@@ -8319,10 +8518,11 @@ class Overlay(object):
         df = self.viewed()
         key = doc = None
         dsess = getattr(df, "session", "") or ""
-        if df.list_ts and df.list_body:
-            key = ("line", dsess, df.task_started, df.list_ts)
-            doc = {"ts": df.list_ts, "format": df.list_body[0], "body": df.list_body[1]}
-        elif df.list_ts and df is self.feed and self.demo is None and self.local:
+        df_opts = getattr(df, "plan_options", None) or []
+        sel_i = max(0, min(len(df_opts) - 1, int(getattr(df, "plan_opt_sel", 0)))) if df_opts else 0
+        file_doc = None
+        need_file = (not df.list_body or (df.list_planned and df_opts and any(not o.get("report") for o in df_opts)))
+        if df.list_ts and need_file and df is self.feed and self.demo is None and self.local:
             now = time.time()
             if self.list_file is None or self.list_file[0] != df.list_ts or now - self.list_checked > 2.0:
                 self.list_checked = now
@@ -8340,13 +8540,63 @@ class Overlay(object):
             except (TypeError, ValueError):
                 same = False
             if same:
-                key, doc = ("file", dsess, df.task_started, df.list_ts), got
+                file_doc = got
+        raw_opts = []
+        if df.list_planned:
+            if len(df_opts) >= 2:
+                fmap = {}
+                if isinstance(file_doc, dict) and isinstance(file_doc.get("options"), list):
+                    for fo in file_doc["options"]:
+                        if isinstance(fo, dict) and fo.get("label"):
+                            fmap[str(fo["label"]).lower()] = fo
+                for o in df_opts:
+                    fo = fmap.get(str(o.get("label") or "").lower())
+                    rep = o.get("report") or (fo.get("body") if fo else "") or ""
+                    raw_opts.append({"label": o["label"], "title": o.get("title") or o["label"],
+                                     "recommended": bool(o.get("recommended")), "steps": o.get("steps") or [],
+                                     "report": rep})
+            elif isinstance(file_doc, dict) and isinstance(file_doc.get("options"), list) and \
+                    len(file_doc["options"]) >= 2:
+                raw_opts = [o for o in file_doc["options"] if isinstance(o, dict)]
+        elif len(df_opts) >= 2 and getattr(df, "active_plan_options", lambda: [])():
+            # Lightweight plan-mode options (before planned-report arrives) still populate the popup/tabs.
+            raw_opts = list(df_opts)
+        if len(raw_opts) >= 2:
+            ts_val = df.list_ts or getattr(df, "last", 0.0) or time.time()
+            sel_i = max(0, min(len(raw_opts) - 1, sel_i))
+            opt_sig = tuple((str(o.get("label") or ""), len(o.get("report") or o.get("body") or ""),
+                             len(o.get("steps") or ())) for o in raw_opts)
+            key = ("opts", dsess, df.task_started, ts_val, sel_i, opt_sig)
+        elif df.list_ts and df.list_body:
+            key = ("line", dsess, df.task_started, df.list_ts)
+            doc = {"ts": df.list_ts, "format": df.list_body[0], "body": df.list_body[1]}
+        elif file_doc is not None:
+            key, doc = ("file", dsess, df.task_started, df.list_ts), file_doc
         if key == self.list_key:
             return
         self.list_key = key
-        self.list_doc = parse_list(doc) if doc else None
+        if len(raw_opts) >= 2:
+            ts_val = df.list_ts or getattr(df, "last", 0.0) or time.time()
+            parsed_opts = []
+            for o in raw_opts:
+                blocks = self._parse_option_blocks(o, ts_val)
+                parsed_opts.append({
+                    "label": str(o.get("label") or "Option"),
+                    "title": str(o.get("title") or o.get("label") or "Option"),
+                    "recommended": bool(o.get("recommended")),
+                    "steps": list(o.get("steps") or []),
+                    "blocks": blocks,
+                    "files_count": self._blocks_file_count(blocks),
+                    "ts": ts_val,
+                })
+            sel_i = max(0, min(len(parsed_opts) - 1, sel_i))
+            self.list_doc = {"ts": ts_val, "planned": True, "blocks": parsed_opts[sel_i]["blocks"],
+                             "options": parsed_opts, "selected": sel_i}
+        else:
+            self.list_doc = parse_list(doc) if doc else None
+            if self.list_doc:
+                self.list_doc["planned"] = bool(df.list_planned)   # 7.5: the plan's preview of what will change
         if self.list_doc:
-            self.list_doc["planned"] = bool(df.list_planned)       # 7.5: the plan's preview of what will change
             # news gets a blinking frame for a moment; a list that was there when the window opened does not
             fresh = df is self.feed and time.time() - self.started > 3 and self.now() - self.list_doc["ts"] < 20
             self.list_new = time.time() if fresh else 0.0
@@ -8355,6 +8605,41 @@ class Overlay(object):
                 self.fill_list()
         elif self.list_win is not None:
             self.close_list()               # the task on view has no list: no window for another task's
+
+    def select_plan_option(self, index):
+        """Switch the active plan option on the viewed task, updating PLAN box, file count, and open popup."""
+        df = self.viewed()
+        if hasattr(df, "select_plan_option"):
+            df.select_plan_option(index)
+        self.list_compare = False
+        self.sync_list()
+        if self.list_win is not None and self.list_doc:
+            self._list_title()
+            self.fill_list()
+        self.redraw()
+
+    def _set_list_compare(self, on):
+        self.list_compare = bool(on)
+        if self.list_win is not None and self.list_doc:
+            self._list_title()
+            self.fill_list()
+
+    def open_list_compare(self):
+        """Open (or switch) the planned report popup directly to the side-by-side Compare view."""
+        self.sync_list()
+        if not self.list_doc:
+            return
+        opts = self.list_doc.get("options") or []
+        self.list_compare = len(opts) >= 2
+        if self.list_win is not None:
+            self._list_title()
+            self.fill_list()
+            try:
+                self.list_win.lift()
+            except self.tk.TclError:
+                pass
+        else:
+            self.open_list()
 
     def _list_title(self):
         df = self.viewed()
@@ -8378,7 +8663,16 @@ class Overlay(object):
     def list_words(self):
         """What the list on view is, in the window's words (7.6: the owner calls the touched-files list "the
         report"; the plan's is "the planned report")."""
-        return "Planned report" if self.list_doc and self.list_doc.get("planned") else "Report"
+        doc = self.list_doc
+        if doc and doc.get("planned"):
+            opts = doc.get("options") or []
+            if len(opts) >= 2:
+                if getattr(self, "list_compare", False):
+                    return "Compare plan options (%d)" % len(opts)
+                sel = max(0, min(len(opts) - 1, int(doc.get("selected", 0))))
+                return "Planned report - %s" % opts[sel]["label"]
+            return "Planned report"
+        return "Report"
 
     def planned_count(self):
         """7.5: how many files the plan's preview lists (its project and helper files; the "Affected" group, which
@@ -8386,13 +8680,7 @@ class Overlay(object):
         doc = self.list_doc
         if not doc or not doc.get("planned"):
             return None
-        count, counting = 0, True
-        for b in doc["blocks"]:
-            if b["t"] == "h":
-                counting = not b["text"].lower().startswith("affected")
-            elif b["t"] == "file" and counting:
-                count += 1
-        return count
+        return self._blocks_file_count(doc["blocks"])
 
     def toggle_list(self):
         now = time.time()
@@ -8405,7 +8693,11 @@ class Overlay(object):
             self.open_list()
 
     def close_list(self):
-        win, self.list_win, self.list_text, self.list_rules, self.list_note = self.list_win, None, None, [], None
+        win = self.list_win
+        self.list_win, self.list_text, self.list_rules, self.list_note = None, None, [], None
+        self.list_tab_bar, self.list_tab_sep, self.list_body_host = None, None, None
+        self.list_single_frame, self.list_cmp_frame, self.list_cmp_rules, self.list_cmp_bars = None, None, [], []
+        self.list_compare = False
         if win is not None:
             try:
                 win.destroy()
@@ -8626,55 +8918,7 @@ class Overlay(object):
         except tk.TclError:
             pass
 
-    def open_list(self):
-        """The list in a window of its own beside the overlay: themed like the main overlay, it can be moved,
-        resized, scrolled and closed (its close button, Esc, or a second click on the icon)."""
-        tk = self.tk
-        if not self.list_doc:
-            return
-        if self.list_win is not None:
-            try:
-                self.list_win.lift()
-                return
-            except tk.TclError:
-                self.list_win = None
-        k = max(1.0, min(1.6, self.scale()))
-        w, h = int(560 * k), int(600 * k)
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        w, h = min(w, sw - 40), min(h, sh - 120)
-        # beside the overlay: left of it, else right of it; where neither side has the room, narrower on the wider
-        # side, and only then in the middle of the screen
-        left, right = self.geo[0] - 14, sw - (self.geo[0] + self.geo[2] + 14)
-        if left >= w:
-            x = left - w
-        elif right >= w:
-            x = sw - right
-        elif max(left, right) >= 340 * k:
-            w = int(max(left, right))
-            x = left - w if left >= right else sw - right
-        else:
-            x = max(0, (sw - w) // 2)
-        y = max(0, min(self.geo[1], sh - h - 70))
-        win, box = self._make_popup(self.list_words(), w, h, x, y, int(300 * k), int(200 * k), self.close_list, k=k)
-        note = tk.Label(box, bg=PANEL, fg=DIM, anchor="w", padx=int(14 * k), pady=int(5 * k),
-                        font=self.font(11 * k), text="")
-        note.pack(side="bottom", fill="x")
-        text = tk.Text(box, wrap="word", bg=BG, fg=TEXT, bd=0, highlightthickness=0, padx=int(16 * k),
-                       pady=int(12 * k), cursor="arrow", insertwidth=0, selectbackground="#2f4a6b",
-                       selectforeground=TEXT, inactiveselectbackground="#2f4a6b", font=self.font(13 * k),
-                       exportselection=False)
-        bar = _DarkScroll(tk, box, text.yview, orient="vertical", bg=BG, k=k)
-        text.configure(yscrollcommand=bar.set)
-        bar.pack(side="right", fill="y")
-        text.pack(side="left", fill="both", expand=True)
-        if hasattr(win, "_popup_grip"):
-            try:
-                win.tk.call("raise", str(win._popup_grip))
-            except tk.TclError:
-                pass
-        mono = self.tkfont.Font(family=self._mono(), size=-max(7, int(12 * k)))
-        self._list_mono = mono
-        self._list_bar = bar
+    def _configure_list_tags(self, text, k, mono):
         for tag, opts in (
                 ("sent", dict(font=self.font(11 * k), foreground=FAINT, spacing3=int(4 * k))),
                 ("meta", dict(font=self.font(12 * k), foreground=DIM, spacing3=int(2 * k))),
@@ -8695,14 +8939,76 @@ class Overlay(object):
         for key, (_word, color) in LIST_STATE.items():
             text.tag_configure("st_" + key, foreground=color)
         text.tag_raise("dot")           # the dot keeps its yellow inside the legend's line too
-        text.tag_bind("path", "<Button-1>", self._list_path)
-        text.tag_bind("path", "<Enter>", lambda e: text.configure(cursor="hand2"))
-        text.tag_bind("path", "<Leave>", lambda e: text.configure(cursor="arrow"))
-        text.bind("<Button-1>", lambda e: text.focus_set(), add="+")
+        text.tag_bind("path", "<Button-1>", lambda e, w=text: self._list_path(e, w))
+        text.tag_bind("path", "<Enter>", lambda e, w=text: w.configure(cursor="hand2"))
+        text.tag_bind("path", "<Leave>", lambda e, w=text: w.configure(cursor="arrow"))
+        text.bind("<Button-1>", lambda e, w=text: w.focus_set(), add="+")
+
+    def open_list(self):
+        """The list in a window of its own beside the overlay: themed like the main overlay, it can be moved,
+        resized, scrolled and closed (its close button, Esc, or a second click on the icon)."""
+        tk = self.tk
+        if not self.list_doc:
+            return
+        if self.list_win is not None:
+            try:
+                self.list_win.lift()
+                return
+            except tk.TclError:
+                self.list_win = None
+        k = max(1.0, min(1.6, self.scale()))
+        opts = self.list_doc.get("options") or []
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        want_w = int(max(780, 340 * min(len(opts), 3)) * k) if (self.list_compare and len(opts) >= 2) else int(560 * k)
+        w, h = min(want_w, sw - 40), min(int(600 * k), sh - 120)
+        # beside the overlay: left of it, else right of it; where neither side has the room, narrower on the wider
+        # side, and only then in the middle of the screen
+        left, right = self.geo[0] - 14, sw - (self.geo[0] + self.geo[2] + 14)
+        if left >= w:
+            x = left - w
+        elif right >= w:
+            x = sw - right
+        elif max(left, right) >= 340 * k:
+            w = int(max(left, right))
+            x = left - w if left >= right else sw - right
+        else:
+            x = max(0, (sw - w) // 2)
+        y = max(0, min(self.geo[1], sh - h - 70))
+        win, box = self._make_popup(self.list_words(), w, h, x, y, int(300 * k), int(200 * k), self.close_list, k=k)
+        tab_bar = tk.Frame(box, bg=PANEL, bd=0, highlightthickness=0)
+        tab_sep = tk.Frame(box, bg=LINE, height=1, bd=0, highlightthickness=0)
+        note = tk.Label(box, bg=PANEL, fg=DIM, anchor="w", padx=int(14 * k), pady=int(5 * k),
+                        font=self.font(11 * k), text="")
+        note.pack(side="bottom", fill="x")
+        body_host = tk.Frame(box, bg=BG, bd=0, highlightthickness=0)
+        body_host.pack(side="top", fill="both", expand=True)
+        single_frame = tk.Frame(body_host, bg=BG, bd=0, highlightthickness=0)
+        single_frame.pack(fill="both", expand=True)
+        text = tk.Text(single_frame, wrap="word", bg=BG, fg=TEXT, bd=0, highlightthickness=0, padx=int(16 * k),
+                       pady=int(12 * k), cursor="arrow", insertwidth=0, selectbackground="#2f4a6b",
+                       selectforeground=TEXT, inactiveselectbackground="#2f4a6b", font=self.font(13 * k),
+                       exportselection=False)
+        bar = _DarkScroll(tk, single_frame, text.yview, orient="vertical", bg=BG, k=k)
+        text.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        text.pack(side="left", fill="both", expand=True)
+        if hasattr(win, "_popup_grip"):
+            try:
+                win.tk.call("raise", str(win._popup_grip))
+            except tk.TclError:
+                pass
+        mono = self.tkfont.Font(family=self._mono(), size=-max(7, int(12 * k)))
+        self._list_mono = mono
+        self._list_bar = bar
+        self._list_k = k
+        self._configure_list_tags(text, k, mono)
         text.bind("<Configure>", self._list_resized)
         win.bind("<Escape>", lambda e: self.close_list())
         win.protocol("WM_DELETE_WINDOW", self.close_list)
         self.list_win, self.list_text, self.list_note = win, text, note
+        self.list_tab_bar, self.list_tab_sep, self.list_body_host = tab_bar, tab_sep, body_host
+        self.list_single_frame, self.list_cmp_frame = single_frame, None
+        self.list_cmp_rules, self.list_cmp_bars = [], []
         self._list_title()
         self.fill_list()
         try:                        # the click on the icon asked for it: in front, and Esc goes to it
@@ -8725,18 +9031,24 @@ class Overlay(object):
 
     def _list_resized(self, e=None):
         text = self.list_text
-        if text is None:
-            return
-        width = max(40, text.winfo_width() - 2 * int(text.cget("padx")) - 4)
-        for rule in self.list_rules:
+        if text is not None:
+            width = max(40, text.winfo_width() - 2 * int(text.cget("padx")) - 4)
+            for rule in self.list_rules:
+                try:
+                    rule.configure(width=width)
+                except self.tk.TclError:
+                    pass
+        for w_txt, rules in getattr(self, "list_cmp_rules", ()):
             try:
-                rule.configure(width=width)
+                cw = max(40, w_txt.winfo_width() - 2 * int(w_txt.cget("padx")) - 4)
+                for rule in rules:
+                    rule.configure(width=cw)
             except self.tk.TclError:
                 pass
 
-    def _list_path(self, e):
+    def _list_path(self, e, text=None):
         """A click on a path selects all of it and copies it, ready to paste into the editor."""
-        text = self.list_text
+        text = text or self.list_text
         if text is None:
             return
         got = text.tag_prevrange("path", "@%d,%d +1c" % (e.x, e.y))
@@ -8759,34 +9071,30 @@ class Overlay(object):
         except self.tk.TclError:
             pass
 
-    def fill_list(self):
-        """Write the list into its window: the same parts in the same order as the visual in the chat."""
-        text, doc = self.list_text, self.list_doc
-        if text is None or not doc:
-            return
+    def _render_report_blocks(self, text, blocks, rules_out, ts=0.0, planned=True, show_sent=True):
         tk = self.tk
         text.configure(state="normal")
         text.delete("1.0", "end")
-        self.list_rules = []
 
         def rule():
             line = tk.Frame(text, height=1, bg=LINE, width=40)
-            self.list_rules.append(line)
+            rules_out.append(line)
             text.window_create("end", window=line, align="center")
             text.insert("end", "\n", ("rule",))
 
-        try:
-            dts = _safe_ts(doc.get("ts"), 0.0)
-            when = time.localtime(dts) if dts > 0 else None
-        except (OSError, OverflowError, ValueError, TypeError):
-            when = None
-        if when:
-            day = "today" if time.strftime("%Y%m%d", when) == time.strftime("%Y%m%d") else \
-                time.strftime("%d %b" if when.tm_year == time.localtime().tm_year else "%d %b %Y", when)
-            text.insert("end", "%s %s at %s\n" % ("Planned report, sent" if doc.get("planned") else "Report, sent", day,
-                                                  time.strftime("%H:%M", when)), ("sent",))
+        if show_sent:
+            try:
+                dts = _safe_ts(ts, 0.0)
+                when = time.localtime(dts) if dts > 0 else None
+            except (OSError, OverflowError, ValueError, TypeError):
+                when = None
+            if when:
+                day = "today" if time.strftime("%Y%m%d", when) == time.strftime("%Y%m%d") else \
+                    time.strftime("%d %b" if when.tm_year == time.localtime().tm_year else "%d %b %Y", when)
+                text.insert("end", "%s %s at %s\n" % ("Planned report, sent" if planned else "Report, sent", day,
+                                                      time.strftime("%H:%M", when)), ("sent",))
         step = 0
-        for b in doc["blocks"]:
+        for b in blocks:
             kind = b["t"]
             if kind != "step":
                 step = 0
@@ -8827,8 +9135,184 @@ class Overlay(object):
             elif b.get("text"):
                 text.insert("end", b["text"] + "\n", ("plain",))
         text.configure(state="disabled")
+
+    def _list_build_tabs(self, opts, sel):
+        tk = self.tk
+        tab_bar, tab_sep, host = self.list_tab_bar, self.list_tab_sep, self.list_body_host
+        if tab_bar is None or host is None:
+            return
+        for child in list(tab_bar.winfo_children()):
+            try:
+                child.destroy()
+            except tk.TclError:
+                pass
+        if len(opts) < 2:
+            tab_bar.pack_forget()
+            if tab_sep is not None:
+                tab_sep.pack_forget()
+            return
+        k = getattr(self, "_list_k", 1.0)
+        f_tab = self.font(11 * k, True)
+        f_norm = self.font(11 * k)
+        comparing = bool(getattr(self, "list_compare", False))
+        # Compare all toggle pinned on the right so it stays reachable even with many options.
+        cmp_btn = tk.Label(tab_bar, text="Compare all", padx=int(10 * k), pady=int(6 * k), cursor="hand2",
+                           font=f_tab if comparing else f_norm,
+                           bg=mix(ACCENT, PANEL, 0.72) if comparing else CARD,
+                           fg=TEXT if comparing else DIM,
+                           highlightthickness=1, highlightbackground=ACCENT if comparing else LINE)
+        cmp_btn.pack(side="right", padx=(int(6 * k), int(10 * k)), pady=int(6 * k))
+        cmp_btn.bind("<Button-1>", lambda e: self._set_list_compare(not self.list_compare))
+        if not comparing:
+            cmp_btn.bind("<Enter>", lambda e, w=cmp_btn: w.configure(bg=CARD_HI, fg=TEXT))
+            cmp_btn.bind("<Leave>", lambda e, w=cmp_btn: w.configure(bg=CARD, fg=DIM))
+        left_wrap = tk.Frame(tab_bar, bg=PANEL, bd=0, highlightthickness=0)
+        left_wrap.pack(side="left", fill="x", expand=True, padx=(int(10 * k), 0), pady=int(6 * k))
+        for i, opt in enumerate(opts):
+            active = (not comparing) and i == sel
+            txt = opt["label"] + (" \u2605" if opt.get("recommended") else "")
+            btn = tk.Label(left_wrap, text=txt, padx=int(10 * k), pady=int(6 * k), cursor="hand2",
+                           font=f_tab if active else f_norm,
+                           bg=mix(ACCENT, PANEL, 0.72) if active else CARD,
+                           fg=TEXT if active else DIM,
+                           highlightthickness=1, highlightbackground=ACCENT if active else LINE)
+            btn.pack(side="left", padx=(0, int(6 * k)))
+            btn.bind("<Button-1>", lambda e, idx=i: self.select_plan_option(idx))
+            if not active:
+                btn.bind("<Enter>", lambda e, w=btn: w.configure(bg=CARD_HI, fg=TEXT))
+                btn.bind("<Leave>", lambda e, w=btn: w.configure(bg=CARD, fg=DIM))
+        if not tab_bar.winfo_manager():
+            tab_bar.pack(side="top", fill="x", before=host)
+            if tab_sep is not None:
+                tab_sep.pack(side="top", fill="x", before=host)
+
+    def _list_show_compare(self, opts, ts):
+        tk = self.tk
+        host = self.list_body_host
+        if host is None:
+            return
+        k = getattr(self, "_list_k", 1.0)
+        mono = getattr(self, "_list_mono", None) or self.tkfont.Font(family=self._mono(), size=-max(7, int(12 * k)))
+        if self.list_single_frame is not None:
+            self.list_single_frame.pack_forget()
+        if self.list_cmp_frame is not None:
+            try:
+                self.list_cmp_frame.destroy()
+            except tk.TclError:
+                pass
+        # Widen popup comfortably for side-by-side compare if currently narrow.
+        try:
+            sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+            cur_w = self.list_win.winfo_width()
+            cols_n = min(len(opts), 3) if len(opts) <= 3 else 2
+            want_w = min(int(max(760, 340 * cols_n) * k), sw - 40)
+            if cur_w > 1 and cur_w < want_w:
+                cur_h = max(self.list_win.winfo_height(), int(560 * k))
+                cur_x = max(10, min(self.list_win.winfo_x(), sw - want_w - 10))
+                cur_y = max(10, min(self.list_win.winfo_y(), sh - cur_h - 40))
+                self.list_win.geometry("%dx%d+%d+%d" % (want_w, cur_h, cur_x, cur_y))
+        except tk.TclError:
+            pass
+        cmp_frame = tk.Frame(host, bg=BG, bd=0, highlightthickness=0)
+        cmp_frame.pack(fill="both", expand=True, padx=int(8 * k), pady=int(8 * k))
+        self.list_cmp_frame = cmp_frame
+        self.list_cmp_rules = []
+        self.list_cmp_bars = []
+        cols = len(opts) if len(opts) <= 3 else 2
+        rows = (len(opts) + cols - 1) // cols
+        for ci in range(cols):
+            cmp_frame.grid_columnconfigure(ci, weight=1, uniform="cmp_col")
+        for ri in range(rows):
+            cmp_frame.grid_rowconfigure(ri, weight=1, uniform="cmp_row")
+        pad = int(4 * k)
+        for i, opt in enumerate(opts):
+            r, c_idx = divmod(i, cols)
+            card = tk.Frame(cmp_frame, bg=BG, highlightthickness=1,
+                            highlightbackground=ACCENT if opt.get("recommended") else LINE)
+            card.grid(row=r, column=c_idx, sticky="nsew", padx=pad, pady=pad)
+            hdr = tk.Frame(card, bg=PANEL, bd=0, highlightthickness=0)
+            hdr.pack(side="top", fill="x")
+            top_row = tk.Frame(hdr, bg=PANEL, bd=0, highlightthickness=0)
+            top_row.pack(side="top", fill="x", padx=int(10 * k), pady=(int(8 * k), int(2 * k)))
+            tk.Label(top_row, text=opt["label"], bg=PANEL, fg=TEXT, font=self.font(12 * k, True),
+                     anchor="w").pack(side="left")
+            if opt.get("recommended"):
+                tk.Label(top_row, text="Recommended", bg=mix(KIND_COLORS["test"], PANEL, 0.72),
+                         fg=KIND_COLORS["test"], font=self.font(9 * k, True),
+                         padx=int(6 * k), pady=int(1 * k)).pack(side="left", padx=(int(6 * k), 0))
+            n_steps = len(opt.get("steps") or ())
+            n_files = int(opt.get("files_count") or 0)
+            summary = "%d step%s \u00b7 %d file%s" % (n_steps, "" if n_steps == 1 else "s",
+                                                    n_files, "" if n_files == 1 else "s")
+            tk.Label(top_row, text=summary, bg=PANEL, fg=DIM, font=self.font(10 * k), anchor="e").pack(side="right")
+            title_txt = opt.get("title") or opt["label"]
+            if opt.get("recommended"):
+                title_txt = re.sub(r"\s*\(?\brecommended\b\)?\s*", " ", title_txt, flags=re.I).strip(" :-\u2013\u2014")
+            title_txt = re.sub(r"^" + re.escape(opt["label"]) + r"\s*[:.\-\u2013\u2014]\s*", "", title_txt,
+                               flags=re.I).strip()
+            if title_txt and title_txt.lower() != opt["label"].lower():
+                tk.Label(hdr, text=title_txt, bg=PANEL, fg=DIM, font=self.font(10 * k), anchor="w", justify="left",
+                         wraplength=int(290 * k)).pack(side="top", fill="x", padx=int(10 * k), pady=(0, int(6 * k)))
+            else:
+                tk.Frame(hdr, bg=PANEL, height=int(4 * k)).pack(side="top", fill="x")
+            tk.Frame(card, bg=LINE, height=1, bd=0, highlightthickness=0).pack(side="top", fill="x")
+            body_box = tk.Frame(card, bg=BG, bd=0, highlightthickness=0)
+            body_box.pack(side="top", fill="both", expand=True)
+            txt = tk.Text(body_box, wrap="word", bg=BG, fg=TEXT, bd=0, highlightthickness=0, padx=int(10 * k),
+                          pady=int(8 * k), cursor="arrow", insertwidth=0, selectbackground="#2f4a6b",
+                          selectforeground=TEXT, inactiveselectbackground="#2f4a6b", font=self.font(12 * k),
+                          exportselection=False)
+            sb = _DarkScroll(tk, body_box, txt.yview, orient="vertical", bg=BG, k=k)
+            txt.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y")
+            txt.pack(side="left", fill="both", expand=True)
+            self._configure_list_tags(txt, max(0.88, k * 0.92), mono)
+            col_rules = []
+            # Omit redundant first meta line in compare columns since the card header already shows the option title.
+            col_blocks = [b for bi, b in enumerate(opt.get("blocks") or ()) if not (bi == 0 and b.get("t") == "meta")]
+            self._render_report_blocks(txt, col_blocks, col_rules, ts=ts, planned=True, show_sent=False)
+            self.list_cmp_rules.append((txt, col_rules))
+            self.list_cmp_bars.append(sb)
+            txt.bind("<Configure>", self._list_resized)
         if self.list_note is not None:
-            self.list_note.configure(text="Click a path to copy it.  Esc closes this window.", fg=DIM)
+            self.list_note.configure(
+                text="Comparing %d plan options separately. Click a path to copy it.  Esc closes this window."
+                % len(opts), fg=DIM)
+        self._list_resized()
+
+    def fill_list(self):
+        """Write the list into its window: the same parts in the same order as the visual in the chat."""
+        text, doc = self.list_text, self.list_doc
+        if text is None or not doc:
+            return
+        opts = doc.get("options") or []
+        sel = max(0, min(len(opts) - 1, int(doc.get("selected", 0)))) if opts else 0
+        if len(opts) < 2:
+            self.list_compare = False
+        self._list_build_tabs(opts, sel)
+        if self.list_compare and len(opts) >= 2:
+            self._list_show_compare(opts, doc.get("ts", 0.0))
+            return
+        if self.list_cmp_frame is not None:
+            try:
+                self.list_cmp_frame.destroy()
+            except self.tk.TclError:
+                pass
+            self.list_cmp_frame = None
+            self.list_cmp_rules = []
+            self.list_cmp_bars = []
+        if self.list_single_frame is not None and not self.list_single_frame.winfo_manager():
+            self.list_single_frame.pack(fill="both", expand=True)
+        self.list_rules = []
+        self._render_report_blocks(text, doc["blocks"], self.list_rules, ts=doc.get("ts", 0.0),
+                                   planned=bool(doc.get("planned")), show_sent=True)
+        if self.list_note is not None:
+            if len(opts) >= 2:
+                self.list_note.configure(
+                    text="Viewing %s (%d of %d options). Use the tabs above or Compare all.  Click a path to copy it."
+                    % (opts[sel]["label"], sel + 1, len(opts)), fg=DIM)
+            else:
+                self.list_note.configure(text="Click a path to copy it.  Esc closes this window.", fg=DIM)
         self._list_resized()
 
     def _hist_icon(self, c, x0, cy, s, on):
@@ -9773,18 +10257,20 @@ class Overlay(object):
         # the agent's own step list (7.5: with a link to the plan's preview of what will change, when it sent one)
         plan = self.df.plan if self.shown("plan") else []
         planned = self.planned_count() if self.shown("plan") else None
+        plan_opts = self.df.active_plan_options() if (self.shown("plan") and hasattr(self.df, "active_plan_options")) else []
+        opt_h = 22 * s if (len(plan_opts) >= 2 and "plan" not in folded and room >= 44 * s) else 0
         plan_rows = 0
         if plan and "plan" not in folded:
-            most = (room - 21 * s) // row_h
+            most = (room - 21 * s - opt_h) // row_h
             if visible:
-                most = min(most, max(1, (room * 0.42 - 21 * s) // row_h))
+                most = min(most, max(1, (room * 0.42 - 21 * s - opt_h) // row_h))
             plan_rows = int(max(0, min(len(plan), 5, most)))
         # 7.98: a list with no room for a row (a short window) keeps its heading, "3 of 7 done", and the whole list
         # under the pointer; until 7.97 the whole box went away unless it was folded
-        head_only = not plan_rows and (bool(plan) or planned is not None)
+        head_only = not plan_rows and (bool(plan) or planned is not None or len(plan_opts) >= 2)
         if plan_rows or (head_only and room >= 24 * s):
-            self._plan(12 * s, y, W - 24 * s, plan_rows, row_h, s, t)
-            used = 21 * s + (plan_rows * row_h + 6 * s if plan_rows else 2 * s)
+            self._plan(12 * s, y, W - 24 * s, plan_rows, row_h, s, t, opt_h=opt_h)
+            used = 21 * s + opt_h + (plan_rows * row_h + 6 * s if plan_rows else 2 * s)
             y += used
             room -= used
         dock_h = max(0.0, H - 8 * s - strip_h - y)
@@ -10072,17 +10558,25 @@ class Overlay(object):
             px += wch + 6 * s
         return True
 
-    def _plan(self, x, y, w, rows, row_h, s, t):
-        """The agent's own step list as a checklist: a count and its bar, then the steps around the one in work."""
+    def _plan(self, x, y, w, rows, row_h, s, t, opt_h=0):
+        """The agent's own step list as a checklist: a count and its bar, optional multi-plan option tabs, then the
+        steps around the one in work."""
         c = self.bc
         plan = self.df.plan
         done = self.df.plan_done()
-        self._help(x - 4 * s, y - 2 * s, x + w + 4 * s, y + 21 * s + rows * row_h + 4 * s, "plan")
+        opts = self.df.active_plan_options() if hasattr(self.df, "active_plan_options") else []
+        multi = len(opts) >= 2
+        sel_opt = max(0, min(len(opts) - 1, int(getattr(self.df, "plan_opt_sel", 0)))) if multi else 0
+        self._help(x - 4 * s, y - 2 * s, x + w + 4 * s, y + 21 * s + opt_h + rows * row_h + 4 * s, "plan")
         green = KIND_COLORS["test"]
         self._section(x, y, "PLAN", s, green, key="plan")
         f9 = self.font(9 * s)
         right = x + w
-        if plan:
+        if multi:
+            words = "%d options" % len(opts)
+            c.create_text(right, y + 7 * s, anchor="e", text=words, fill=ACCENT, font=f9)
+            right -= f9.measure(words) + 12 * s
+        elif plan:
             words = "%d of %d done" % (done, len(plan))
             c.create_text(right, y + 7 * s, anchor="e", text=words, fill=green if done == len(plan) else DIM, font=f9)
             right -= f9.measure(words) + 12 * s
@@ -10109,14 +10603,70 @@ class Overlay(object):
             right = x0 - 12 * s
         # the bar beside the heading
         bx0, bx1 = x + 48 * s, right
-        if not plan or not rows and "plan" not in getattr(self, "folded", ()):
-            bx1 = bx0                       # no steps (only the plan's preview): no bar
+        if multi or not plan or (not rows and "plan" not in getattr(self, "folded", ())):
+            bx1 = bx0                       # no steps (only the plan's preview) or choosing among options: no bar
         if bx1 - bx0 > 30 * s:
             bw = max(3, 4 * s)
             _line(c, bx0, y + 7 * s, bx1, y + 7 * s, fill=LINE, width=bw, capstyle="round")
             if done:
                 _line(c, bx0, y + 7 * s, bx0 + (bx1 - bx0) * done / float(len(plan)), y + 7 * s,
                               fill=green, width=bw, capstyle="round")
+        if multi and opt_h:
+            # Clickable pill tabs for each plan option + Compare chip on the right.
+            ty0, ty1 = y + 18 * s, y + 36 * s
+            tcy = (ty0 + ty1) / 2.0
+            f_tb, f_tn = self.font(9 * s, True), self.font(9 * s)
+            cmp_lbl = "Compare"
+            cmp_w = f_tn.measure(cmp_lbl) + 12 * s
+            cmp_x0, cmp_x1 = x + w - cmp_w, x + w
+            cmp_lit = self.lit(("planopt", "cmp"))
+            rrect(c, cmp_x0, ty0, cmp_x1, ty1, 5 * s, fill=CARD_HI if cmp_lit else CARD,
+                  outline=ACCENT if cmp_lit else LINE, width=max(1, s))
+            c.create_text((cmp_x0 + cmp_x1) / 2.0, tcy, text=cmp_lbl, fill=TEXT if cmp_lit else DIM, font=f_tn)
+            self.zones.append((cmp_x0, ty0 - 1 * s, cmp_x1, ty1 + 1 * s, "planopt:cmp"))
+            self.hover_rects.append((cmp_x0, ty0 - 1 * s, cmp_x1, ty1 + 1 * s, ("planopt", "cmp")))
+            self.tips.append((cmp_x0, ty0 - 1 * s, cmp_x1, ty1 + 1 * s, "planopt:cmp",
+                              "Open all %d plan options side by side to compare them." % len(opts)))
+            doc_opts = (self.list_doc.get("options") or []) if self.list_doc else []
+            px = x - 2 * s
+            max_x = cmp_x0 - 6 * s
+            for i, opt in enumerate(opts):
+                active = i == sel_opt
+                lbl = opt["label"] + (" \u2605" if opt.get("recommended") else "")
+                ft = f_tb if active else f_tn
+                pw = ft.measure(lbl) + 12 * s
+                rem = len(opts) - i
+                reserve = (f_tn.measure("+%d" % rem) + 14 * s) if i < len(opts) - 1 else 0
+                if px + pw + reserve > max_x and i > 0:
+                    more_lbl = "+%d" % rem
+                    mw = f_tn.measure(more_lbl) + 10 * s
+                    if px + mw <= max_x + 2 * s:
+                        rrect(c, px, ty0, px + mw, ty1, 5 * s, fill=CARD, outline=LINE, width=max(1, s))
+                        c.create_text(px + mw / 2.0, tcy, text=more_lbl, fill=DIM, font=f_tn)
+                        self.zones.append((px, ty0 - 1 * s, px + mw, ty1 + 1 * s, "planopt:cmp"))
+                        self.hover_rects.append((px, ty0 - 1 * s, px + mw, ty1 + 1 * s, ("planopt", "cmp")))
+                    break
+                if px + pw > max_x:
+                    pw = max(36 * s, max_x - px)
+                    lbl = self.fit(lbl, ft, pw - 10 * s)
+                lit = self.lit(("planopt", i))
+                fill = mix(ACCENT, CARD, 0.72) if active else (CARD_HI if lit else CARD)
+                out_col = ACCENT if active else (mix(LINE, TEXT, 0.18) if lit else LINE)
+                fg = TEXT if (active or lit) else DIM
+                rrect(c, px, ty0, px + pw, ty1, 5 * s, fill=fill, outline=out_col, width=max(1, s))
+                c.create_text(px + pw / 2.0, tcy, text=lbl, fill=fg, font=ft)
+                self.zones.append((px, ty0 - 1 * s, px + pw, ty1 + 1 * s, "planopt:%d" % i))
+                self.hover_rects.append((px, ty0 - 1 * s, px + pw, ty1 + 1 * s, ("planopt", i)))
+                n_st = len(opt.get("steps") or ())
+                tip = opt.get("title") or opt["label"]
+                if i < len(doc_opts):
+                    nf = int(doc_opts[i].get("files_count") or 0)
+                    tip += "\n%d step%s · %d file%s planned" % (n_st, "" if n_st == 1 else "s",
+                                                               nf, "" if nf == 1 else "s")
+                elif n_st:
+                    tip += "\n%d step%s" % (n_st, "" if n_st == 1 else "s")
+                self.tips.append((px, ty0 - 1 * s, px + pw, ty1 + 1 * s, "planopt:%d" % i, tip))
+                px += pw + 4 * s
         if plan and rows < len(plan):
             # 7.98: some steps are not on view (folded, a short window, more than five): the whole list under the
             # pointer, on the heading and the rows
@@ -10125,7 +10675,8 @@ class Overlay(object):
             if len(plan) > 30:
                 whole += "\n+%d more" % (len(plan) - 30)
             if rows:
-                self.tips.append((x - 4 * s, y + 17 * s, x + w, y + 21 * s + rows * row_h, "planall", whole))
+                self.tips.append((x - 4 * s, y + 17 * s + opt_h, x + w, y + 21 * s + opt_h + rows * row_h,
+                                  "planall", whole))
             else:                           # the heading alone: its click still opens or folds the box
                 shut = "plan" in getattr(self, "folded", ())
                 self.tips.append((x - 4 * s, y - 2 * s, right, y + 16 * s, "planall",
@@ -10135,7 +10686,7 @@ class Overlay(object):
         # which rows: start one before the first step that is not done, so the last finished one stays in view
         first_open = next((i for i, p in enumerate(plan) if p["status"] != "completed"), len(plan))
         start = max(0, min(first_open - 1, len(plan) - rows))
-        yy = y + 19 * s
+        yy = y + 19 * s + opt_h
         self._card(c, x - 4 * s, yy - 2 * s, x + w, yy + rows * row_h + 2 * s, 7 * s)
         f = self.font(10 * s)
         for i in range(start, min(len(plan), start + rows)):

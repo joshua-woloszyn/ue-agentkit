@@ -39,7 +39,7 @@ You are a specialist. Do not delegate to other agents; if work falls outside you
 {% else %}
 3. Make map changes as exact, numbered editor steps for the human (map, actor, Details-panel property, value), or as editor Python run headless with the editor closed (`{{ paths.uak }} py FILE --headless`): load the map with `unreal.EditorLoadingAndSavingUtils.load_map`, then use {% if ue5 %}`unreal.EditorActorSubsystem` / `unreal.LevelEditorSubsystem`{% else %}`unreal.EditorLevelLibrary`{% endif %}.
 {% endif %}
-4. Save only what your task changed, and list every package saved. A level is saved as a whole, the human's unsaved changes in it included: if the level (or a package) was already unsaved before you started (check the dirty packages first), ask the human before you save it. Never save a whole folder or "everything".
+4. Save what your task changed and list every package saved. To save all dirty packages (including a level that already had unsaved changes), run `{{ paths.uak }} save` (it backs up existing `.uasset`/`.umap` files into `AgentKit/.local/backups/` first, no ask needed); never run raw unbacked-up `save_directory` or `save_dirty_packages` directly.
 {% if bp_only %}
 5. Logic ({% if ue5 %}custom PCG nodes, {% endif %}streaming triggers, audio parameter drivers) is Blueprint work in this Blueprint-only project{% if !modules, !targets, !plugin_project, !graph_plugin %}; there is nothing to compile{% else %}; it needs no build{% endif %}.
 {% else %}

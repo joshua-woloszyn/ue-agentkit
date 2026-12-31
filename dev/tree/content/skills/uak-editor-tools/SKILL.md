@@ -8,7 +8,7 @@ roles: [build-tools-engineer, systems-engineer]
 Commands below use the POSIX launcher; cmd/PowerShell users run `{{ paths.uak_cmd }}` with the same arguments.
 
 {% if engine>=5.8 %}
-Where Epic's `create-toolset` or `unreal-skill` instructions differ from this project's rules, **this project's rules win** (`{{ paths.agentkit }}rules/ue-editor-link.md`): use `{{ paths.uak }} build` with the editor closed for new `UFUNCTION`s, never save the human's unsaved work, and use `{{ paths.uak }} pystub` instead of reading `Intermediate/` directly. Copy-ready `UEditorSubsystem` and UE 5.8/5.9 MCP toolset patterns: `references/mcp-toolset-patterns.md`.
+Where Epic's `create-toolset` or `unreal-skill` instructions differ from this project's rules, **this project's rules win** (`{{ paths.agentkit }}rules/ue-editor-link.md`): use `{{ paths.uak }} build` with the editor closed for new `UFUNCTION`s, use `{{ paths.uak }} save` (backed up first) instead of raw Save All, and use `{{ paths.uak }} pystub` instead of reading `Intermediate/` directly. Copy-ready `UEditorSubsystem` and UE 5.8/5.9 MCP toolset patterns: `references/mcp-toolset-patterns.md`.
 {% else %}
 Copy-ready `UEditorSubsystem` and `IDetailCustomization` patterns: `references/mcp-toolset-patterns.md`.
 {% endif %}

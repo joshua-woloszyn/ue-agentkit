@@ -996,6 +996,7 @@ class App(object):
         self.b_overlay = self.make_button(side, "Open overlay", self.do_open_overlay, primary=True)
         self.b_overlay.pack(fill="x", padx=int(14 * k), pady=(0, int(6 * k)))
         self.b_setup = self.make_button(side, "Set up AgentKit", self.do_setup)
+        self.b_setup.configure(wraplength=int(242 * k))
         self.b_setup.pack(fill="x", padx=int(14 * k), pady=(0, int(6 * k)))
         self.b_more = self.make_button(side, "More...  ▾", self.more_menu)
         self.b_more.pack(fill="x", padx=int(14 * k), pady=(0, int(6 * k)))
@@ -2862,17 +2863,79 @@ class App(object):
         if bar is None:
             tk, k, inner = self.tk, self.k, page.uak_inner
             frame = tk.Frame(inner, bg=PANEL, highlightthickness=1, highlightbackground=LINE, highlightcolor=LINE)
+            btns = tk.Frame(frame, bg=PANEL)
+            b_close = self.make_button(btns, "Close", self._update_close)
+            b_update = self.make_button(btns, "Update now", self.update_now, primary=True)
             label = tk.Label(frame, text="", bg=PANEL, fg=TEXT, font=self.f, anchor="w", justify="left",
                              wraplength=int(560 * k))
-            label.pack(side="left", fill="x", expand=True, padx=int(12 * k), pady=int(8 * k))
-            b_close = self.make_button(frame, "Close", self._update_close)
-            b_close.pack(side="right", padx=(0, int(8 * k)), pady=int(6 * k))
-            b_update = self.make_button(frame, "Update now", self.update_now, primary=True)
-            b_update.pack(side="right", padx=(0, int(8 * k)), pady=int(6 * k))
             self.hints.add(frame, "update")
             self.hints.add(label, "update")
-            bar = page.uak_bar = {"bar": frame, "label": label, "b_update": b_update, "b_close": b_close}
+            bar = page.uak_bar = {"bar": frame, "btns": btns, "label": label, "b_update": b_update, "b_close": b_close,
+                                  "mode": None, "wrap": 0, "upd_wrap": 0}
+            frame.bind("<Configure>", lambda e, b=bar: self._bar_layout(b))
         return bar
+
+    def _bar_layout(self, bar, force=False):
+        """Lay out the update bar so its buttons always keep their full width (never clipped) and its message wraps to
+        the real bar width. Wide windows keep one row (buttons packed before the label); narrower windows stack the
+        buttons cleanly under the message; very narrow windows stack the two buttons as well."""
+        k = self.k
+        try:
+            frame, btns, label = bar["bar"], bar["btns"], bar["label"]
+            b_upd, b_cls = bar["b_update"], bar["b_close"]
+            state = getattr(self, "update_state", None)
+            has_upd = bool(state and state.get("button"))
+            w = frame.winfo_width()
+            if w <= 1:
+                mw = frame.master.winfo_width()
+                rw = self.root.winfo_width()
+                w = (mw - int(32 * k)) if mw > 1 else ((rw - int(32 * k)) if rw > 1 else int(900 * k))
+            avail = max(int(160 * k), w - 4)
+            gap, pad = int(8 * k), int(8 * k)
+            # Measure natural button widths without an old wraplength artificially shrinking b_upd.
+            if bar.get("upd_wrap"):
+                b_upd.configure(wraplength=0)
+                bar["upd_wrap"] = 0
+            cls_w = b_cls.winfo_reqwidth()
+            upd_w = b_upd.winfo_reqwidth() if has_upd else 0
+            row_btns_w = cls_w + (upd_w + gap if has_upd else 0)
+            min_lbl = int(220 * k)
+            if avail >= row_btns_w + min_lbl + int(32 * k):
+                kind = "wide"
+            elif avail >= row_btns_w + int(16 * k):
+                kind = "stack"
+            else:
+                kind = "compact"
+            mode = (kind, has_upd)
+            if force or bar.get("mode") != mode:
+                bar["mode"] = mode
+                for widget in (btns, label, b_cls, b_upd):
+                    widget.pack_forget()
+                if kind == "compact":
+                    if has_upd:
+                        b_upd.pack(side="top", anchor="e", pady=(0, int(6 * k)))
+                    b_cls.pack(side="top", anchor="e")
+                else:
+                    b_cls.pack(side="right")
+                    if has_upd:
+                        b_upd.pack(side="right", padx=(0, gap))
+                if kind == "wide":
+                    # Pack buttons FIRST so Tk gives them their full width before the label takes what remains.
+                    btns.pack(side="right", anchor="center", padx=(0, pad), pady=int(6 * k))
+                    label.pack(side="left", fill="x", expand=True, padx=int(12 * k), pady=int(8 * k))
+                else:
+                    label.pack(side="top", fill="x", padx=int(12 * k), pady=(int(8 * k), int(4 * k)))
+                    btns.pack(side="top", anchor="e", padx=pad, pady=(0, int(8 * k)))
+            if has_upd and upd_w > avail - int(16 * k):
+                uwrap = max(int(80 * k), avail - int(44 * k))
+                b_upd.configure(wraplength=uwrap)
+                bar["upd_wrap"] = uwrap
+            wrap = max(int(120 * k), (avail - row_btns_w - int(36 * k)) if kind == "wide" else (avail - int(24 * k)))
+            if force or abs(wrap - (bar.get("wrap") or 0)) >= 4:
+                bar["wrap"] = wrap
+                label.configure(wraplength=wrap)
+        except (self.tk.TclError, AttributeError):
+            pass
 
     update_bar = property(lambda self: self._bar()["bar"])
     update_label = property(lambda self: self._bar()["label"])
@@ -2921,9 +2984,7 @@ class App(object):
                                           command=self.update_now if button == "update" else
                                           lambda: self._open(updates.PAGE),
                                           state="disabled" if self.updater.busy == "download" else "normal")
-                bar["b_update"].pack(side="right", padx=(0, int(8 * self.k)), pady=int(6 * self.k))
-            else:
-                bar["b_update"].pack_forget()
+            self._bar_layout(bar, force=True)
             if not bar["bar"].winfo_manager():
                 others = [w for w in bar["bar"].master.winfo_children() if w is not bar["bar"]]
                 kw = {"after": others[0]} if others else {}

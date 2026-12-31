@@ -2,6 +2,23 @@
 
 Versioning rule (see `AGENTS.md` and `MAINTAINING.md`): only publish when the owner asks, and only bump the version by `+0.01` with two decimal places (`10.4` -> `10.41` -> ... -> `10.49` -> `10.50` -> `10.51`; `11.00` -> `11.01`) on push/ship/publish (or more when the owner asks). Versions are ordered as decimal numbers. Larger minor bumps need `--owner-approved-bump` and major bumps (`X.00`) need `--owner-approved-major` (without approval, `X.99` steps to `X.991`).
 
+## 10.53
+
+Fixes update-banner button text clipping in the desktop app, adds separate views and side-by-side comparison for multi-option plans in the overlay and `uak report`, adds safe `uak editor close` / `uak editor restart` (checking unsaved changes and Play In Editor first, never force-killing), and adds `uak save` (Save All backed up automatically to `AgentKit/.local/backups/` before saving, plus `--save` for `uak editor close|restart`).
+
+What generated projects get that differs from 10.52: updated `AgentKit/tools/uak_main.py` (`uak report --plan --option`, multi-option plan parsing in `plan_options()` and hooks, `uak editor close|restart [--save]`, `uak save [ASSET...]` with pre-save backup snapshots, updated editor-open hints and overlay activity labels, and updated `EPIC_SKILLS_RULE`), updated `AgentKit/tools/overlay.py` (clickable option pills in the PLAN box, tabbed single-option and side-by-side Compare all views in the Planned Report popup, and `carry_lines`/`Board._adopt` support), updated rules/roles/skills (`agent-safety.md`, `ue-editor-link.md`, `ue-build.md`, `ue-testing.md`, `reporting.md`, `CLAUDE.md`, `director.md`, `blueprint-engineer.md`, `build-tools-engineer.md`, `world-builder.md`, `uak-editor/SKILL.md`, `uak-editor/references/toolsets-and-python.md`, `uak-build/SKILL.md`, `uak-editor-tools/SKILL.md`, `report/SKILL.md`), updated desktop app (`app.py` update-banner button fit and wrap), updated `AgentKitBridge.uplugin` / `AgentKitGraph.uplugin` versions, and 10.53 version strings. Neither plugin's code changed: no rebuild is needed after this update. What an existing project must do: click "Update AgentKit to 10.53" in the app (or run the new setup file once).
+
+### Added
+- **Multi-option plan display (`uak.py`, `overlay.py`, `director.md`, `reporting.md`, `report/SKILL.md`):** parses multi-option Markdown plans (`Option A` / `Option B`, `Plan 1` / `Plan 2`) separately via `plan_options()` and `uak report --plan --option`, shows clickable option pills plus a **Compare** toggle in the overlay's PLAN panel, and renders individual option tabs and side-by-side **Compare all** columns in the Planned Report popup.
+- **Safe `uak editor close` and `uak editor restart` (`uak.py`, rules, roles, skills):** checks confirmed project PID, Play In Editor, dirty content packages, and dirty maps via live editor Python (Bridge or UE 5.9) before closing cleanly and preserving the open map on restart; on Windows without live Python (UE 5.8 native MCP or no link), sends a polite `WM_CLOSE` (same as clicking `X`, never force-kills) so Unreal's own "Save Content" dialog protects unsaved work; refuses on macOS/Linux without live Python. Agents can close/reopen without asking (at `balanced`/`autonomous` autonomy) whenever nothing is unsaved.
+- **Auto-backed-up `uak save` and `uak editor close|restart --save` (`uak.py`, `60_backup.py`, `editorlink.py`, rules, roles, skills):** adds `uak save [ASSET...]` to snapshot every existing dirty `.uasset`/`.umap` file into `AgentKit/.local/backups/` (restorable via `uak backup --restore`, even without Perforce) before saving all dirty packages in the editor without asking; refuses during PIE, skips transient `/Temp/Untitled_*` maps cleanly, aborts save if backup fails, and supports explicit paths via `AssetTools.save_assets` on UE 5.8 native MCP.
+
+### Fixed
+- [3] Update banner button text clipped inside the button when an update is available - `app.py` (`_bar`, `_bar_layout`, `_update_render`) - computes button padding and wrap width dynamically so **Update now** and action buttons fit cleanly at all widths (severity 3).
+
+### Still open
+See `OPEN_BUGS.md`.
+
 ## 10.52
 
 Delivers five stacked waves of runtime, hook, setup, desktop app, overlay, and MCP security improvements: splits `uak.py` into 12 deterministic source slices, hardens runtime retention/locking/backups, stops redundant `.agentkit-new` noise while completing `uak --json` and alternate-folder hooks, polishes the Project Rules page and cuts idle/waiting overlay CPU while adding multi-project standalone cascading, closes underscore MCP server-name spoofing, and adds opt-in `--readonly-editor-mcp` (default off).

@@ -393,6 +393,12 @@ TOOL_KINDS = {
         "toolset_hint": r"live ?coding",
         "arg_names": (),
     },
+    "save_assets": {
+        "direct": ("save_assets",),
+        "regex": r"^save_?assets?$",
+        "toolset_hint": r"asset",
+        "arg_names": ("asset_paths", "paths", "assets", "asset_path", "path"),
+    },
 }
 
 # What to do instead when the native link (Epic's MCP, UE 5.8 and newer) offers no tool for editor Python or console
@@ -407,8 +413,9 @@ NO_NATIVE_TOOL_HINT = {
                "Python Editor Script Plugin). On UE 5.8 Epic names only ProgrammaticToolset.execute_tool_script, a "
                "script that calls other tools; whether it can do more is not confirmed, so do not count on "
                "`import unreal` there. Do asset, actor and Blueprint work with the toolsets instead (list_toolsets, "
-               "then the describe tool, then call_tool). For work that needs editor Python, ask the human to save "
-               "and close the editor, then run `uak py FILE --headless`; or " + SWITCH_TO_BRIDGE + "."),
+               "then the describe tool, then call_tool). For work that needs editor Python, close the editor with "
+               "`uak editor close` (it refuses if anything is unsaved; if so, ask the human to save and close it), "
+               "then run `uak py FILE --headless`; or " + SWITCH_TO_BRIDGE + "."),
     "console": ("This editor's MCP server offered uak no console-command tool. UE 5.9 lists a Console toolset; on "
                 "UE 5.8 this kit found only EditorAppToolset's SearchCVars, which reads CVar values, and "
                 "LogsToolset's SetVerbosity. Ask the human to type the command in the editor's console, or "
@@ -564,7 +571,14 @@ def editor_tool_args(spec, kind, value):
             break
     if key is None:
         key = list(props)[0] if len(props) == 1 else names[0]
-    args = {key: value}
+    prop_type = (props.get(key) or {}).get("type") if isinstance(props.get(key), dict) else None
+    val = value
+    if kind == "save_assets":
+        if isinstance(value, (list, tuple)):
+            val = value[0] if (prop_type == "string" and len(value) == 1) else list(value)
+        elif prop_type == "array":
+            val = [value]
+    args = {key: val}
     if kind == "python" and ("mode" in lower or spec["tool"] == "ue_run_python"):
         args[lower.get("mode", "mode")] = "exec"
     return args

@@ -1010,9 +1010,20 @@ def build_parser(json_errors=False):
                    help="headless run uses the project's own Saved/ folder instead of an isolated one")
     p.add_argument("--timeout", type=int, default=None, help="seconds")
 
-    p = add("editor", cmd_editor, "launch the editor detached")
+    p = add("editor", cmd_editor, "open, close or restart the editor (close/restart check for unsaved work first)")
+    p.add_argument("action", nargs="?", default="open", choices=("open", "close", "restart"),
+                   help="open (default), close (only when nothing is unsaved), or restart")
     p.add_argument("--map", default=None)
     p.add_argument("--no-mcp", action="store_true", help="do not start the native MCP server")
+    p.add_argument("--save", action="store_true",
+                   help="close/restart: back up and save unsaved editor assets/maps first (`uak save`)")
+    p.add_argument("--timeout", type=int, default=None,
+                   help="seconds to wait for the editor to close cleanly (default 30, or 20 for window close)")
+
+    p = add("save", cmd_save, "back up existing dirty .uasset/.umap files and save unsaved changes in the live editor")
+    p.add_argument("assets", nargs="*", metavar="ASSET",
+                   help="optional /Game/... asset paths to save (omit to save all dirty assets and maps)")
+    p.add_argument("--timeout", type=int, default=None, help=argparse.SUPPRESS)
 
     p = add("py", cmd_py, "run Python in the editor (--live via MCP) or headless (-run=pythonscript)")
     p.add_argument("file", nargs="?", default=None)
@@ -1102,6 +1113,8 @@ def build_parser(json_errors=False):
     p = add("report", cmd_report, "the task's report (the `report` skill): attach it to the task in the overlay "
                                   "window (its text on stdin or --file), never in the chat")
     p.add_argument("--plan", action="store_true", help="the planned report (with a plan, before anything changes)")
+    p.add_argument("--option", default=None, metavar="LABEL",
+                   help="with --plan: attach or show one named plan option separately (e.g. 'Option A')")
     p.add_argument("--file", default=None, metavar="PATH", help="read the report from this file instead of stdin")
     p.add_argument("--facts", action="store_true",
                    help="print what the report is built from: the task, its time and runs, the files the hooks "

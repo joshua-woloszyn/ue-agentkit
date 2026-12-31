@@ -382,7 +382,8 @@ def _check_code(ctx, a, p, kind):
         if st.running and not a.force:
             raise UakError("the editor has this project open, and `uak check %s` compiles the editor's code "
                            "(UnrealBuildTool refuses that while Live Coding is on)" % kind, EXIT_USAGE,
-                           hint="Ask the human to save and close the editor, then run it again; `uak check "
+                           hint="Close the editor (`uak editor close`, which checks for unsaved work first; if "
+                                "refused, ask the human to save and close it), then run it again; `uak check "
                                 "headers` works while the editor is open. --force tries anyway.")
     _check_started(p, kind)
     if kind == "headers":
@@ -556,8 +557,8 @@ def _headless_guard(p, a, what):
         who = " (pid %s)" % ", ".join(str(x) for x in st.pids) if st.pids else ""
         raise UakError("the editor has this project open%s, so uak does not start a headless editor beside it (a "
                        "second instance loads the same packages and rewrites the user's Saved/Config on exit)" % who,
-                       EXIT_USAGE, hint="%s, ask the human to save and close the editor, or pass --force to run a "
-                                        "second, isolated editor instance anyway." % what)
+                       EXIT_USAGE, hint="%s, close the editor (`uak editor close`, or ask the human if unsaved), or "
+                                        "pass --force to run a second, isolated editor instance anyway." % what)
 
 
 def _check_assets(ctx, a, p):
@@ -921,27 +922,810 @@ def _check_refs(ctx, a, p):
     return _check_finish(p, a, "refs", dict(doc, reason=reason), code, name)
 
 
-def cmd_editor(ctx, a):
-    p = ctx.project()
-    _require_game(p, "editor")
-    e = ctx.engine()
+_EDITOR_CLOSE_MARKER = "__UAK_EDITOR_CLOSE__:"
+
+_EDITOR_SAFE_CLOSE_PY = """import json, unreal
+
+def _pkg_names(items):
+    out = []
+    for item in (items or []):
+        name = ""
+        for fn in ("get_path_name", "get_name"):
+            if hasattr(item, fn):
+                try:
+                    name = str(getattr(item, fn)())
+                    if name:
+                        break
+                except Exception:
+                    pass
+        out.append(name or str(item))
+    return out
+
+pie = None
+sub_le = None
+if hasattr(unreal, "get_editor_subsystem") and hasattr(unreal, "LevelEditorSubsystem"):
+    try:
+        sub_le = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
+    except Exception:
+        sub_le = None
+if sub_le is not None and hasattr(sub_le, "is_in_play_in_editor"):
+    try:
+        pie = bool(sub_le.is_in_play_in_editor())
+    except Exception:
+        pie = None
+if pie is None and hasattr(unreal, "EditorLevelLibrary") and hasattr(unreal.EditorLevelLibrary, "get_pie_worlds"):
+    try:
+        pie = len(unreal.EditorLevelLibrary.get_pie_worlds(False) or []) > 0
+    except Exception:
+        pie = None
+if pie is None:
+    _ues = None
+    if hasattr(unreal, "get_editor_subsystem") and hasattr(unreal, "UnrealEditorSubsystem"):
+        try:
+            _ues = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem)
+        except Exception:
+            _ues = None
+    for _owner in (_ues, getattr(unreal, "EditorLevelLibrary", None)):
+        if _owner is not None and hasattr(_owner, "get_game_world"):
+            try:
+                pie = _owner.get_game_world() is not None
+                break
+            except Exception:
+                pass
+
+current_map = ""
+world = None
+if hasattr(unreal, "get_editor_subsystem") and hasattr(unreal, "UnrealEditorSubsystem"):
+    try:
+        _ues2 = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem)
+        if _ues2 is not None and hasattr(_ues2, "get_editor_world"):
+            world = _ues2.get_editor_world()
+    except Exception:
+        world = None
+if world is None and hasattr(unreal, "EditorLevelLibrary") and hasattr(unreal.EditorLevelLibrary, "get_editor_world"):
+    try:
+        world = unreal.EditorLevelLibrary.get_editor_world()
+    except Exception:
+        world = None
+if world is not None:
+    try:
+        _pkg = str(world.get_path_name()).split(".", 1)[0]
+        if _pkg.startswith("/") and not _pkg.startswith(("/Temp/", "/Engine/Transient")):
+            current_map = _pkg
+    except Exception:
+        pass
+
+_utils = getattr(unreal, "EditorLoadingAndSavingUtils", None)
+if _utils is None or not hasattr(_utils, "get_dirty_content_packages") or not hasattr(_utils, "get_dirty_map_packages"):
+    _out = {"ok": False, "reason": "dirty_api_missing", "map": current_map}
+else:
+    try:
+        _dirty_content = _pkg_names(_utils.get_dirty_content_packages())
+        _dirty_maps = _pkg_names(_utils.get_dirty_map_packages())
+    except Exception as _exc:
+        _out = {"ok": False, "reason": "dirty_check_error", "error": str(_exc), "map": current_map}
+    else:
+        if pie:
+            _out = {"ok": False, "reason": "pie_running", "pie_running": True,
+                    "dirty_content": _dirty_content, "dirty_maps": _dirty_maps, "map": current_map}
+        elif _dirty_content or _dirty_maps:
+            _out = {"ok": False, "reason": "dirty", "pie_running": False,
+                    "dirty_content": _dirty_content, "dirty_maps": _dirty_maps, "map": current_map}
+        else:
+            _quitted = False
+            _syslib = getattr(unreal, "SystemLibrary", None)
+            try:
+                if _syslib is not None and hasattr(_syslib, "quit_editor"):
+                    _syslib.quit_editor()
+                    _quitted = True
+                elif _syslib is not None and hasattr(_syslib, "execute_console_command") and world is not None:
+                    _syslib.execute_console_command(world, "QUIT_EDITOR")
+                    _quitted = True
+            except Exception as _qexc:
+                _out = {"ok": False, "reason": "quit_error", "error": str(_qexc), "map": current_map}
+            else:
+                _out = {"ok": True, "reason": "clean", "quitted": _quitted, "pie_running": False,
+                        "dirty_content": [], "dirty_maps": [], "map": current_map}
+
+_line = "__UAK_EDITOR_CLOSE__:" + json.dumps(_out)
+print(_line)
+_line
+"""
+
+
+def _parse_editor_close_output(text):
+    """Parse the JSON payload emitted by _EDITOR_SAFE_CLOSE_PY, or None."""
+    if not text:
+        return None
+    for line in reversed(str(text).splitlines()):
+        idx = line.find(_EDITOR_CLOSE_MARKER)
+        if idx >= 0:
+            raw = line[idx + len(_EDITOR_CLOSE_MARKER):].strip()
+            try:
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    return data
+            except ValueError:
+                pass
+    return None
+
+
+def _format_dirty_packages(dirty_maps, dirty_content, limit=12):
+    items = [("map " + m) for m in (dirty_maps or [])] + list(dirty_content or [])
+    if len(items) <= limit:
+        return ", ".join(items)
+    return "%s ... and %d more" % (", ".join(items[:limit]), len(items) - limit)
+
+
+def _win_close_editor_window(pid, project_name=""):
+    """Windows only: post polite WM_CLOSE (same as clicking X) to the main editor window of `pid`.
+    Never force-kills; refuses if the window is already disabled by a modal dialog.
+    Returns (status, hwnd) where status is 'sent', 'dialog_open', 'no_window', 'post_failed', or 'unsupported'."""
+    if not IS_WINDOWS:
+        return "unsupported", None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        enum_cb_t = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+        u32.EnumWindows.argtypes = [enum_cb_t, ctypes.c_void_p]
+        u32.EnumWindows.restype = ctypes.c_int
+        u32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+        u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        u32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+        u32.IsWindowVisible.restype = ctypes.c_int
+        u32.IsWindowEnabled.argtypes = [ctypes.c_void_p]
+        u32.IsWindowEnabled.restype = ctypes.c_int
+        u32.GetWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        u32.GetWindow.restype = ctypes.c_void_p
+        u32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+        u32.GetWindowTextLengthW.restype = ctypes.c_int
+        u32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        u32.GetWindowTextW.restype = ctypes.c_int
+        u32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
+        u32.PostMessageW.restype = ctypes.c_int
+
+        target = int(pid)
+        candidates = []
+
+        def _cb(hwnd, _lparam):
+            wpid = wintypes.DWORD(0)
+            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+            if wpid.value != target:
+                return 1
+            if not u32.IsWindowVisible(hwnd):
+                return 1
+            if u32.GetWindow(hwnd, 4):  # GW_OWNER: skip owned dialogs/popups
+                return 1
+            n = u32.GetWindowTextLengthW(hwnd)
+            title = ""
+            if n > 0:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                u32.GetWindowTextW(hwnd, buf, n + 1)
+                title = buf.value
+            candidates.append((hwnd, title, bool(u32.IsWindowEnabled(hwnd))))
+            return 1
+
+        cb = enum_cb_t(_cb)
+        u32.EnumWindows(cb, 0)
+        if not candidates:
+            return "no_window", None
+        proj_low = (project_name or "").lower()
+
+        def _score(item):
+            _h, title, _en = item
+            low = title.lower()
+            hit = 2 if ("unreal editor" in low or (proj_low and proj_low in low)) else (1 if low else 0)
+            return (hit, len(title))
+
+        hwnd, _title, enabled = max(candidates, key=_score)
+        if not enabled:
+            return "dialog_open", hwnd
+        if not u32.PostMessageW(hwnd, 0x0010, 0, 0):  # WM_CLOSE
+            return "post_failed", hwnd
+        return "sent", hwnd
+    except Exception:
+        return "post_failed", None
+
+
+def _win_hwnd_dialog_blocked(hwnd):
+    """Windows only: True when `hwnd` is still visible yet disabled (e.g. Unreal's Save Content modal dialog)."""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    try:
+        import ctypes
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.IsWindow.argtypes = [ctypes.c_void_p]
+        u32.IsWindow.restype = ctypes.c_int
+        u32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+        u32.IsWindowVisible.restype = ctypes.c_int
+        u32.IsWindowEnabled.argtypes = [ctypes.c_void_p]
+        u32.IsWindowEnabled.restype = ctypes.c_int
+        return bool(u32.IsWindow(hwnd) and u32.IsWindowVisible(hwnd) and not u32.IsWindowEnabled(hwnd))
+    except Exception:
+        return False
+
+
+def _wait_editor_exit(pids, timeout, main_hwnd=None, poll=0.5, dialog_grace=6.0):
+    """Wait until all `pids` exit cleanly (never force-kills). Returns 'closed', 'dialog_open', or 'timeout'."""
+    if not pids:
+        return "closed"
+    deadline = time.time() + max(0.1, float(timeout))
+    dialog_since = None
+    while True:
+        if not any(pid_alive(pid) for pid in pids):
+            time.sleep(min(0.5, float(poll)))
+            return "closed"
+        if main_hwnd is not None:
+            if _win_hwnd_dialog_blocked(main_hwnd):
+                if dialog_since is None:
+                    dialog_since = time.time()
+                elif time.time() - dialog_since >= dialog_grace:
+                    return "dialog_open"
+            else:
+                dialog_since = None
+        if time.time() >= deadline:
+            return "timeout"
+        time.sleep(poll)
+
+
+_EDITOR_SAVE_MARKER = "__UAK_EDITOR_SAVE__:"
+
+_EDITOR_DIRTY_INSPECT_PY = """import json, unreal
+
+def _pkg_names(items):
+    out = []
+    for item in (items or []):
+        name = ""
+        for fn in ("get_path_name", "get_name"):
+            if hasattr(item, fn):
+                try:
+                    name = str(getattr(item, fn)())
+                    if name:
+                        break
+                except Exception:
+                    pass
+        if name:
+            out.append(name.split(".", 1)[0])
+    return out
+
+pie = None
+sub_le = None
+if hasattr(unreal, "get_editor_subsystem") and hasattr(unreal, "LevelEditorSubsystem"):
+    try:
+        sub_le = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
+    except Exception:
+        sub_le = None
+if sub_le is not None and hasattr(sub_le, "is_in_play_in_editor"):
+    try:
+        pie = bool(sub_le.is_in_play_in_editor())
+    except Exception:
+        pie = None
+if pie is None and hasattr(unreal, "EditorLevelLibrary") and hasattr(unreal.EditorLevelLibrary, "get_pie_worlds"):
+    try:
+        pie = len(unreal.EditorLevelLibrary.get_pie_worlds(False) or []) > 0
+    except Exception:
+        pie = None
+if pie is None:
+    _ues = None
+    if hasattr(unreal, "get_editor_subsystem") and hasattr(unreal, "UnrealEditorSubsystem"):
+        try:
+            _ues = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem)
+        except Exception:
+            _ues = None
+    for _owner in (_ues, getattr(unreal, "EditorLevelLibrary", None)):
+        if _owner is not None and hasattr(_owner, "get_game_world"):
+            try:
+                pie = _owner.get_game_world() is not None
+                break
+            except Exception:
+                pass
+
+_utils = getattr(unreal, "EditorLoadingAndSavingUtils", None)
+if _utils is None or not hasattr(_utils, "get_dirty_content_packages") or not hasattr(_utils, "get_dirty_map_packages"):
+    _out = {"ok": False, "reason": "dirty_api_missing", "pie_running": bool(pie)}
+else:
+    try:
+        _dc = _pkg_names(_utils.get_dirty_content_packages())
+        _dm_all = _pkg_names(_utils.get_dirty_map_packages())
+    except Exception as _exc:
+        _out = {"ok": False, "reason": "dirty_check_error", "error": str(_exc), "pie_running": bool(pie)}
+    else:
+        _dm, _trans = [], []
+        for _m in _dm_all:
+            if _m.startswith(("/Temp/", "/Engine/Transient")):
+                _trans.append(_m)
+            else:
+                _dm.append(_m)
+        _out = {"ok": True, "pie_running": bool(pie), "dirty_content": _dc,
+                "dirty_maps": _dm, "transient_maps": _trans}
+
+_line = "__UAK_EDITOR_SAVE__:" + json.dumps(_out)
+print(_line)
+_line
+"""
+
+
+def _editor_save_packages_py(targets, save_all=True):
+    """Build editor Python code that re-checks PIE, saves only `targets` (already backed up), and verifies dirty state."""
+    return (
+        "import json, unreal\n"
+        "_TARGETS = " + json.dumps(list(targets)) + "\n"
+        "_SAVE_ALL = " + ("True" if save_all else "False") + "\n"
+        "def _pkg_name(item):\n"
+        "    for fn in ('get_path_name', 'get_name'):\n"
+        "        if hasattr(item, fn):\n"
+        "            try:\n"
+        "                v = str(getattr(item, fn)())\n"
+        "                if v:\n"
+        "                    return v.split('.', 1)[0]\n"
+        "            except Exception:\n"
+        "                pass\n"
+        "    return str(item).split('.', 1)[0]\n"
+        "pie = False\n"
+        "if hasattr(unreal, 'get_editor_subsystem') and hasattr(unreal, 'LevelEditorSubsystem'):\n"
+        "    try:\n"
+        "        _le = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)\n"
+        "        if _le is not None and hasattr(_le, 'is_in_play_in_editor'):\n"
+        "            pie = bool(_le.is_in_play_in_editor())\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "if not pie and hasattr(unreal, 'EditorLevelLibrary') and hasattr(unreal.EditorLevelLibrary, 'get_pie_worlds'):\n"
+        "    try:\n"
+        "        pie = len(unreal.EditorLevelLibrary.get_pie_worlds(False) or []) > 0\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "if pie:\n"
+        "    _out = {'ok': False, 'reason': 'pie_running', 'saved': [], 'still_dirty': list(_TARGETS)}\n"
+        "else:\n"
+        "    _utils = getattr(unreal, 'EditorLoadingAndSavingUtils', None)\n"
+        "    _eal = getattr(unreal, 'EditorAssetLibrary', None)\n"
+        "    _wanted = set(_TARGETS)\n"
+        "    _all_pkgs = []\n"
+        "    if _utils is not None:\n"
+        "        if hasattr(_utils, 'get_dirty_map_packages'):\n"
+        "            _all_pkgs.extend(_utils.get_dirty_map_packages() or [])\n"
+        "        if hasattr(_utils, 'get_dirty_content_packages'):\n"
+        "            _all_pkgs.extend(_utils.get_dirty_content_packages() or [])\n"
+        "    _by_name = {}\n"
+        "    for _p in _all_pkgs:\n"
+        "        _by_name[_pkg_name(_p)] = _p\n"
+        "    _failed = []\n"
+        "    try:\n"
+        "        if _SAVE_ALL:\n"
+        "            _matched = [_by_name[t] for t in _TARGETS if t in _by_name]\n"
+        "            if _matched and _utils is not None and hasattr(_utils, 'save_packages'):\n"
+        "                _utils.save_packages(_matched, True)\n"
+        "            elif _matched and _utils is not None and hasattr(_utils, 'save_dirty_packages'):\n"
+        "                _cur_real = set(k for k in _by_name if not k.startswith(('/Temp/', '/Engine/Transient')))\n"
+        "                if _cur_real - _wanted:\n"
+        "                    _out = {'ok': False, 'reason': 'changed_during_backup', 'saved': [], 'still_dirty': sorted(_cur_real)}\n"
+        "                    _line = '__UAK_EDITOR_SAVE__:' + json.dumps(_out)\n"
+        "                    print(_line)\n"
+        "                    raise SystemExit(0)\n"
+        "                _utils.save_dirty_packages(True, True)\n"
+        "            elif _matched and _eal is not None and hasattr(_eal, 'save_asset'):\n"
+        "                for t in _TARGETS:\n"
+        "                    if not _eal.save_asset(t, only_if_is_dirty=True):\n"
+        "                        _failed.append(t)\n"
+        "        else:\n"
+        "            for t in _TARGETS:\n"
+        "                if t in _by_name and _utils is not None and hasattr(_utils, 'save_packages'):\n"
+        "                    if not _utils.save_packages([_by_name[t]], False):\n"
+        "                        _failed.append(t)\n"
+        "                elif _eal is not None and hasattr(_eal, 'save_asset'):\n"
+        "                    if not _eal.save_asset(t, only_if_is_dirty=False):\n"
+        "                        _failed.append(t)\n"
+        "                else:\n"
+        "                    _failed.append(t)\n"
+        "        _rem = set()\n"
+        "        if _utils is not None:\n"
+        "            if hasattr(_utils, 'get_dirty_map_packages'):\n"
+        "                _rem.update(_pkg_name(x) for x in (_utils.get_dirty_map_packages() or []))\n"
+        "            if hasattr(_utils, 'get_dirty_content_packages'):\n"
+        "                _rem.update(_pkg_name(x) for x in (_utils.get_dirty_content_packages() or []))\n"
+        "        _still = [t for t in _TARGETS if t in _rem or t in _failed]\n"
+        "        _saved = [t for t in _TARGETS if t not in _still]\n"
+        "        _out = {'ok': not _still, 'reason': 'saved' if not _still else 'partial', 'saved': _saved, 'still_dirty': _still}\n"
+        "    except SystemExit:\n"
+        "        _out = _out\n"
+        "    except Exception as _exc:\n"
+        "        _out = {'ok': False, 'reason': 'save_error', 'error': str(_exc), 'saved': [], 'still_dirty': list(_TARGETS)}\n"
+        "_line = '__UAK_EDITOR_SAVE__:' + json.dumps(_out)\n"
+        "print(_line)\n"
+        "_line\n"
+    )
+
+
+def _parse_editor_save_output(text):
+    """Parse the JSON payload emitted by _EDITOR_DIRTY_INSPECT_PY / _editor_save_packages_py, or None."""
+    if not text:
+        return None
+    for line in reversed(str(text).splitlines()):
+        idx = line.find(_EDITOR_SAVE_MARKER)
+        if idx >= 0:
+            raw = line[idx + len(_EDITOR_SAVE_MARKER):].strip()
+            try:
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    return data
+            except ValueError:
+                pass
+    return None
+
+
+def _norm_asset_pkg(path):
+    """Normalize an Unreal asset/package path to '/Mount/Path' (dropping any '.ObjectName' suffix)."""
+    p = str(path or "").strip().replace("\\", "/")
+    if not p:
+        return ""
+    if not p.startswith("/"):
+        p = "/" + p
+    p = p.split(".", 1)[0]
+    while "//" in p:
+        p = p.replace("//", "/")
+    return p.rstrip("/")
+
+
+def _resolve_package_disk_file(project, pkg_path):
+    """Resolve a UE package path ('/Game/...' or '/PluginName/...') to its existing .uasset/.umap file inside
+    `project.dir`, or None if it is transient, does not exist on disk yet, or points outside the project."""
+    pkg = _norm_asset_pkg(pkg_path)
+    if not pkg or pkg.startswith(("/Temp/", "/Engine/", "/Script/")):
+        return None
+    parts = [x for x in pkg.split("/") if x]
+    if len(parts) < 2 or any(seg in (".", "..") for seg in parts):
+        return None
+    mount, rest = parts[0], parts[1:]
+    if mount.lower() == "game":
+        base = os.path.join(project.dir, "Content")
+    else:
+        plugins = find_uplugins(os.path.join(project.dir, "Plugins"))
+        uplugin = next((vp[1] if isinstance(vp, tuple) else vp for kp, vp in plugins.items()
+                        if kp.lower() == mount.lower()), None)
+        if not uplugin:
+            return None
+        base = os.path.join(os.path.dirname(uplugin), "Content")
+    proj_real = os.path.normcase(os.path.realpath(project.dir))
+    for ext in (".uasset", ".umap"):
+        cand = os.path.join(base, *rest) + ext
+        if os.path.isfile(cand):
+            cand_real = os.path.normcase(os.path.realpath(cand))
+            if cand_real == proj_real or cand_real.startswith(proj_real + os.sep):
+                return cand
+    return None
+
+
+def _editor_save(ctx, a, p, assets=()):
+    """Back up existing dirty .uasset/.umap files into AgentKit/.local/backups/ and save unsaved work in the live
+    Unreal Editor. Returns (exit_code, result_dict)."""
+    timeout = getattr(a, "timeout", None)
+    if timeout is not None and timeout <= 0:
+        raise UakError("--timeout must be a positive number of seconds", EXIT_USAGE)
     st = editor_state(p)
-    if st.running and st.certain and not OUT.dry_run:
-        OUT.info("The editor is already running for this project (pid %s)." % ", ".join(str(x) for x in st.pids))
-        if p.editor_link != "none":
-            OUT.info("Editor MCP: %s" % p.editor_url)
-        if p.editor_link == "native":
-            OUT.info("If it does not answer, this editor's MCP server is not running on that port: ask the human to "
-                     "run `ModelContextProtocol.StartServer %d` in the editor's console, or to check %s (Auto Start "
-                     "Server on, Server Port Number %d) and restart the editor."
-                     % (p.editor_port, mcp_settings_place(project_engine_version(p)), p.editor_port))
-        if a.json:
-            OUT.result({"ok": True, "already_running": True, "pids": list(st.pids),
-                        "editor_link": p.editor_link, "editor_url": p.editor_url, "exit_code": EXIT_OK})
-        return EXIT_OK
+    if not st.running:
+        raise UakError("the editor is not running for this project, so there is nothing open to save", EXIT_USAGE,
+                       hint="Start the editor with `uak editor` first.")
+    if p.editor_link == "none":
+        raise UakError("no editor link is configured (editor.link is 'none' in AgentKit/project.json), so uak cannot "
+                       "save assets inside the running editor", EXIT_USAGE,
+                       hint="Save in the editor (Ctrl+Shift+S), or re-run AgentKit setup to enable an editor link.")
+    explicit = [_norm_asset_pkg(x) for x in (assets or ()) if _norm_asset_pkg(x)]
+    if OUT.dry_run:
+        what = (", ".join(explicit)) if explicit else "all dirty assets and maps"
+        OUT.info("[dry-run] Would snapshot existing dirty files into AgentKit/.local/backups/ and save %s." % what)
+        return EXIT_OK, {"ok": True, "dry_run": True, "mode": "explicit" if explicit else "all",
+                         "targets": explicit, "saved": [], "backups": [], "exit_code": EXIT_OK}
+
+    call_timeout = timeout or 120
+    client = McpClient(p.editor_url, timeout=call_timeout, handshake_timeout=5.0)
+    try:
+        py_spec = resolve_editor_tool(client, "python")
+        if py_spec is not None:
+            # 1. Inspect PIE + dirty packages (read-only)
+            res1 = invoke_editor_tool(client, py_spec, editor_tool_args(py_spec, "python", _EDITOR_DIRTY_INSPECT_PY),
+                                      timeout=min(30, call_timeout))
+            text1 = unwrap_return_value(tool_result_text(res1))
+            info1 = _parse_editor_save_output(text1)
+            if res1.get("isError") or info1 is None:
+                raise UakError("could not inspect unsaved changes in the editor (%s)"
+                               % (_plain(text1, 200) or "no response"), EXIT_FAIL,
+                               hint="Check `uak logs --errors` or save in the editor.")
+            if info1.get("pie_running"):
+                raise UakError("Play In Editor is active; refusing to save while PIE is running", EXIT_USAGE,
+                               hint="Stop Play In Editor first, then run `uak save`.")
+            if not info1.get("ok"):
+                detail = info1.get("error") or info1.get("reason") or "unknown"
+                raise UakError("could not list unsaved packages in this editor (%s)" % detail, EXIT_FAIL,
+                               hint="Save in the editor (Ctrl+Shift+S).")
+            transient_maps = list(info1.get("transient_maps") or [])
+            if explicit:
+                targets = explicit
+                save_all = False
+            else:
+                targets = list(info1.get("dirty_maps") or []) + list(info1.get("dirty_content") or [])
+                save_all = True
+                if not targets:
+                    if transient_maps:
+                        raise UakError("only transient/untitled map(s) have unsaved changes (%s); save them in the "
+                                       "editor to choose a file name" % ", ".join(transient_maps), EXIT_USAGE,
+                                       hint="Use File > Save Current Level As in the editor.")
+                    OUT.info("No unsaved changes in the editor.")
+                    return EXIT_OK, {"ok": True, "already_clean": True, "mode": "all", "saved": [],
+                                     "still_dirty": [], "transient_maps": [], "backup_stamp": None, "backups": [],
+                                     "new_assets": [], "exit_code": EXIT_OK}
+
+            # 2. Snapshot every existing target .uasset/.umap file on disk BEFORE Unreal writes over it
+            to_backup, new_assets = [], []
+            for pkg in targets:
+                disk = _resolve_package_disk_file(p, pkg)
+                if disk:
+                    to_backup.append(disk)
+                else:
+                    new_assets.append(pkg)
+            stamp, backups, _keep = _backup_snapshot_files(p, to_backup, note="before uak save")
+            if stamp:
+                OUT.info("Backed up %d existing file(s) before saving (stamp %s; restore with `uak backup --restore <file> --stamp %s`)."
+                         % (len(backups), stamp, stamp))
+
+            # 3. Save only the backed-up/known targets and verify remaining dirty state
+            save_py = _editor_save_packages_py(targets, save_all=save_all)
+            res2 = invoke_editor_tool(client, py_spec, editor_tool_args(py_spec, "python", save_py),
+                                      timeout=call_timeout)
+            text2 = unwrap_return_value(tool_result_text(res2))
+            info2 = _parse_editor_save_output(text2)
+            if res2.get("isError") or info2 is None:
+                raise UakError("editor save failed (%s)%s"
+                               % (_plain(text2, 200) or "no response",
+                                  ("; pre-save backups kept under stamp %s" % stamp) if stamp else ""),
+                               EXIT_FAIL)
+            if info2.get("reason") == "pie_running":
+                raise UakError("Play In Editor started before saving; aborted without saving", EXIT_USAGE)
+            if info2.get("reason") == "changed_during_backup":
+                raise UakError("new unsaved changes appeared while taking pre-save backups; re-run `uak save` so "
+                               "every dirty file is backed up first", EXIT_USAGE)
+            saved = list(info2.get("saved") or [])
+            still_dirty = list(info2.get("still_dirty") or [])
+            ok = bool(info2.get("ok")) and not still_dirty
+            out = {"ok": ok, "already_clean": False, "mode": "all" if save_all else "explicit",
+                   "saved": saved, "still_dirty": still_dirty, "transient_maps": transient_maps,
+                   "backup_stamp": stamp, "backups": backups, "new_assets": new_assets,
+                   "exit_code": EXIT_OK if ok else EXIT_FAIL}
+            if transient_maps:
+                OUT.warn("Skipped unsaved transient/untitled map(s) with no filename yet: %s"
+                         % ", ".join(transient_maps))
+            if not ok:
+                err_extra = info2.get("error") or ""
+                why = (", ".join(still_dirty[:10]) + (" ..." if len(still_dirty) > 10 else "")) if still_dirty else err_extra
+                raise UakError("some packages could not be saved (%s)%s"
+                               % (why or "unknown error",
+                                  ("; pre-save backups kept under stamp %s" % stamp) if stamp else ""),
+                               EXIT_FAIL,
+                               hint="Check if files are read-only / not checked out in Perforce, or check `uak logs --errors`.")
+            OUT.info("Saved %d package(s)%s." % (len(saved), (" (pre-save backup stamp: %s)" % stamp) if stamp else ""))
+            return EXIT_OK, out
+
+        # No live Python tool (e.g. stock UE 5.8 native MCP)
+        if not explicit:
+            raise UakError("this editor link (%s) exposes no live editor Python tool, so `uak save` cannot list, "
+                           "back up, and save all unsaved packages automatically" % p.editor_link, EXIT_USAGE,
+                           hint="Pass explicit asset paths (`uak save /Game/Path/Asset`), switch to AgentKitBridge "
+                                "or UE 5.9 (`PythonScriptingTools`), or press Ctrl+Shift+S in the editor.")
+        save_spec = resolve_editor_tool(client, "save_assets")
+        if save_spec is None:
+            raise UakError("the editor MCP server at %s exposes no `save_assets` or Python tool" % p.editor_url,
+                           EXIT_ENV, hint="Save in the editor (Ctrl+Shift+S), or switch to AgentKitBridge.")
+        to_backup, new_assets = [], []
+        for pkg in explicit:
+            disk = _resolve_package_disk_file(p, pkg)
+            if disk:
+                to_backup.append(disk)
+            else:
+                new_assets.append(pkg)
+        stamp, backups, _keep = _backup_snapshot_files(p, to_backup, note="before uak save")
+        if stamp:
+            OUT.info("Backed up %d existing file(s) before saving (stamp %s)." % (len(backups), stamp))
+        props = (save_spec.get("schema") or {}).get("properties") or {}
+        arg_sample = editor_tool_args(save_spec, "save_assets", explicit)
+        first_key = next(iter(arg_sample), "")
+        single_str = isinstance(props.get(first_key), dict) and props[first_key].get("type") == "string"
+        if single_str and len(explicit) > 1:
+            for pkg in explicit:
+                r = invoke_editor_tool(client, save_spec, editor_tool_args(save_spec, "save_assets", [pkg]),
+                                       timeout=call_timeout)
+                if r.get("isError"):
+                    raise UakError("failed to save %s: %s" % (pkg, _plain(tool_result_text(r), 200)), EXIT_FAIL)
+        else:
+            r = invoke_editor_tool(client, save_spec, arg_sample, timeout=call_timeout)
+            if r.get("isError"):
+                raise UakError("failed to save assets: %s" % _plain(tool_result_text(r), 200), EXIT_FAIL)
+        OUT.info("Saved %d asset(s) via %s%s." % (len(explicit), describe_spec(save_spec),
+                                                  (" (pre-save backup stamp: %s)" % stamp) if stamp else ""))
+        return EXIT_OK, {"ok": True, "already_clean": False, "mode": "explicit", "saved": explicit,
+                         "still_dirty": [], "transient_maps": [], "backup_stamp": stamp, "backups": backups,
+                         "new_assets": new_assets, "exit_code": EXIT_OK}
+    except McpTimeout:
+        raise UakError("editor MCP timed out while saving (a modal dialog or busy editor may be blocking it)",
+                       EXIT_USAGE, hint="Check the editor window and retry.")
+    except McpUnreachable as exc:
+        raise UakError(exc.message, EXIT_ENV, hint=exc.hint or mcp_unreachable_hint(p))
+    except McpError as exc:
+        raise UakError("editor MCP error while saving: %s" % exc.message, EXIT_FAIL)
+    finally:
+        client.close()
+
+
+def cmd_save(ctx, a):
+    p = ctx.project()
+    _require_game(p, "save")
+    code, info = _editor_save(ctx, a, p, assets=getattr(a, "assets", None) or ())
+    if a.json:
+        OUT.result(info)
+    return code
+
+
+def _editor_close(ctx, a, p, quiet_if_closed=False):
+    """Close this project's running Unreal Editor only when no unsaved work or PIE is active. Never force-kills."""
+    if getattr(a, "timeout", None) is not None and a.timeout <= 0:
+        raise UakError("--timeout must be a positive number of seconds", EXIT_USAGE)
+    st = editor_state(p)
+    if not st.running:
+        if not quiet_if_closed:
+            OUT.info("The editor is not running for this project.")
+        return EXIT_OK, {"ok": True, "action": "close", "already_closed": True, "closed": False,
+                         "map": "", "exit_code": EXIT_OK}
+    if OUT.dry_run:
+        save_note = "back up and save all unsaved work, then " if getattr(a, "save", False) else ""
+        OUT.info("[dry-run] Would %scheck for unsaved changes and close the editor cleanly (pid %s)."
+                 % (save_note, ", ".join(str(x) for x in st.pids) or "?"))
+        return EXIT_OK, {"ok": True, "action": "close", "dry_run": True, "closed": False,
+                         "pids": list(st.pids), "map": "", "exit_code": EXIT_OK}
+    if not st.certain:
+        raise UakError("an editor process is running (pid %s), but uak could not read its command line to confirm "
+                       "it belongs to this project, so it will not close it"
+                       % ", ".join(str(x) for x in st.pids), EXIT_USAGE,
+                       hint="Ask the human to save and close the editor.")
+    if len(st.pids) > 1:
+        raise UakError("more than one editor process is running for this project (pids %s), so uak will not close "
+                       "them automatically" % ", ".join(str(x) for x in st.pids), EXIT_USAGE,
+                       hint="Ask the human to save and close the editors.")
+
+    save_info = None
+    if getattr(a, "save", False):
+        _sc, save_info = _editor_save(ctx, a, p, assets=())
+
+    # 1. If a live editor Python tool is reachable (Bridge or UE 5.9 PythonScriptingTools), atomically check PIE and
+    #    dirty packages on the game thread before closing.
+    py_spec_found = False
+    if p.editor_link in ("bridge", "native"):
+        client = McpClient(p.editor_url, timeout=15, handshake_timeout=5.0)
+        try:
+            spec = resolve_editor_tool(client, "python")
+            if spec is not None:
+                py_spec_found = True
+                res = invoke_editor_tool(client, spec, editor_tool_args(spec, "python", _EDITOR_SAFE_CLOSE_PY),
+                                         timeout=15)
+                text = unwrap_return_value(tool_result_text(res))
+                parsed = _parse_editor_close_output(text)
+                if res.get("isError") or parsed is None:
+                    raise UakError("could not verify unsaved changes in the editor (%s)"
+                                   % (_plain(text, 200) or "no response"), EXIT_USAGE,
+                                   hint="Ask the human to save and close the editor.")
+                reason = parsed.get("reason") or ""
+                if reason == "pie_running":
+                    raise UakError("Play In Editor is active, so uak did not close the editor", EXIT_USAGE,
+                                   hint="Stop Play In Editor (or ask the human to stop PIE, save, and close the editor).")
+                if reason == "dirty":
+                    listed = _format_dirty_packages(parsed.get("dirty_maps"), parsed.get("dirty_content"))
+                    raise UakError("refusing to close the editor because there are unsaved changes: %s" % listed,
+                                   EXIT_USAGE,
+                                   hint="Run `uak save` (backs up existing files first) or `uak editor close --save`, "
+                                        "or ask the human to save/discard those changes.")
+                if reason != "clean":
+                    detail = parsed.get("error") or reason or "unknown"
+                    raise UakError("could not verify unsaved packages in this editor (%s), so uak did not close it"
+                                   % detail, EXIT_USAGE,
+                                   hint="Ask the human to save and close the editor.")
+                saved_map = parsed.get("map") or ""
+                method = "python_quit" if parsed.get("quitted") else ""
+                hwnd = None
+                if not parsed.get("quitted"):
+                    if IS_WINDOWS and st.pids:
+                        wstat, hwnd = _win_close_editor_window(st.pids[0], p.name)
+                        if wstat != "sent":
+                            raise UakError("verified no unsaved changes, but could not send window close (%s)" % wstat,
+                                           EXIT_USAGE, hint="Ask the human to close the editor.")
+                        method = "wm_close"
+                    else:
+                        raise UakError("verified no unsaved changes, but this editor exposed no way to exit cleanly",
+                                       EXIT_USAGE, hint="Ask the human to close the editor.")
+                wait_timeout = a.timeout or 30
+                OUT.info("No unsaved changes detected; waiting for the editor (pid %s) to exit cleanly ..."
+                         % (", ".join(str(x) for x in st.pids) or "?"))
+                outcome = _wait_editor_exit(st.pids, wait_timeout, main_hwnd=hwnd)
+                if outcome != "closed":
+                    raise UakError("the editor did not exit within %ds (it may have an open dialog or background task); "
+                                   "left running" % wait_timeout, EXIT_TIMEOUT,
+                                   hint="Ask the human to close the editor.")
+                OUT.info("Editor closed cleanly.")
+                res_doc = {"ok": True, "action": "close", "already_closed": False, "closed": True,
+                           "method": method, "pids": list(st.pids), "map": saved_map, "exit_code": EXIT_OK}
+                if save_info is not None:
+                    res_doc["save"] = save_info
+                return EXIT_OK, res_doc
+        except McpTimeout:
+            raise UakError("editor MCP timed out while checking for unsaved changes (a modal dialog or busy editor "
+                           "may be blocking it)", EXIT_USAGE,
+                           hint="Ask the human to finish any open dialog, save, and close the editor.")
+        except McpUnreachable:
+            if py_spec_found:
+                raise UakError("editor MCP disconnected while checking for unsaved changes", EXIT_ENV,
+                               hint="Check the editor state (`uak info`) or ask the human to check the editor.")
+            # MCP server is not listening: fall through to polite Windows WM_CLOSE fallback below
+        except McpError as exc:
+            raise UakError("editor MCP error while checking for unsaved changes: %s" % exc.message, EXIT_USAGE,
+                           hint="Ask the human to save and close the editor.")
+        finally:
+            client.close()
+
+    # 2. No live editor Python tool available (UE 5.8 native MCP, no link, or MCP server not started).
+    #    On Windows, polite WM_CLOSE triggers Unreal's own Save Content prompt and stays open if anything is unsaved.
+    #    On macOS/Linux, SIGTERM can skip the save prompt, so refuse safely instead.
+    if not IS_WINDOWS:
+        raise UakError("cannot verify unsaved changes without a live editor Python tool on this platform, so uak will "
+                       "not close the editor", EXIT_USAGE,
+                       hint="Ask the human to save and close the editor (or use AgentKitBridge / UE 5.9 "
+                            "PythonScriptingTools).")
+    if not st.pids:
+        raise UakError("cannot send a polite window close without a confirmed editor PID", EXIT_USAGE,
+                       hint="Ask the human to save and close the editor.")
+    OUT.info("No live editor Python tool available; sending a polite window close to pid %d (Unreal will prompt and "
+             "stay open if anything is unsaved) ..." % st.pids[0])
+    wstat, hwnd = _win_close_editor_window(st.pids[0], p.name)
+    if wstat == "dialog_open":
+        raise UakError("the editor appears to have a modal dialog open, so uak did not close it", EXIT_USAGE,
+                       hint="Ask the human to finish the dialog, save, and close the editor.")
+    if wstat != "sent":
+        raise UakError("could not find the main Unreal Editor window for pid %d (%s)" % (st.pids[0], wstat),
+                       EXIT_USAGE, hint="Ask the human to save and close the editor.")
+    wait_timeout = a.timeout or 20
+    outcome = _wait_editor_exit(st.pids, wait_timeout, main_hwnd=hwnd)
+    if outcome == "closed":
+        OUT.info("Editor closed cleanly.")
+        res_doc = {"ok": True, "action": "close", "already_closed": False, "closed": True,
+                   "method": "wm_close", "pids": list(st.pids), "map": "", "exit_code": EXIT_OK}
+        if save_info is not None:
+            res_doc["save"] = save_info
+        return EXIT_OK, res_doc
+    if outcome == "dialog_open":
+        raise UakError("the editor stayed open with a dialog (likely unsaved changes waiting for 'Save Content'); "
+                       "left running", EXIT_USAGE,
+                       hint="Ask the human to save (or discard) their changes and close the editor.")
+    raise UakError("the editor did not close within %ds (it likely has unsaved changes or an open dialog); "
+                   "left running" % wait_timeout, EXIT_USAGE,
+                   hint="Ask the human to save and close the editor.")
+
+
+def _editor_launch(ctx, a, p, map_override=None, action="open", close_info=None):
+    e = ctx.engine()
+    if action == "open":
+        st = editor_state(p)
+        if st.running and st.certain and not OUT.dry_run:
+            OUT.info("The editor is already running for this project (pid %s)." % ", ".join(str(x) for x in st.pids))
+            if p.editor_link != "none":
+                OUT.info("Editor MCP: %s" % p.editor_url)
+            if p.editor_link == "native":
+                OUT.info("If it does not answer, this editor's MCP server is not running on that port: ask the human to "
+                         "run `ModelContextProtocol.StartServer %d` in the editor's console, or to check %s (Auto Start "
+                         "Server on, Server Port Number %d) and restart the editor."
+                         % (p.editor_port, mcp_settings_place(project_engine_version(p)), p.editor_port))
+            if a.json:
+                OUT.result({"ok": True, "already_running": True, "pids": list(st.pids),
+                            "editor_link": p.editor_link, "editor_url": p.editor_url, "exit_code": EXIT_OK})
+            return EXIT_OK
     editor = e.require(e.editor(), "Editor binary")
     cmd = [editor, p.uproject]
-    m = map_arg(p, a.map)
+    m = map_arg(p, map_override if map_override is not None else a.map)
     if m:
         cmd.append(m)
     if p.editor_link == "native" and not a.no_mcp:
@@ -952,10 +1736,38 @@ def cmd_editor(ctx, a):
     if p.editor_link != "none" and not a.no_mcp:
         OUT.info("Editor MCP (%s) will listen on %s once loading finishes." % (p.editor_link, p.editor_url))
     if a.json:
-        OUT.result({"ok": True, "already_running": False, "pid": pid, "dry_run": OUT.dry_run,
-                    "editor_link": p.editor_link, "editor_url": p.editor_url if not a.no_mcp else None,
-                    "command": cmd, "exit_code": EXIT_OK})
+        doc = {"ok": True, "already_running": False, "pid": pid, "dry_run": OUT.dry_run,
+               "editor_link": p.editor_link, "editor_url": p.editor_url if not a.no_mcp else None,
+               "command": cmd, "exit_code": EXIT_OK}
+        if action != "open":
+            doc["action"] = action
+            doc["closed"] = bool((close_info or {}).get("closed"))
+            doc["close_method"] = (close_info or {}).get("method", "")
+            doc["map"] = m or ""
+            if (close_info or {}).get("save") is not None:
+                doc["save"] = close_info["save"]
+        OUT.result(doc)
     return EXIT_OK
+
+
+def cmd_editor(ctx, a):
+    p = ctx.project()
+    _require_game(p, "editor")
+    action = getattr(a, "action", None) or "open"
+    if action == "open" and getattr(a, "save", False):
+        raise UakError("--save only applies to `uak editor close` or `uak editor restart`", EXIT_USAGE)
+    if action == "close":
+        code, info = _editor_close(ctx, a, p)
+        if a.json:
+            OUT.result(info)
+        return code
+    if action == "restart":
+        code, close_info = _editor_close(ctx, a, p, quiet_if_closed=True)
+        if code != EXIT_OK:
+            return code
+        target_map = a.map or close_info.get("map") or None
+        return _editor_launch(ctx, a, p, map_override=target_map, action="restart", close_info=close_info)
+    return _editor_launch(ctx, a, p, action="open")
 
 
 def _py_headless(ctx, a, code_text):
@@ -988,8 +1800,8 @@ def _py_headless_run(ctx, a, code_text, log_name="py", echo=None, command="py --
                 "use the native toolsets for editor work, " if p.editor_link == "native" else "")
         raise UakError("the editor has this project open%s, so uak does not start a headless editor beside it (a "
                        "second instance loads the same packages and rewrites the user's Saved/Config on exit)" % who,
-                       EXIT_USAGE, hint="%sask the human to save and close the editor, or pass --force to run a "
-                                        "second, isolated editor instance anyway." % live)
+                       EXIT_USAGE, hint="%sclose the editor (`uak editor close`, or ask the human if unsaved), or "
+                                        "pass --force to run a second, isolated editor instance anyway." % live)
     e = ctx.engine()
     editor_cmd = e.require(e.editor(cmd=True), "Editor (Cmd) binary")
     warn_live_coding_pending(p, "headless Python")
@@ -1102,8 +1914,8 @@ def cmd_py(ctx, a):
         if running and p.editor_link == "none":
             raise UakError("the editor has this project open and there is no editor link, so `uak py` cannot run "
                            "live and must not start a headless editor beside the open one", EXIT_USAGE,
-                           hint="Ask the human to save and close the editor, then run `uak py FILE --headless`; or "
-                                "re-run AgentKit setup to add an editor link.")
+                           hint="Close the editor (`uak editor close`, or ask the human if unsaved), then run "
+                                "`uak py FILE --headless`; or re-run AgentKit setup to add an editor link.")
         if running and p.editor_link == "native":
             # Epic's MCP has a tool for editor Python on UE 5.9 (execute_python) and none this kit knows of on UE
             # 5.8, and a headless run must not share the project with an open editor: refuse instead of guessing
@@ -1112,8 +1924,8 @@ def cmd_py(ctx, a):
                            "(Epic's MCP)", EXIT_USAGE,
                            hint="Pass --live to try the editor's own Python tool (UE 5.9: `execute_python`; UE "
                                 "5.8: none that this kit knows of; uak asks the editor what it has and says so when "
-                                "there is none), or ask the human to save and close the editor, then run "
-                                "`uak py FILE --headless`.")
+                                "there is none), or close the editor (`uak editor close`, or ask the human if "
+                                "unsaved), then run `uak py FILE --headless`.")
         mode = "live" if running else "headless"
         OUT.info("(py: using %s mode)" % mode)
     if mode == "live":
@@ -1499,7 +2311,8 @@ def cmd_graph_selftest(ctx, a):
             raise UakError("the editor has this project open and %s, so the self-test does not pick the open editor "
                            "by itself" % ("the native link (Epic's MCP) may have no tool for editor Python"
                                           if p.editor_link == "native" else "there is no editor link"), EXIT_USAGE,
-                           hint="Ask the human to save and close the editor, then run `uak graph-selftest --headless`."
+                           hint="Close the editor (`uak editor close`, or ask the human if unsaved), then run "
+                                "`uak graph-selftest --headless`."
                            + (" On UE 5.9 `uak graph-selftest --live` can try the editor's own `execute_python` tool."
                               if p.editor_link == "native" else ""))
         else:
@@ -1824,8 +2637,8 @@ def cmd_package(ctx, a):
                 raise UakError("refusing to package while the editor is running for this project%s" % who, EXIT_USAGE,
                                hint="BuildCookRun also builds the editor target, which UBT refuses while the editor's "
                                     "Live Coding is active, and the cook would not see changes Live Coding patched "
-                                    "into the open editor. Save your work, close the editor, then re-run `uak "
-                                    "package`; --force packages anyway.%s" % maybe)
+                                    "into the open editor. Close the editor (`uak editor close`, or ask the human to "
+                                    "save and close it), then re-run `uak package`; --force packages anyway.%s" % maybe)
             OUT.warn("--force: packaging although the editor is running")
     e.require(e.uat_script(), "RunUAT")
     cmd = e.uat_tool() + ["BuildCookRun", "-project=" + p.uproject, "-noP4", "-utf8output", "-unattended",

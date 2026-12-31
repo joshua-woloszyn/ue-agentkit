@@ -654,6 +654,24 @@ u4 = [A.update_label.cget("text")[:30], A.b_update.cget("text")]
 A._update_say("")
 out["update96"] = [u1, u2, u3, u4, A.can_install({"url": "u", "sha256": "s"}),
                    isinstance(projects.load_settings(apphome).get("update_checked"), float)]
+saved_geo_upd = A.root.geometry()
+fit_rows = []
+for umode, umsg in (("update", "UE AgentKit 99.0 is ready (you have %s). Update now closes the app, installs it and opens the app again." % appmod.VERSION),
+                    ("page", "UE AgentKit 99.0 is online (you have %s). Get it from the download page." % appmod.VERSION)):
+    A._update_say(umsg, umode)
+    for uw in (980, 720, 440, 320):
+        A.root.geometry("%dx680+20+20" % uw)
+        pump(0.08)
+        bar = A._bar()
+        bu, bc, bl = bar["b_update"], bar["b_close"], bar["label"]
+        fit_rows.append([umode, uw, bar["mode"][0],
+                         bu.winfo_width() >= bu.winfo_reqwidth(),
+                         bc.winfo_width() >= bc.winfo_reqwidth(),
+                         bl.winfo_width() >= bl.winfo_reqwidth()])
+A._update_say("")
+A.root.geometry(saved_geo_upd)
+pump(0.08)
+out["update_btn_fit"] = fit_rows
 out["side95"] = [side("current"), A.b_setup.winfo_manager(), side("older"), side("none"), labels95[1:3]]
 A._details()
 # 9.2: the home page's list: cards in the window's colours (no Windows list or scroll bar); the arrow keys pick
@@ -1254,6 +1272,12 @@ def t_window():
               u[3][0].startswith("Could not check for updates") and u[4] is False and u[5] is True and
               any(m == "Check for updates" for m in (r.get("menu") or [])) and
               any(m.startswith("Check for updates at start: on") for m in (r.get("menu") or [])), (u, err))
+        ufit = r.get("update_btn_fit") or []
+        check("P96-6 update banner buttons (Update now, Open the download page, Close) fit their text without clipping "
+              "across wide, medium, narrow, and minimum window widths (responsive single-row -> stacked layout)",
+              len(ufit) == 8 and all(row[3] and row[4] and row[5] for row in ufit) and
+              any(row[2] == "wide" for row in ufit) and any(row[2] in ("stack", "compact") for row in ufit),
+              (ufit, err))
         check("P95-1 the owner: \"make it so the open overlay is the blue button ... rather than having the rerun agent "
               "kit setup be a separate button from more\": a project that is up to date has Open overlay (blue) and "
               "More, with running setup again in More; with an update waiting, Open overlay (blue) and under it "

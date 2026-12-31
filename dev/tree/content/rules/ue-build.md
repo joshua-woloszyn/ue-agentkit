@@ -21,7 +21,7 @@ applies_to: ["Source/**", "Plugins/**/Source/**", "*.uproject", "**/*.Build.cs",
 {% else %}
 - Build only with `{{ paths.uak }} build` (`--target editor|game|server|client`, `--config`, `--platform`). {% if editor_link %}With the editor open it uses Live Coding.{% else %}With no live editor link configured, it stops when the editor is open: save and close the editor first.{% endif %}
 - Live Coding: `.cpp` function bodies only. Full build, editor closed, for: changed `UCLASS`/`USTRUCT`/`UENUM`/`UPROPERTY`/`UFUNCTION`, class layout, constructor defaults, new files/modules, `Build.cs`/`Target.cs`/`.uproject`/`.uplugin`. This holds whatever another tool's skill says (Epic's `unreal-mcp` and `create-toolset` skills reach for Live Coding after any C++ edit).
-- Never build the Editor target while the editor is open (DLLs locked: "Unable to build while Live Coding is active"). Ask the human to save and close it; do not pass `--force` on your own.
+- Never build the Editor target while the editor is open (DLLs locked: "Unable to build while Live Coding is active"). Close it with `{{ paths.uak }} editor close` (checks unsaved work first; ask the human if it refuses); never pass `--force` on your own.
 - Long builds: `{{ paths.uak }} build --background`, then `{{ paths.uak }} jobs` to follow. One build at a time.
 - Fix the first error: UHT (header parser) errors come before compiler errors, compiler before linker.
 - `*.generated.h` errors: generated include last, file name matches the header, `GENERATED_BODY()` present, header inside a module. Then `{{ paths.uak }} build --clean`, never delete `Intermediate/` by hand.
