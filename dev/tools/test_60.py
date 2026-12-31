@@ -7165,7 +7165,8 @@ def t_readonly_mcp():
                  "skills/touched-files-list/SKILL.md",
                  # 7.6: the Director calls the touched-files list "the report"
                  "uak-director.agent.md", "agents/uak-director.md")
-    skip = ("AGENTS.md",)
+    # 10.53: CLAUDE.md updated for uak editor close/restart and uak save; test56_local's PREV_CHANGED checks it line by line
+    skip = ("AGENTS.md", "CLAUDE.md")
     # 7.8: a specialist's reply is its "hand-back" in every role, rule and skill file, the report skill was renamed
     # (`report`) and Claude Code asks no permission for the visual tools any more: test56_local's PREV_CHANGED holds
     # those changes line by line
