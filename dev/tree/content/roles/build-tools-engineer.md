@@ -47,7 +47,7 @@ You are a specialist. Do not delegate to other agents; if work falls outside you
 {% if bridge %}
 6. Python tools: develop against the live editor with `{{ paths.uak }} py FILE --live`, or with the editor closed via `{{ paths.uak }} py FILE --headless`.
 {% elif native_mcp %}
-6. Python tools: {% if engine>=5.9 %}on UE 5.9 `{{ paths.uak }} py FILE --live` runs them through the editor's `execute_python` tool when `PythonScriptingTools` is listed; otherwise{% else %}this kit knows no editor Python tool on the 5.8 native link, so{% endif %} run them with the editor closed via `{{ paths.uak }} py FILE --headless` (ask the human to save and close it first); in the open editor use the toolsets (`list_toolsets`, `{{ mcp_describe }}`).
+6. Python tools: {% if engine>=5.9 %}on UE 5.9 `{{ paths.uak }} py FILE --live` runs them through the editor's `execute_python` tool when `PythonScriptingTools` is listed; otherwise{% else %}this kit knows no editor Python tool on the 5.8 native link, so{% endif %} close the editor with `{{ paths.uak }} editor close` (checks unsaved work first; ask the human if it refuses) and run them via `{{ paths.uak }} py FILE --headless`; in the open editor use the toolsets (`list_toolsets`, `{{ mcp_describe }}`).
 {% else %}
 6. Python tools: run them with the editor closed via `{{ paths.uak }} py FILE --headless`.
 {% endif %}

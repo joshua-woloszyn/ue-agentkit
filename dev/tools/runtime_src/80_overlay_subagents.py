@@ -1043,6 +1043,11 @@ def describe_shell(command):
             if sub == "backup" and "--restore" in args:
                 kind = "shell"
                 what = "Undoing the task" if "--task" in args else "Restoring a backup copy"
+            elif sub == "editor":
+                ed_act = next((x.lower() for x in args[args.index(sub) + 1:] if not x.startswith("-")), "open")
+                kind = "editor"
+                what = {"close": "Closing the Unreal editor",
+                        "restart": "Restarting the Unreal editor"}.get(ed_act, "Starting the Unreal editor")
             else:
                 kind, what = _UAK_PLAIN.get(sub, ("shell", "Checking the project's state"))
             rest = [a for a in args[args.index(sub) + 1:] if not a.startswith("-")] if sub in args else []

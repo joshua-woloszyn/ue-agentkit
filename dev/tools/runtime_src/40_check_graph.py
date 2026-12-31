@@ -382,7 +382,8 @@ def _check_code(ctx, a, p, kind):
         if st.running and not a.force:
             raise UakError("the editor has this project open, and `uak check %s` compiles the editor's code "
                            "(UnrealBuildTool refuses that while Live Coding is on)" % kind, EXIT_USAGE,
-                           hint="Ask the human to save and close the editor, then run it again; `uak check "
+                           hint="Close the editor (`uak editor close`, which checks for unsaved work first; if "
+                                "refused, ask the human to save and close it), then run it again; `uak check "
                                 "headers` works while the editor is open. --force tries anyway.")
     _check_started(p, kind)
     if kind == "headers":
@@ -556,8 +557,8 @@ def _headless_guard(p, a, what):
         who = " (pid %s)" % ", ".join(str(x) for x in st.pids) if st.pids else ""
         raise UakError("the editor has this project open%s, so uak does not start a headless editor beside it (a "
                        "second instance loads the same packages and rewrites the user's Saved/Config on exit)" % who,
-                       EXIT_USAGE, hint="%s, ask the human to save and close the editor, or pass --force to run a "
-                                        "second, isolated editor instance anyway." % what)
+                       EXIT_USAGE, hint="%s, close the editor (`uak editor close`, or ask the human if unsaved), or "
+                                        "pass --force to run a second, isolated editor instance anyway." % what)
 
 
 def _check_assets(ctx, a, p):
@@ -921,27 +922,403 @@ def _check_refs(ctx, a, p):
     return _check_finish(p, a, "refs", dict(doc, reason=reason), code, name)
 
 
-def cmd_editor(ctx, a):
-    p = ctx.project()
-    _require_game(p, "editor")
-    e = ctx.engine()
+_EDITOR_CLOSE_MARKER = "__UAK_EDITOR_CLOSE__:"
+
+_EDITOR_SAFE_CLOSE_PY = """import json, unreal
+
+def _pkg_names(items):
+    out = []
+    for item in (items or []):
+        name = ""
+        for fn in ("get_path_name", "get_name"):
+            if hasattr(item, fn):
+                try:
+                    name = str(getattr(item, fn)())
+                    if name:
+                        break
+                except Exception:
+                    pass
+        out.append(name or str(item))
+    return out
+
+pie = None
+sub_le = None
+if hasattr(unreal, "get_editor_subsystem") and hasattr(unreal, "LevelEditorSubsystem"):
+    try:
+        sub_le = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
+    except Exception:
+        sub_le = None
+if sub_le is not None and hasattr(sub_le, "is_in_play_in_editor"):
+    try:
+        pie = bool(sub_le.is_in_play_in_editor())
+    except Exception:
+        pie = None
+if pie is None and hasattr(unreal, "EditorLevelLibrary") and hasattr(unreal.EditorLevelLibrary, "get_pie_worlds"):
+    try:
+        pie = len(unreal.EditorLevelLibrary.get_pie_worlds(False) or []) > 0
+    except Exception:
+        pie = None
+if pie is None:
+    _ues = None
+    if hasattr(unreal, "get_editor_subsystem") and hasattr(unreal, "UnrealEditorSubsystem"):
+        try:
+            _ues = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem)
+        except Exception:
+            _ues = None
+    for _owner in (_ues, getattr(unreal, "EditorLevelLibrary", None)):
+        if _owner is not None and hasattr(_owner, "get_game_world"):
+            try:
+                pie = _owner.get_game_world() is not None
+                break
+            except Exception:
+                pass
+
+current_map = ""
+world = None
+if hasattr(unreal, "get_editor_subsystem") and hasattr(unreal, "UnrealEditorSubsystem"):
+    try:
+        _ues2 = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem)
+        if _ues2 is not None and hasattr(_ues2, "get_editor_world"):
+            world = _ues2.get_editor_world()
+    except Exception:
+        world = None
+if world is None and hasattr(unreal, "EditorLevelLibrary") and hasattr(unreal.EditorLevelLibrary, "get_editor_world"):
+    try:
+        world = unreal.EditorLevelLibrary.get_editor_world()
+    except Exception:
+        world = None
+if world is not None:
+    try:
+        _pkg = str(world.get_path_name()).split(".", 1)[0]
+        if _pkg.startswith("/") and not _pkg.startswith(("/Temp/", "/Engine/Transient")):
+            current_map = _pkg
+    except Exception:
+        pass
+
+_utils = getattr(unreal, "EditorLoadingAndSavingUtils", None)
+if _utils is None or not hasattr(_utils, "get_dirty_content_packages") or not hasattr(_utils, "get_dirty_map_packages"):
+    _out = {"ok": False, "reason": "dirty_api_missing", "map": current_map}
+else:
+    try:
+        _dirty_content = _pkg_names(_utils.get_dirty_content_packages())
+        _dirty_maps = _pkg_names(_utils.get_dirty_map_packages())
+    except Exception as _exc:
+        _out = {"ok": False, "reason": "dirty_check_error", "error": str(_exc), "map": current_map}
+    else:
+        if pie:
+            _out = {"ok": False, "reason": "pie_running", "pie_running": True,
+                    "dirty_content": _dirty_content, "dirty_maps": _dirty_maps, "map": current_map}
+        elif _dirty_content or _dirty_maps:
+            _out = {"ok": False, "reason": "dirty", "pie_running": False,
+                    "dirty_content": _dirty_content, "dirty_maps": _dirty_maps, "map": current_map}
+        else:
+            _quitted = False
+            _syslib = getattr(unreal, "SystemLibrary", None)
+            try:
+                if _syslib is not None and hasattr(_syslib, "quit_editor"):
+                    _syslib.quit_editor()
+                    _quitted = True
+                elif _syslib is not None and hasattr(_syslib, "execute_console_command") and world is not None:
+                    _syslib.execute_console_command(world, "QUIT_EDITOR")
+                    _quitted = True
+            except Exception as _qexc:
+                _out = {"ok": False, "reason": "quit_error", "error": str(_qexc), "map": current_map}
+            else:
+                _out = {"ok": True, "reason": "clean", "quitted": _quitted, "pie_running": False,
+                        "dirty_content": [], "dirty_maps": [], "map": current_map}
+
+_line = "__UAK_EDITOR_CLOSE__:" + json.dumps(_out)
+print(_line)
+_line
+"""
+
+
+def _parse_editor_close_output(text):
+    """Parse the JSON payload emitted by _EDITOR_SAFE_CLOSE_PY, or None."""
+    if not text:
+        return None
+    for line in reversed(str(text).splitlines()):
+        idx = line.find(_EDITOR_CLOSE_MARKER)
+        if idx >= 0:
+            raw = line[idx + len(_EDITOR_CLOSE_MARKER):].strip()
+            try:
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    return data
+            except ValueError:
+                pass
+    return None
+
+
+def _format_dirty_packages(dirty_maps, dirty_content, limit=12):
+    items = [("map " + m) for m in (dirty_maps or [])] + list(dirty_content or [])
+    if len(items) <= limit:
+        return ", ".join(items)
+    return "%s ... and %d more" % (", ".join(items[:limit]), len(items) - limit)
+
+
+def _win_close_editor_window(pid, project_name=""):
+    """Windows only: post polite WM_CLOSE (same as clicking X) to the main editor window of `pid`.
+    Never force-kills; refuses if the window is already disabled by a modal dialog.
+    Returns (status, hwnd) where status is 'sent', 'dialog_open', 'no_window', 'post_failed', or 'unsupported'."""
+    if not IS_WINDOWS:
+        return "unsupported", None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        enum_cb_t = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+        u32.EnumWindows.argtypes = [enum_cb_t, ctypes.c_void_p]
+        u32.EnumWindows.restype = ctypes.c_int
+        u32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+        u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        u32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+        u32.IsWindowVisible.restype = ctypes.c_int
+        u32.IsWindowEnabled.argtypes = [ctypes.c_void_p]
+        u32.IsWindowEnabled.restype = ctypes.c_int
+        u32.GetWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        u32.GetWindow.restype = ctypes.c_void_p
+        u32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+        u32.GetWindowTextLengthW.restype = ctypes.c_int
+        u32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        u32.GetWindowTextW.restype = ctypes.c_int
+        u32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
+        u32.PostMessageW.restype = ctypes.c_int
+
+        target = int(pid)
+        candidates = []
+
+        def _cb(hwnd, _lparam):
+            wpid = wintypes.DWORD(0)
+            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+            if wpid.value != target:
+                return 1
+            if not u32.IsWindowVisible(hwnd):
+                return 1
+            if u32.GetWindow(hwnd, 4):  # GW_OWNER: skip owned dialogs/popups
+                return 1
+            n = u32.GetWindowTextLengthW(hwnd)
+            title = ""
+            if n > 0:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                u32.GetWindowTextW(hwnd, buf, n + 1)
+                title = buf.value
+            candidates.append((hwnd, title, bool(u32.IsWindowEnabled(hwnd))))
+            return 1
+
+        cb = enum_cb_t(_cb)
+        u32.EnumWindows(cb, 0)
+        if not candidates:
+            return "no_window", None
+        proj_low = (project_name or "").lower()
+
+        def _score(item):
+            _h, title, _en = item
+            low = title.lower()
+            hit = 2 if ("unreal editor" in low or (proj_low and proj_low in low)) else (1 if low else 0)
+            return (hit, len(title))
+
+        hwnd, _title, enabled = max(candidates, key=_score)
+        if not enabled:
+            return "dialog_open", hwnd
+        if not u32.PostMessageW(hwnd, 0x0010, 0, 0):  # WM_CLOSE
+            return "post_failed", hwnd
+        return "sent", hwnd
+    except Exception:
+        return "post_failed", None
+
+
+def _win_hwnd_dialog_blocked(hwnd):
+    """Windows only: True when `hwnd` is still visible yet disabled (e.g. Unreal's Save Content modal dialog)."""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    try:
+        import ctypes
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.IsWindow.argtypes = [ctypes.c_void_p]
+        u32.IsWindow.restype = ctypes.c_int
+        u32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+        u32.IsWindowVisible.restype = ctypes.c_int
+        u32.IsWindowEnabled.argtypes = [ctypes.c_void_p]
+        u32.IsWindowEnabled.restype = ctypes.c_int
+        return bool(u32.IsWindow(hwnd) and u32.IsWindowVisible(hwnd) and not u32.IsWindowEnabled(hwnd))
+    except Exception:
+        return False
+
+
+def _wait_editor_exit(pids, timeout, main_hwnd=None, poll=0.5, dialog_grace=6.0):
+    """Wait until all `pids` exit cleanly (never force-kills). Returns 'closed', 'dialog_open', or 'timeout'."""
+    if not pids:
+        return "closed"
+    deadline = time.time() + max(0.1, float(timeout))
+    dialog_since = None
+    while True:
+        if not any(pid_alive(pid) for pid in pids):
+            time.sleep(min(0.5, float(poll)))
+            return "closed"
+        if main_hwnd is not None:
+            if _win_hwnd_dialog_blocked(main_hwnd):
+                if dialog_since is None:
+                    dialog_since = time.time()
+                elif time.time() - dialog_since >= dialog_grace:
+                    return "dialog_open"
+            else:
+                dialog_since = None
+        if time.time() >= deadline:
+            return "timeout"
+        time.sleep(poll)
+
+
+def _editor_close(ctx, a, p, quiet_if_closed=False):
+    """Close this project's running Unreal Editor only when no unsaved work or PIE is active. Never force-kills."""
+    if getattr(a, "timeout", None) is not None and a.timeout <= 0:
+        raise UakError("--timeout must be a positive number of seconds", EXIT_USAGE)
     st = editor_state(p)
-    if st.running and st.certain and not OUT.dry_run:
-        OUT.info("The editor is already running for this project (pid %s)." % ", ".join(str(x) for x in st.pids))
-        if p.editor_link != "none":
-            OUT.info("Editor MCP: %s" % p.editor_url)
-        if p.editor_link == "native":
-            OUT.info("If it does not answer, this editor's MCP server is not running on that port: ask the human to "
-                     "run `ModelContextProtocol.StartServer %d` in the editor's console, or to check %s (Auto Start "
-                     "Server on, Server Port Number %d) and restart the editor."
-                     % (p.editor_port, mcp_settings_place(project_engine_version(p)), p.editor_port))
-        if a.json:
-            OUT.result({"ok": True, "already_running": True, "pids": list(st.pids),
-                        "editor_link": p.editor_link, "editor_url": p.editor_url, "exit_code": EXIT_OK})
-        return EXIT_OK
+    if not st.running:
+        if not quiet_if_closed:
+            OUT.info("The editor is not running for this project.")
+        return EXIT_OK, {"ok": True, "action": "close", "already_closed": True, "closed": False,
+                         "map": "", "exit_code": EXIT_OK}
+    if OUT.dry_run:
+        OUT.info("[dry-run] Would check for unsaved changes and close the editor cleanly (pid %s)."
+                 % (", ".join(str(x) for x in st.pids) or "?"))
+        return EXIT_OK, {"ok": True, "action": "close", "dry_run": True, "closed": False,
+                         "pids": list(st.pids), "map": "", "exit_code": EXIT_OK}
+    if not st.certain:
+        raise UakError("an editor process is running (pid %s), but uak could not read its command line to confirm "
+                       "it belongs to this project, so it will not close it"
+                       % ", ".join(str(x) for x in st.pids), EXIT_USAGE,
+                       hint="Ask the human to save and close the editor.")
+    if len(st.pids) > 1:
+        raise UakError("more than one editor process is running for this project (pids %s), so uak will not close "
+                       "them automatically" % ", ".join(str(x) for x in st.pids), EXIT_USAGE,
+                       hint="Ask the human to save and close the editors.")
+
+    # 1. If a live editor Python tool is reachable (Bridge or UE 5.9 PythonScriptingTools), atomically check PIE and
+    #    dirty packages on the game thread before closing.
+    py_spec_found = False
+    if p.editor_link in ("bridge", "native"):
+        client = McpClient(p.editor_url, timeout=15, handshake_timeout=5.0)
+        try:
+            spec = resolve_editor_tool(client, "python")
+            if spec is not None:
+                py_spec_found = True
+                res = invoke_editor_tool(client, spec, editor_tool_args(spec, "python", _EDITOR_SAFE_CLOSE_PY),
+                                         timeout=15)
+                text = unwrap_return_value(tool_result_text(res))
+                parsed = _parse_editor_close_output(text)
+                if res.get("isError") or parsed is None:
+                    raise UakError("could not verify unsaved changes in the editor (%s)"
+                                   % (_plain(text, 200) or "no response"), EXIT_USAGE,
+                                   hint="Ask the human to save and close the editor.")
+                reason = parsed.get("reason") or ""
+                if reason == "pie_running":
+                    raise UakError("Play In Editor is active, so uak did not close the editor", EXIT_USAGE,
+                                   hint="Stop Play In Editor (or ask the human to stop PIE, save, and close the editor).")
+                if reason == "dirty":
+                    listed = _format_dirty_packages(parsed.get("dirty_maps"), parsed.get("dirty_content"))
+                    raise UakError("refusing to close the editor because there are unsaved changes: %s" % listed,
+                                   EXIT_USAGE,
+                                   hint="Ask the human to save (or discard) those changes and close the editor.")
+                if reason != "clean":
+                    detail = parsed.get("error") or reason or "unknown"
+                    raise UakError("could not verify unsaved packages in this editor (%s), so uak did not close it"
+                                   % detail, EXIT_USAGE,
+                                   hint="Ask the human to save and close the editor.")
+                saved_map = parsed.get("map") or ""
+                method = "python_quit" if parsed.get("quitted") else ""
+                hwnd = None
+                if not parsed.get("quitted"):
+                    if IS_WINDOWS and st.pids:
+                        wstat, hwnd = _win_close_editor_window(st.pids[0], p.name)
+                        if wstat != "sent":
+                            raise UakError("verified no unsaved changes, but could not send window close (%s)" % wstat,
+                                           EXIT_USAGE, hint="Ask the human to close the editor.")
+                        method = "wm_close"
+                    else:
+                        raise UakError("verified no unsaved changes, but this editor exposed no way to exit cleanly",
+                                       EXIT_USAGE, hint="Ask the human to close the editor.")
+                wait_timeout = a.timeout or 30
+                OUT.info("No unsaved changes detected; waiting for the editor (pid %s) to exit cleanly ..."
+                         % (", ".join(str(x) for x in st.pids) or "?"))
+                outcome = _wait_editor_exit(st.pids, wait_timeout, main_hwnd=hwnd)
+                if outcome != "closed":
+                    raise UakError("the editor did not exit within %ds (it may have an open dialog or background task); "
+                                   "left running" % wait_timeout, EXIT_TIMEOUT,
+                                   hint="Ask the human to close the editor.")
+                OUT.info("Editor closed cleanly.")
+                return EXIT_OK, {"ok": True, "action": "close", "already_closed": False, "closed": True,
+                                 "method": method, "pids": list(st.pids), "map": saved_map, "exit_code": EXIT_OK}
+        except McpTimeout:
+            raise UakError("editor MCP timed out while checking for unsaved changes (a modal dialog or busy editor "
+                           "may be blocking it)", EXIT_USAGE,
+                           hint="Ask the human to finish any open dialog, save, and close the editor.")
+        except McpUnreachable:
+            if py_spec_found:
+                raise UakError("editor MCP disconnected while checking for unsaved changes", EXIT_ENV,
+                               hint="Check the editor state (`uak info`) or ask the human to check the editor.")
+            # MCP server is not listening: fall through to polite Windows WM_CLOSE fallback below
+        except McpError as exc:
+            raise UakError("editor MCP error while checking for unsaved changes: %s" % exc.message, EXIT_USAGE,
+                           hint="Ask the human to save and close the editor.")
+        finally:
+            client.close()
+
+    # 2. No live editor Python tool available (UE 5.8 native MCP, no link, or MCP server not started).
+    #    On Windows, polite WM_CLOSE triggers Unreal's own Save Content prompt and stays open if anything is unsaved.
+    #    On macOS/Linux, SIGTERM can skip the save prompt, so refuse safely instead.
+    if not IS_WINDOWS:
+        raise UakError("cannot verify unsaved changes without a live editor Python tool on this platform, so uak will "
+                       "not close the editor", EXIT_USAGE,
+                       hint="Ask the human to save and close the editor (or use AgentKitBridge / UE 5.9 "
+                            "PythonScriptingTools).")
+    if not st.pids:
+        raise UakError("cannot send a polite window close without a confirmed editor PID", EXIT_USAGE,
+                       hint="Ask the human to save and close the editor.")
+    OUT.info("No live editor Python tool available; sending a polite window close to pid %d (Unreal will prompt and "
+             "stay open if anything is unsaved) ..." % st.pids[0])
+    wstat, hwnd = _win_close_editor_window(st.pids[0], p.name)
+    if wstat == "dialog_open":
+        raise UakError("the editor appears to have a modal dialog open, so uak did not close it", EXIT_USAGE,
+                       hint="Ask the human to finish the dialog, save, and close the editor.")
+    if wstat != "sent":
+        raise UakError("could not find the main Unreal Editor window for pid %d (%s)" % (st.pids[0], wstat),
+                       EXIT_USAGE, hint="Ask the human to save and close the editor.")
+    wait_timeout = a.timeout or 20
+    outcome = _wait_editor_exit(st.pids, wait_timeout, main_hwnd=hwnd)
+    if outcome == "closed":
+        OUT.info("Editor closed cleanly.")
+        return EXIT_OK, {"ok": True, "action": "close", "already_closed": False, "closed": True,
+                         "method": "wm_close", "pids": list(st.pids), "map": "", "exit_code": EXIT_OK}
+    if outcome == "dialog_open":
+        raise UakError("the editor stayed open with a dialog (likely unsaved changes waiting for 'Save Content'); "
+                       "left running", EXIT_USAGE,
+                       hint="Ask the human to save (or discard) their changes and close the editor.")
+    raise UakError("the editor did not close within %ds (it likely has unsaved changes or an open dialog); "
+                   "left running" % wait_timeout, EXIT_USAGE,
+                   hint="Ask the human to save and close the editor.")
+
+
+def _editor_launch(ctx, a, p, map_override=None, action="open", close_info=None):
+    e = ctx.engine()
+    if action == "open":
+        st = editor_state(p)
+        if st.running and st.certain and not OUT.dry_run:
+            OUT.info("The editor is already running for this project (pid %s)." % ", ".join(str(x) for x in st.pids))
+            if p.editor_link != "none":
+                OUT.info("Editor MCP: %s" % p.editor_url)
+            if p.editor_link == "native":
+                OUT.info("If it does not answer, this editor's MCP server is not running on that port: ask the human to "
+                         "run `ModelContextProtocol.StartServer %d` in the editor's console, or to check %s (Auto Start "
+                         "Server on, Server Port Number %d) and restart the editor."
+                         % (p.editor_port, mcp_settings_place(project_engine_version(p)), p.editor_port))
+            if a.json:
+                OUT.result({"ok": True, "already_running": True, "pids": list(st.pids),
+                            "editor_link": p.editor_link, "editor_url": p.editor_url, "exit_code": EXIT_OK})
+            return EXIT_OK
     editor = e.require(e.editor(), "Editor binary")
     cmd = [editor, p.uproject]
-    m = map_arg(p, a.map)
+    m = map_arg(p, map_override if map_override is not None else a.map)
     if m:
         cmd.append(m)
     if p.editor_link == "native" and not a.no_mcp:
@@ -952,10 +1329,34 @@ def cmd_editor(ctx, a):
     if p.editor_link != "none" and not a.no_mcp:
         OUT.info("Editor MCP (%s) will listen on %s once loading finishes." % (p.editor_link, p.editor_url))
     if a.json:
-        OUT.result({"ok": True, "already_running": False, "pid": pid, "dry_run": OUT.dry_run,
-                    "editor_link": p.editor_link, "editor_url": p.editor_url if not a.no_mcp else None,
-                    "command": cmd, "exit_code": EXIT_OK})
+        doc = {"ok": True, "already_running": False, "pid": pid, "dry_run": OUT.dry_run,
+               "editor_link": p.editor_link, "editor_url": p.editor_url if not a.no_mcp else None,
+               "command": cmd, "exit_code": EXIT_OK}
+        if action != "open":
+            doc["action"] = action
+            doc["closed"] = bool((close_info or {}).get("closed"))
+            doc["close_method"] = (close_info or {}).get("method", "")
+            doc["map"] = m or ""
+        OUT.result(doc)
     return EXIT_OK
+
+
+def cmd_editor(ctx, a):
+    p = ctx.project()
+    _require_game(p, "editor")
+    action = getattr(a, "action", None) or "open"
+    if action == "close":
+        code, info = _editor_close(ctx, a, p)
+        if a.json:
+            OUT.result(info)
+        return code
+    if action == "restart":
+        code, close_info = _editor_close(ctx, a, p, quiet_if_closed=True)
+        if code != EXIT_OK:
+            return code
+        target_map = a.map or close_info.get("map") or None
+        return _editor_launch(ctx, a, p, map_override=target_map, action="restart", close_info=close_info)
+    return _editor_launch(ctx, a, p, action="open")
 
 
 def _py_headless(ctx, a, code_text):
@@ -988,8 +1389,8 @@ def _py_headless_run(ctx, a, code_text, log_name="py", echo=None, command="py --
                 "use the native toolsets for editor work, " if p.editor_link == "native" else "")
         raise UakError("the editor has this project open%s, so uak does not start a headless editor beside it (a "
                        "second instance loads the same packages and rewrites the user's Saved/Config on exit)" % who,
-                       EXIT_USAGE, hint="%sask the human to save and close the editor, or pass --force to run a "
-                                        "second, isolated editor instance anyway." % live)
+                       EXIT_USAGE, hint="%sclose the editor (`uak editor close`, or ask the human if unsaved), or "
+                                        "pass --force to run a second, isolated editor instance anyway." % live)
     e = ctx.engine()
     editor_cmd = e.require(e.editor(cmd=True), "Editor (Cmd) binary")
     warn_live_coding_pending(p, "headless Python")
@@ -1102,8 +1503,8 @@ def cmd_py(ctx, a):
         if running and p.editor_link == "none":
             raise UakError("the editor has this project open and there is no editor link, so `uak py` cannot run "
                            "live and must not start a headless editor beside the open one", EXIT_USAGE,
-                           hint="Ask the human to save and close the editor, then run `uak py FILE --headless`; or "
-                                "re-run AgentKit setup to add an editor link.")
+                           hint="Close the editor (`uak editor close`, or ask the human if unsaved), then run "
+                                "`uak py FILE --headless`; or re-run AgentKit setup to add an editor link.")
         if running and p.editor_link == "native":
             # Epic's MCP has a tool for editor Python on UE 5.9 (execute_python) and none this kit knows of on UE
             # 5.8, and a headless run must not share the project with an open editor: refuse instead of guessing
@@ -1112,8 +1513,8 @@ def cmd_py(ctx, a):
                            "(Epic's MCP)", EXIT_USAGE,
                            hint="Pass --live to try the editor's own Python tool (UE 5.9: `execute_python`; UE "
                                 "5.8: none that this kit knows of; uak asks the editor what it has and says so when "
-                                "there is none), or ask the human to save and close the editor, then run "
-                                "`uak py FILE --headless`.")
+                                "there is none), or close the editor (`uak editor close`, or ask the human if "
+                                "unsaved), then run `uak py FILE --headless`.")
         mode = "live" if running else "headless"
         OUT.info("(py: using %s mode)" % mode)
     if mode == "live":
@@ -1499,7 +1900,8 @@ def cmd_graph_selftest(ctx, a):
             raise UakError("the editor has this project open and %s, so the self-test does not pick the open editor "
                            "by itself" % ("the native link (Epic's MCP) may have no tool for editor Python"
                                           if p.editor_link == "native" else "there is no editor link"), EXIT_USAGE,
-                           hint="Ask the human to save and close the editor, then run `uak graph-selftest --headless`."
+                           hint="Close the editor (`uak editor close`, or ask the human if unsaved), then run "
+                                "`uak graph-selftest --headless`."
                            + (" On UE 5.9 `uak graph-selftest --live` can try the editor's own `execute_python` tool."
                               if p.editor_link == "native" else ""))
         else:
@@ -1824,8 +2226,8 @@ def cmd_package(ctx, a):
                 raise UakError("refusing to package while the editor is running for this project%s" % who, EXIT_USAGE,
                                hint="BuildCookRun also builds the editor target, which UBT refuses while the editor's "
                                     "Live Coding is active, and the cook would not see changes Live Coding patched "
-                                    "into the open editor. Save your work, close the editor, then re-run `uak "
-                                    "package`; --force packages anyway.%s" % maybe)
+                                    "into the open editor. Close the editor (`uak editor close`, or ask the human to "
+                                    "save and close it), then re-run `uak package`; --force packages anyway.%s" % maybe)
             OUT.warn("--force: packaging although the editor is running")
     e.require(e.uat_script(), "RunUAT")
     cmd = e.uat_tool() + ["BuildCookRun", "-project=" + p.uproject, "-noP4", "-utf8output", "-unattended",

@@ -203,7 +203,7 @@ def _try_live_coding(ctx, a, st):
                                     "error": "could not determine the Live Coding result"})
                     return EXIT_FAIL
                 OUT.info("Note: Live Coding cannot apply header/reflection changes (new UPROPERTY/UFUNCTION/"
-                         "UCLASS); close the editor and run a full build for those.")
+                         "UCLASS); close the editor (`uak editor close`) and run a full build for those.")
                 if not ok:
                     OUT.error("Live Coding compile failed (see the Live Coding console or `uak logs --errors`)")
                     if getattr(a, "json", False):
@@ -225,8 +225,8 @@ def _try_live_coding(ctx, a, st):
             client.close()
     OUT.error("refusing a full editor build while the editor is running (its DLLs are loaded and Live "
               "Coding owns the build).")
-    OUT.info("Options: press Ctrl+Alt+F11 in the editor for Live Coding; close the editor and re-run "
-             "`uak build`; or pass --force to build anyway.")
+    OUT.info("Options: press Ctrl+Alt+F11 in the editor for Live Coding; close the editor (`uak editor close`, "
+             "which checks for unsaved work first) and re-run `uak build`; or pass --force to build anyway.")
     if getattr(a, "json", False):
         OUT.result({"ok": False, "mode": "live_coding", "exit_code": EXIT_USAGE,
                     "error": "refusing a full editor build while the editor is running"})
@@ -494,16 +494,18 @@ def _cmd_test_run(ctx, a, p):
                        "second instance loads the same packages and rewrites the user's Saved/Config on exit)" % who,
                        EXIT_USAGE,
                        hint="Run the tests in the open editor (Session Frontend > Automation, or the console: "
-                            "Automation RunTests <filter>), ask the human to save and close the editor, or pass "
-                            "--headless to run a second, isolated editor instance anyway.")
+                            "Automation RunTests <filter>), close the editor (`uak editor close`, or ask the human "
+                            "if anything is unsaved), or pass --headless to run a second, isolated editor instance "
+                            "anyway.")
     pending = None if a.force else live_coding_pending(p)
     if pending:
         live = {"bridge": "run the tests in the open editor with the MCP tool ue_run_tests (unreal-mcp), or ",
                 "native": "run the tests in the open editor through the AutomationTest toolset (unreal-mcp), or "}
         raise UakError("Live Coding compiled changes that the module DLLs on disk lack (%s); a headless run loads "
                        "those DLLs, so it would test the old code" % pending, EXIT_USAGE,
-                       hint="To test the current code, %ssave your work, close the editor and run `uak build` (a full "
-                            "build), then `uak test`. --force runs the old binaries anyway."
+                       hint="To test the current code, %sclose the editor (`uak editor close`, or ask the human if "
+                            "unsaved) and run `uak build` (a full build), then `uak test`. --force runs the old "
+                            "binaries anyway."
                             % live.get(p.editor_link, ""))
     filt = (a.filter or "").strip() or ("Project.+%s." % p.name)
     mark_test_started(p, filt, "headless")      # from here on the kept result is this run's, however it ends
@@ -741,8 +743,8 @@ def _test_in_editor(ctx, a, p, st):
 NATIVE_TEST_HINT = ("Run the tests in the open editor through the native MCP link yourself: list_toolsets, then "
                     "call_tool on the AutomationTestToolset (DiscoverTests, then ListTests {nameFilter, tagFilter, "
                     "limit}, then RunTests {testNames} or RunTestsByFilter {filterExpression}, then GetTestResults); "
-                    "or ask the human to save and close the editor; or pass --headless to run a second, isolated "
-                    "editor instance anyway.")
+                    "or close the editor (`uak editor close`, or ask the human if unsaved); or pass --headless to run "
+                    "a second, isolated editor instance anyway.")
 
 
 def _filter_matches(name, filt):

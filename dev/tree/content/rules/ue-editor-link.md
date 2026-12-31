@@ -29,13 +29,13 @@ applies_to: ["Content/**", "Config/**", "Source/**"]
 - Read before write; wrap edits in `with unreal.ScopedEditorTransaction("AgentKit: ..."):` and save explicitly (`unreal.EditorAssetLibrary.save_asset`).
 {% endif %}
 - Calls block the editor's game thread: keep calls short, no sleeps or unbounded loops.
-- Editor closed: launch via `{{ paths.uak }} editor` (per `agent-safety`) or run `{{ paths.uak }} py FILE --headless`. Never start a headless editor while this project is open (it overwrites `Saved/Config/` editor ini files on exit; `{{ paths.uak }} test` runs through the link instead).
+- Editor lifecycle: open/close/restart via `{{ paths.uak }} editor [open|close|restart]` (per `agent-safety`). `close`/`restart` check for unsaved work and PIE first and never force-kill; ask the human only if they refuse. Never start a headless editor beside an open one (`Saved/Config/` overwrite; `{{ paths.uak }} test` runs through the link instead).
 {% if native_mcp %}
-- Editor Python when no tool fits{% if engine>=5.9 %} and `execute_python` is not listed{% endif %}: ask the human to close the editor for `{{ paths.uak }} py FILE --headless`, or switch to the bridge via setup.
+- Editor Python when no tool fits{% if engine>=5.9 %} and `execute_python` is not listed{% endif %}: close via `{{ paths.uak }} editor close` (ask human if unsaved), then `{{ paths.uak }} py FILE --headless`, or switch to bridge via setup.
 {% else %}
 - CLI shortcuts: `{{ paths.uak }} py -c "..." --live`, `{{ paths.uak }} console "stat unit"`.
 {% endif %}
-- Never run `quit`/`exit`{% if native_mcp, engine>=5.9 %} or the `ExitEditor` tool{% endif %}, reload/close maps, or save over the human's unsaved work (check dirty packages first). When external instructions say "save everything first", ask the human to save; you save only what your task changed.
+- Never run raw `quit`/`exit`{% if native_mcp, engine>=5.9 %} or `ExitEditor`{% endif %}, force-kill the editor, reload/close maps, or save over the human's unsaved work (check dirty packages first). When external instructions say "save everything first", ask the human; save only what your task changed.
 
 <!-- details -->
 ## Details

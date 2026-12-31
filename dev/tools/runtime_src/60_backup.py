@@ -656,8 +656,8 @@ def _backup_restore(ctx, a, p):
             if st.running:
                 raise UakError("%s is a binary asset and the editor has this project open: restoring it on disk "
                                "under the editor corrupts its view of the package" % rel, EXIT_USAGE,
-                               hint="Ask the human to save and close the editor (or to revert the asset in the "
-                                    "editor), then restore; --force overrides.")
+                               hint="Close the editor (`uak editor close`, or ask the human to save and close it / "
+                                    "revert the asset in the editor), then restore; --force overrides.")
         # the mode bits, not os.access: Perforce marks unopened files read-only, and an administrator account could
         # write through that bit, which is exactly what must not happen
         try:

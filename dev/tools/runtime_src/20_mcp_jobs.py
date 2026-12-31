@@ -407,8 +407,9 @@ NO_NATIVE_TOOL_HINT = {
                "Python Editor Script Plugin). On UE 5.8 Epic names only ProgrammaticToolset.execute_tool_script, a "
                "script that calls other tools; whether it can do more is not confirmed, so do not count on "
                "`import unreal` there. Do asset, actor and Blueprint work with the toolsets instead (list_toolsets, "
-               "then the describe tool, then call_tool). For work that needs editor Python, ask the human to save "
-               "and close the editor, then run `uak py FILE --headless`; or " + SWITCH_TO_BRIDGE + "."),
+               "then the describe tool, then call_tool). For work that needs editor Python, close the editor with "
+               "`uak editor close` (it refuses if anything is unsaved; if so, ask the human to save and close it), "
+               "then run `uak py FILE --headless`; or " + SWITCH_TO_BRIDGE + "."),
     "console": ("This editor's MCP server offered uak no console-command tool. UE 5.9 lists a Console toolset; on "
                 "UE 5.8 this kit found only EditorAppToolset's SearchCVars, which reads CVar values, and "
                 "LogsToolset's SetVerbosity. Ask the human to type the command in the editor's console, or "

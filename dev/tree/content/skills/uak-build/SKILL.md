@@ -56,7 +56,7 @@ What you compiled (Blueprints, through which route), the result, and the first e
 | Build.cs, Target.cs, .uproject/.uplugin, engine version | Close the editor, full build (add `--clean` if errors look stale) |
 | Editor closed | Full build |
 
-Live Coding patches the running process; reflection and layout changes are not reliably patched{% if ue5 %}, even with re-instancing enabled{% endif %}. When unsure, close the editor (ask the human first if they are using it) and do a full build.
+Live Coding patches the running process; reflection and layout changes are not reliably patched{% if ue5 %}, even with re-instancing enabled{% endif %}. When unsure, close the editor with `{{ paths.uak }} editor close` (checks for unsaved work and PIE first; ask the human only if it refuses), do a full build, then reopen with `{{ paths.uak }} editor` if it was open.
 {% if ue4 %}
 UE4: the editor defaults to Hot Reload, which can leave HOTRELOAD_/REINST_ classes and corrupt Blueprints after reflection changes. Prefer closed-editor builds; Live Coding exists but must be enabled in Editor Preferences.
 {% endif %}

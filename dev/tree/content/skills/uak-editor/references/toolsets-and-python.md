@@ -7,7 +7,7 @@ Companion reference for `{{ paths.agentkit }}rules/ue-editor-link.md` and the `u
 - UE 5.9 is a preview (tool lists below were checked on 5.8): always call `list_toolsets` and `describe_toolsets`/`describe_tools` before calling any tool.
 - 5.9 qualifies toolset names as `<Plugin>.<Class>` (e.g., `EditorToolset.ObjectToolset`, `EditorToolset.EditorAppToolset`) and tags each tool Read, Write, or Execute.
 - `PythonScriptingTools`: `execute_python` runs full editor Python (`print` logs to `LogPython`, returns last expression); `search_symbols`, `get_symbol`, and `grep_stubs` query stubs; call `read_me` once per chat. `{{ paths.uak }} py FILE --live` calls the same tool.
-- `ProgrammaticToolset` `execute_tool_script` runs a script calling other tools (treat as a writer). Never call `ExitEditor`. Use a console toolset if listed, else ask the human.
+- `ProgrammaticToolset` `execute_tool_script` runs a script calling other tools (treat as a writer). Never call raw `ExitEditor` (use `{{ paths.uak }} editor close|restart` so unsaved work is checked first). Use a console toolset if listed, else ask the human.
 - Send MCP calls serially (one at a time) and split calls longer than ~2 minutes to avoid timeouts.
 {% elif native_mcp %}
 - Expected 5.8 toolsets include editor, logs, Live Coding, tests, plus enabled feature toolsets (GAS, Niagara, PCG, StateTree, UMG). Always verify schemas with `describe_toolset`:
@@ -17,7 +17,7 @@ Companion reference for `{{ paths.agentkit }}rules/ue-editor-link.md` and the `u
   - `ActorTools` / `SceneTools`: `add_component`, `get_actor_transform`, `set_actor_transform`; `find_actors`, `add_to_scene_from_class`, `save_actor`.
   - `EditorAppToolset` / `LogsToolset`: `GetSelectedActors`, `GetSelectedAssets`, `SearchCVars`; `GetLogEntries`, `SetVerbosity`.
 - `ProgrammaticToolset` `execute_tool_script` runs a script that calls the other tools, so it can change whatever they can: treat it as a writer and do not count on `import unreal` there (Epic's README and UEFN page conflict).
-- This kit found no editor Python or console tool in stock 5.8; if `list_toolsets` shows `PythonScriptingTools` (`execute_python`), that is real editor Python. Otherwise ask the human for console commands, close the editor for `{{ paths.uak }} py FILE --headless`, or switch to the bridge via `{{ paths.agentkit }}agentkit`.
+- This kit found no editor Python or console tool in stock 5.8; if `list_toolsets` shows `PythonScriptingTools` (`execute_python`), that is real editor Python. Otherwise ask the human for console commands, close via `{{ paths.uak }} editor close` (ask if unsaved) for `{{ paths.uak }} py FILE --headless`, or switch to the bridge via `{{ paths.agentkit }}agentkit`.
 {% else %}
 - Inspection: `ue_status`, `ue_find_assets` (`path`, `class_name`, `name_contains`, `limit`), `ue_asset_info` (`asset_path`), `ue_level_actors` (`class_name`, `name_contains`, `limit`), `ue_selected`.
 - Execution & checks: `ue_run_python` (`mode=eval` for one expression, `exec` for statements), `ue_console`, `ue_live_coding_compile`, `ue_log_tail` (`lines`, `errors_only`), `ue_run_tests` (`filter`).

@@ -1010,9 +1010,13 @@ def build_parser(json_errors=False):
                    help="headless run uses the project's own Saved/ folder instead of an isolated one")
     p.add_argument("--timeout", type=int, default=None, help="seconds")
 
-    p = add("editor", cmd_editor, "launch the editor detached")
+    p = add("editor", cmd_editor, "open, close or restart the editor (close/restart check for unsaved work first)")
+    p.add_argument("action", nargs="?", default="open", choices=("open", "close", "restart"),
+                   help="open (default), close (only when nothing is unsaved), or restart")
     p.add_argument("--map", default=None)
     p.add_argument("--no-mcp", action="store_true", help="do not start the native MCP server")
+    p.add_argument("--timeout", type=int, default=None,
+                   help="seconds to wait for the editor to close cleanly (default 30, or 20 for window close)")
 
     p = add("py", cmd_py, "run Python in the editor (--live via MCP) or headless (-run=pythonscript)")
     p.add_argument("file", nargs="?", default=None)

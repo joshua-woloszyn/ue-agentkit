@@ -22165,6 +22165,297 @@ print(json.dumps({"zones_a": zones_a, "cnt_a": cnt_a, "cnt_b": cnt_b, "steps_a":
         testpaths.skip("test_60 PO-5: live Overlay multi-option UI check needs DISPLAY or Xvfb")
 
 
+def t_editor_close_restart():
+    """Safe uak editor close and uak editor restart: checks PIE + dirty packages via live editor Python when
+    available, falls back to polite Windows WM_CLOSE (never force-kills), refuses on non-Windows without Python
+    or on uncertain/multi PID, preserves open map on restart, updates overlay labels, and stays blocked for
+    read-only roles."""
+    print("\n== safe editor close and restart")
+    uak = load("uak_ed_close", os.path.join(SRC, "content", "runtime", "uak.py"))
+
+    proj, env = new_project("p_ed_close")
+    rc0, _ = setup(proj, env, ["--yes", "--agents", "claude"], engine=E57)
+    check("EC-0 setup succeeds for editor close/restart tests", rc0 == 0, rc0)
+
+    import io
+    import types
+
+    def _run_py_snippet(unreal_mod):
+        """Execute _EDITOR_SAFE_CLOSE_PY with a fake `unreal` module injected, returning (parsed_dict, last_expr)."""
+        orig_unreal = sys.modules.get("unreal")
+        buf = io.StringIO()
+        saved_out = sys.stdout
+        sys.modules["unreal"] = unreal_mod
+        try:
+            sys.stdout = buf
+            scope = {}
+            exec(compile(uak._EDITOR_SAFE_CLOSE_PY, "<safe_close>", "exec"), scope)
+        finally:
+            sys.stdout = saved_out
+            if orig_unreal is None:
+                sys.modules.pop("unreal", None)
+            else:
+                sys.modules["unreal"] = orig_unreal
+        return uak._parse_editor_close_output(buf.getvalue()), scope.get("_line")
+
+    # EC-1: _EDITOR_SAFE_CLOSE_PY against fake unreal module (PIE, dirty, missing API, clean + map, transient map)
+
+    def _make_fake_unreal(pie=False, dirty_content=(), dirty_maps=(), map_path="/Game/Maps/Arena.Arena",
+                          has_dirty_api=True, has_quit=True):
+        mod = types.ModuleType("unreal")
+        calls = {"quit": 0, "console": []}
+
+        class _Pkg(object):
+            def __init__(self, p):
+                self._p = p
+            def get_path_name(self):
+                return self._p
+
+        class _World(object):
+            def get_path_name(self):
+                return map_path
+
+        class _LES(object):
+            def is_in_play_in_editor(self):
+                return pie
+
+        class _UES(object):
+            def get_editor_world(self):
+                return _World()
+
+        mod.LevelEditorSubsystem = _LES
+        mod.UnrealEditorSubsystem = _UES
+        mod.get_editor_subsystem = lambda cls: cls()
+        if has_dirty_api:
+            class _Utils(object):
+                @staticmethod
+                def get_dirty_content_packages():
+                    return [_Pkg(x) for x in dirty_content]
+                @staticmethod
+                def get_dirty_map_packages():
+                    return [_Pkg(x) for x in dirty_maps]
+            mod.EditorLoadingAndSavingUtils = _Utils
+
+        class _SysLib(object):
+            pass
+        if has_quit:
+            _SysLib.quit_editor = staticmethod(lambda: calls.__setitem__("quit", calls["quit"] + 1))
+        else:
+            _SysLib.execute_console_command = staticmethod(lambda w, c: calls["console"].append(c))
+        mod.SystemLibrary = _SysLib
+        return mod, calls
+
+    mod_pie, calls_pie = _make_fake_unreal(pie=True)
+    res_pie, line_pie = _run_py_snippet(mod_pie)
+    mod_dirty, calls_dirty = _make_fake_unreal(dirty_content=["/Game/BP_Hero"], dirty_maps=["/Game/Maps/Main"])
+    res_dirty, _ = _run_py_snippet(mod_dirty)
+    mod_noapi, calls_noapi = _make_fake_unreal(has_dirty_api=False)
+    res_noapi, _ = _run_py_snippet(mod_noapi)
+    mod_clean, calls_clean = _make_fake_unreal(map_path="/Game/Maps/Arena.Arena")
+    res_clean, line_clean = _run_py_snippet(mod_clean)
+    mod_temp, calls_temp = _make_fake_unreal(map_path="/Temp/Untitled_1.Untitled_1", has_quit=False)
+    res_temp, _ = _run_py_snippet(mod_temp)
+
+    check("EC-1 _EDITOR_SAFE_CLOSE_PY refuses PIE, dirty packages/maps, and missing dirty API without quitting; "
+          "quits cleanly only when clean, preserves real map and ignores /Temp/ maps",
+          res_pie and res_pie["reason"] == "pie_running" and calls_pie["quit"] == 0 and
+          uak._parse_editor_close_output(line_pie) == res_pie and
+          res_dirty and res_dirty["reason"] == "dirty" and calls_dirty["quit"] == 0 and
+          res_dirty["dirty_content"] == ["/Game/BP_Hero"] and res_dirty["dirty_maps"] == ["/Game/Maps/Main"] and
+          res_noapi and res_noapi["reason"] == "dirty_api_missing" and calls_noapi["quit"] == 0 and
+          res_clean and res_clean["ok"] is True and res_clean["reason"] == "clean" and
+          res_clean["quitted"] is True and res_clean["map"] == "/Game/Maps/Arena" and calls_clean["quit"] == 1 and
+          uak._parse_editor_close_output(line_clean) == res_clean and
+          res_temp and res_temp["ok"] is True and res_temp["quitted"] is True and
+          res_temp["map"] == "" and calls_temp["console"] == ["QUIT_EDITOR"],
+          (res_pie, res_dirty, res_noapi, res_clean, res_temp, calls_temp))
+
+    # EC-2: Already-closed, dry-run, uncertain PID, multi-PID, invalid --timeout
+    class _Args(object):
+        def __init__(self, action="close", map=None, no_mcp=False, timeout=None, json=False):
+            self.action = action
+            self.map = map
+            self.no_mcp = no_mcp
+            self.timeout = timeout
+            self.json = json
+
+    p_obj = uak.Project(proj)
+    p_obj.config["editor"] = {"link": "bridge", "port": 18999}
+
+    class _FakeCtx(object):
+        def project(self):
+            return p_obj
+        def engine(self):
+            return uak.Engine(E57, "test")
+
+    def _call_editor(args, ed_state, dry_run=False, is_windows=False, mcp_handler=None,
+                     win_close_fn=None, wait_fn=None, launch_calls=None):
+        orig_es = uak.editor_state
+        orig_dry = uak.OUT.dry_run
+        orig_win = uak.IS_WINDOWS
+        orig_win_close = uak._win_close_editor_window
+        orig_wait = uak._wait_editor_exit
+        orig_spawn = uak.spawn_detached
+        orig_resolve = uak.resolve_editor_tool
+        orig_invoke = uak.invoke_editor_tool
+        orig_mcp = uak.McpClient
+        uak.editor_state = lambda _p: ed_state
+        uak.OUT.dry_run = dry_run
+        uak.IS_WINDOWS = is_windows
+        if win_close_fn is not None:
+            uak._win_close_editor_window = win_close_fn
+        if wait_fn is not None:
+            uak._wait_editor_exit = wait_fn
+        if launch_calls is not None:
+            def _fake_spawn(cmd, cwd=None, **_kw):
+                launch_calls.append(list(cmd))
+                return 4242
+            uak.spawn_detached = _fake_spawn
+        if mcp_handler is not None:
+            class _FakeClient(object):
+                def __init__(self, url, **_kw):
+                    self.url = url
+                def close(self):
+                    pass
+            uak.McpClient = _FakeClient
+            uak.resolve_editor_tool = lambda client, kind: mcp_handler("resolve", kind)
+            uak.invoke_editor_tool = lambda client, spec, arguments, timeout=None: mcp_handler("invoke", (spec, arguments))
+        try:
+            rc = uak.cmd_editor(_FakeCtx(), args)
+            return rc, None
+        except uak.UakError as err:
+            return err.code, err
+        finally:
+            uak.editor_state = orig_es
+            uak.OUT.dry_run = orig_dry
+            uak.IS_WINDOWS = orig_win
+            uak._win_close_editor_window = orig_win_close
+            uak._wait_editor_exit = orig_wait
+            uak.spawn_detached = orig_spawn
+            uak.resolve_editor_tool = orig_resolve
+            uak.invoke_editor_tool = orig_invoke
+            uak.McpClient = orig_mcp
+
+    rc_closed, err_closed = _call_editor(_Args("close"), uak.EditorState(False))
+    rc_dry, err_dry = _call_editor(_Args("close"), uak.EditorState(True, [1234], True), dry_run=True)
+    rc_unc, err_unc = _call_editor(_Args("close"), uak.EditorState(True, [1234], False))
+    rc_multi, err_multi = _call_editor(_Args("close"), uak.EditorState(True, [1234, 5678], True))
+    rc_badto, err_badto = _call_editor(_Args("close", timeout=0), uak.EditorState(False))
+
+    check("EC-2 uak editor close handles already-closed, --dry-run, uncertain PID refusal, multi-PID refusal, and bad --timeout",
+          rc_closed == 0 and err_closed is None and
+          rc_dry == 0 and err_dry is None and
+          rc_unc == uak.EXIT_USAGE and "confirm" in err_unc.message and
+          rc_multi == uak.EXIT_USAGE and "more than one" in err_multi.message and
+          rc_badto == uak.EXIT_USAGE and "--timeout" in err_badto.message,
+          (rc_closed, rc_dry, (rc_unc, str(err_unc)), (rc_multi, str(err_multi)), (rc_badto, str(err_badto))))
+
+    # EC-3: Live MCP Python path (dirty refusal, PIE refusal, clean close, restart restores map or honors --map,
+    #       restart when already closed launches cleanly)
+    def _mcp_reply(payload):
+        def _h(op, arg):
+            if op == "resolve":
+                return {"via": "direct", "tool": "ue_run_python", "schema": {"properties": {"code": {}, "mode": {}}}}
+            return {"content": [{"type": "text", "text": uak._EDITOR_CLOSE_MARKER + json.dumps(payload)}]}
+        return _h
+
+    launched_dirty = []
+    rc_d, err_d = _call_editor(
+        _Args("restart"), uak.EditorState(True, [9001], True),
+        mcp_handler=_mcp_reply({"ok": False, "reason": "dirty", "dirty_maps": ["/Game/Maps/Main"],
+                                "dirty_content": ["/Game/BP_Door"], "map": "/Game/Maps/Main"}),
+        launch_calls=launched_dirty)
+    rc_p, err_p = _call_editor(
+        _Args("close"), uak.EditorState(True, [9001], True),
+        mcp_handler=_mcp_reply({"ok": False, "reason": "pie_running", "dirty_maps": [], "dirty_content": []}))
+
+    launched_r1 = []
+    rc_r1, err_r1 = _call_editor(
+        _Args("restart"), uak.EditorState(True, [9001], True),
+        mcp_handler=_mcp_reply({"ok": True, "reason": "clean", "quitted": True, "map": "/Game/Maps/Arena"}),
+        wait_fn=lambda pids, timeout, main_hwnd=None: "closed",
+        launch_calls=launched_r1)
+
+    launched_r2 = []
+    rc_r2, err_r2 = _call_editor(
+        _Args("restart", map="/Game/Maps/Override"), uak.EditorState(True, [9001], True),
+        mcp_handler=_mcp_reply({"ok": True, "reason": "clean", "quitted": True, "map": "/Game/Maps/Arena"}),
+        wait_fn=lambda pids, timeout, main_hwnd=None: "closed",
+        launch_calls=launched_r2)
+
+    launched_r3 = []
+    rc_r3, err_r3 = _call_editor(
+        _Args("restart"), uak.EditorState(False), launch_calls=launched_r3)
+
+    check("EC-3 live Python MCP refuses dirty/PIE without restarting, restarts cleanly preserving map (or honoring --map), "
+          "and launches when already closed",
+          rc_d == uak.EXIT_USAGE and "unsaved changes" in err_d.message and "/Game/Maps/Main" in err_d.message and
+          "/Game/BP_Door" in err_d.message and not launched_dirty and
+          rc_p == uak.EXIT_USAGE and "Play In Editor" in err_p.message and
+          rc_r1 == 0 and err_r1 is None and len(launched_r1) == 1 and "/Game/Maps/Arena" in launched_r1[0] and
+          rc_r2 == 0 and err_r2 is None and len(launched_r2) == 1 and "/Game/Maps/Override" in launched_r2[0] and
+          "/Game/Maps/Arena" not in launched_r2[0] and
+          rc_r3 == 0 and err_r3 is None and len(launched_r3) == 1,
+          ((rc_d, str(err_d), launched_dirty), (rc_p, str(err_p)), (rc_r1, launched_r1), (rc_r2, launched_r2),
+           (rc_r3, launched_r3)))
+
+    # EC-4: Windows WM_CLOSE fallback (UE 5.8 native / no Python tool), dialog detection, timeout, non-Windows refusal,
+    #       and McpTimeout refusing without falling through to WM_CLOSE
+    p_obj.config["editor"]["link"] = "native"
+
+    def _mcp_no_py(op, _arg):
+        return None if op == "resolve" else {}
+
+    def _mcp_timeout(op, _arg):
+        raise uak.McpTimeout("timed out")
+
+    wm_called = []
+    rc_w_ok, err_w_ok = _call_editor(
+        _Args("close"), uak.EditorState(True, [9002], True), is_windows=True, mcp_handler=_mcp_no_py,
+        win_close_fn=lambda pid, name="": ("sent", 777),
+        wait_fn=lambda pids, timeout, main_hwnd=None: "closed")
+    rc_w_pre, err_w_pre = _call_editor(
+        _Args("close"), uak.EditorState(True, [9002], True), is_windows=True, mcp_handler=_mcp_no_py,
+        win_close_fn=lambda pid, name="": ("dialog_open", 777))
+    rc_w_dlg, err_w_dlg = _call_editor(
+        _Args("close"), uak.EditorState(True, [9002], True), is_windows=True, mcp_handler=_mcp_no_py,
+        win_close_fn=lambda pid, name="": ("sent", 777),
+        wait_fn=lambda pids, timeout, main_hwnd=None: "dialog_open")
+    rc_w_to, err_w_to = _call_editor(
+        _Args("close", timeout=5), uak.EditorState(True, [9002], True), is_windows=True, mcp_handler=_mcp_no_py,
+        win_close_fn=lambda pid, name="": ("sent", 777),
+        wait_fn=lambda pids, timeout, main_hwnd=None: "timeout")
+    rc_nix, err_nix = _call_editor(
+        _Args("close"), uak.EditorState(True, [9002], True), is_windows=False, mcp_handler=_mcp_no_py)
+    rc_mto, err_mto = _call_editor(
+        _Args("close"), uak.EditorState(True, [9002], True), is_windows=True, mcp_handler=_mcp_timeout,
+        win_close_fn=lambda pid, name="": (wm_called.append(pid) or ("sent", 777)))
+
+    check("EC-4 Windows WM_CLOSE closes cleanly when clean, refuses on pre/post dialog or timeout without force-kill; "
+          "non-Windows refuses without Python; McpTimeout never falls back to WM_CLOSE",
+          rc_w_ok == 0 and err_w_ok is None and
+          rc_w_pre == uak.EXIT_USAGE and "dialog" in err_w_pre.message and
+          rc_w_dlg == uak.EXIT_USAGE and "Save Content" in err_w_dlg.message and
+          rc_w_to == uak.EXIT_USAGE and "left running" in err_w_to.message and
+          rc_nix == uak.EXIT_USAGE and "cannot verify unsaved changes" in err_nix.message and
+          rc_mto == uak.EXIT_USAGE and "timed out" in err_mto.message and not wm_called,
+          (rc_w_ok, (rc_w_pre, str(err_w_pre)), (rc_w_dlg, str(err_w_dlg)), (rc_w_to, str(err_w_to)),
+           (rc_nix, str(err_nix)), (rc_mto, str(err_mto), wm_called)))
+
+    # EC-5: Overlay activity labels + read-only shell wall stays enforced on uak editor close/restart
+    d_open = uak.describe_shell("AgentKit/tools/uak editor")
+    d_close = uak.describe_shell("AgentKit/tools/uak editor close")
+    d_restart = uak.describe_shell("AgentKit/tools/uak editor restart --map /Game/Maps/Main")
+    ro_close = uak.readonly_shell_verdict("AgentKit/tools/uak editor close")
+    ro_restart = uak.readonly_shell_verdict("AgentKit/tools/uak editor restart")
+    check("EC-5 overlay describes editor open/close/restart distinctly, and read-only roles stay denied on close/restart",
+          d_open[:2] == ("editor", "Starting the Unreal editor") and
+          d_close[:2] == ("editor", "Closing the Unreal editor") and
+          d_restart[:2] == ("editor", "Restarting the Unreal editor") and
+          ro_close[0] == "deny" and ro_restart[0] == "deny",
+          (d_open, d_close, d_restart, ro_close, ro_restart))
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -22208,7 +22499,7 @@ def main():
                t_1046_antigravity_and_ephemeral, t_1047_antigravity_hardening, t_1049_kit_problems,
                t_1050_codex_astra, t_ue5_skills, t_prompt_facts_and_role_refs,
                t_wave2_runtime_and_backup, t_wave3_setup_json_hooks, t_wave4_rules_and_overlay,
-               t_wave5_readonly_editor_mcp, t_plan_options):
+               t_wave5_readonly_editor_mcp, t_plan_options, t_editor_close_restart):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

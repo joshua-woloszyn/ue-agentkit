@@ -10,11 +10,11 @@ applies_to: ["**"]
 - Autonomy: `{{ autonomy }}`. A "yes" covers one action, not a category.
 - Always ask first: VCS submit/push/shelve or reverting others' work; deleting assets, maps, or source; editing engine source; writing outside the workspace (your scratch files go in `{{ paths.agentkit }}.local/scratch/`); adding or exposing credentials/keys.
 {% if autonomy_ask %}
-- Also ask before: edits outside task files; packaging/cooking; renames/moves; mass refactors (>3 files or public API); editing `.uproject`/`.uplugin`/plugins/`Config/*.ini`; launching editor/servers. Propose a plan first for multi-file work.
+- Also ask before: edits outside task files; packaging/cooking; renames/moves; mass refactors (>3 files or public API); editing `.uproject`/`.uplugin`/plugins/`Config/*.ini`; launching/closing editor/servers. Propose a plan first for multi-file work.
 {% elif autonomy_autonomous %}
 - Packaging, mass refactors, and `.uproject`/`.uplugin`/plugin edits need no ask only from a clean VCS state; name each in hand-back/report.
 {% else %}
-- Also ask before: packaging/cooking; mass refactors (>10 files or public API/asset renames); editing `.uproject`/`.uplugin`/plugins. Routine task edits, builds, tests, and editor/server runs need no ask.
+- Also ask before: packaging/cooking; mass refactors (>10 files or public API/asset renames); editing `.uproject`/`.uplugin`/plugins. Routine task edits, builds, tests, and editor/server runs (including `{{ paths.uak }} editor close|restart` when nothing is unsaved) need no ask.
 {% endif %}
 {% if !perforce, !git, !plastic %}
 - Backups (no VCS): snapshot existing files before editing (`{{ paths.uak }} backup <file>`, stored in `{{ paths.agentkit }}.local/backups/`; `--restore --task` asks first). No `.bak` copies; advise adding VCS.

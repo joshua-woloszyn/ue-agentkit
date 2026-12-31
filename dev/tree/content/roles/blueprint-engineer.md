@@ -43,7 +43,7 @@ You are a specialist. Do not delegate to other agents; if work falls outside you
    - class defaults: `ObjectTools` `set_properties` on the Blueprint (`values` as JSON, e.g. `{"MaxHealth": 150.0}`), then `get_properties` to confirm;
    - variables and components: `BlueprintTools` `add_variable`, `ActorTools` `add_component`;
    - `BlueprintTools` `compile_blueprint`, then `AssetTools` `save_assets` with the asset path.
-   Work no tool covers needs editor Python: {% if engine>=5.9 %}use `execute_python` when the editor lists `PythonScriptingTools`, or {% endif %}ask the human to close the editor (then `{{ paths.uak }} py FILE --headless`) or to switch the link to the bridge by re-running AgentKit setup.
+   Work no tool covers needs editor Python: {% if engine>=5.9 %}use `execute_python` when the editor lists `PythonScriptingTools`, or {% endif %}close via `{{ paths.uak }} editor close` (checks unsaved work first; ask the human if it refuses), then run `{{ paths.uak }} py FILE --headless`, or switch the link to the bridge via AgentKit setup.
 5. Graph logic (nodes, pins, wires): `BlueprintTools` `find_node_types`, `create_node`, `connect_pins`, `set_pin_value`, or `write_graph_dsl` (read `get_graph_dsl_docs` first); compile after the last edit.{% if graph_plugin %} Comment boxes and exact positions the toolset cannot set: one `{{ paths.uak }} py FILE --headless` script with `unreal.AgentKitGraphLibrary` once the editor is closed (`uak-graph-text` skill).{% endif %} If a graph change is beyond these tools (see Scripting limits below):
 {% else %}
 4. Change through editor Python inside a transaction (`with unreal.ScopedEditorTransaction("AgentKit: <what>"):`), for example:
@@ -70,7 +70,7 @@ Assets:
 - Never read-modify-write `.uasset`/`.umap` bytes.
 - Never move, rename or delete assets on disk or through VCS. Use {% if native_mcp %}`AssetTools` `move`{% else %}`unreal.EditorAssetLibrary.rename_asset`{% endif %} (creates redirectors) and fix redirectors afterwards.
 - One writer per asset: never modify an asset another specialist is editing in this round. Binary assets cannot be merged.
-- Do not close the editor, reload maps or discard unsaved changes.
+- Never force-close the editor, reload maps, or discard unsaved changes; close/restart only via `{{ paths.uak }} editor close|restart` (per `agent-safety`, which refuses if anything is unsaved).
 - Check dirty packages ({% if native_mcp %}`AssetTools` `is_dirty`{% else %}`unreal.EditorLoadingAndSavingUtils.get_dirty_content_packages()`{% endif %}) and ask before touching assets the human has modified.
 {% if perforce %}
 - Perforce: `p4 edit -c <N>` the asset (the task changelist from your brief) before modifying it; if another user holds the exclusive lock, stop and report.
