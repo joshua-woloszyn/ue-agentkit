@@ -29,13 +29,13 @@ applies_to: ["Content/**", "Config/**", "Source/**"]
 - Read before write; wrap edits in `with unreal.ScopedEditorTransaction("AgentKit: ..."):` and save explicitly (`unreal.EditorAssetLibrary.save_asset`).
 {% endif %}
 - Calls block the editor's game thread: keep calls short, no sleeps or unbounded loops.
-- Editor lifecycle & save: `{{ paths.uak }} editor [open|close|restart] [--save]` and `{{ paths.uak }} save [ASSET...]` (per `agent-safety`). `close`/`restart` check unsaved work and PIE first and never force-kill; `uak save` backs up existing `.uasset`/`.umap` files into `AgentKit/.local/backups/` before saving all dirty packages (no ask needed). Never start a headless editor beside an open one (`Saved/Config/` overwrite; `{{ paths.uak }} test` runs through the link).
+- Editor lifecycle, crashes & popups: `{{ paths.uak }} editor [open|close|restart|cleanup|popups|popup]` and `{{ paths.uak }} save [ASSET...]` (per `agent-safety`). `close`/`restart` check unsaved work and PIE first; `cleanup` terminates only crashed/hung Unreal processes and CrashReportClient (never a healthy editor); `popups` / `popup` inspect and handle blocking Unreal dialogs. `uak save` snapshots dirty `.uasset`/`.umap` files before saving all (no ask needed). Never start a headless editor beside an open one (`Saved/Config/` overwrite; `{{ paths.uak }} test` runs through the link).
 {% if native_mcp %}
 - Editor Python when no tool fits{% if engine>=5.9 %} and `execute_python` is not listed{% endif %}: close via `{{ paths.uak }} editor close` (ask human if unsaved), then `{{ paths.uak }} py FILE --headless`, or switch to bridge via setup.
 {% else %}
 - CLI shortcuts: `{{ paths.uak }} py -c "..." --live`, `{{ paths.uak }} console "stat unit"`.
 {% endif %}
-- Never run raw `quit`/`exit`{% if native_mcp, engine>=5.9 %} or `ExitEditor`{% endif %}, force-kill the editor, reload/close maps, or run raw unbacked-up Save All (`save_dirty_packages` / `save_directory`): use `{{ paths.uak }} save` for Save All (backed up first), or save only what your task changed.
+- Never run raw `quit`/`exit`{% if native_mcp, engine>=5.9 %} or `ExitEditor`{% endif %}, raw `taskkill` on a healthy editor, reload/close maps, or run raw unbacked-up Save All (`save_dirty_packages` / `save_directory`): use `{{ paths.uak }} editor cleanup` for crashed/hung Unreal sessions and `{{ paths.uak }} save` for Save All.
 
 <!-- details -->
 ## Details

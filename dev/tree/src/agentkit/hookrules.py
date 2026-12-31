@@ -601,8 +601,8 @@ SPAWN_AGENT_MODES = (
      "Only the installed AgentKit specialists may run. Creating or spawning extra ad-hoc agents is blocked."),
     ("ask", "At user's request",
      "The hook asks you first before the Director creates or spawns an extra ad-hoc agent (for example an adversarial reviewer)."),
-    ("always", "Always",
-     "The Director may create and spawn extra ad-hoc agents without asking. All project rules and read-only walls still hold."),
+    ("always", "Always (no approval)",
+     "The Director may create and spawn extra in-workspace subagents without asking you first. Isolated branch/worktree clones still ask, and all project rules and read-only walls still hold."),
 )
 SPAWN_AGENT_VALID = tuple(row[0] for row in SPAWN_AGENT_MODES)
 

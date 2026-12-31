@@ -3633,6 +3633,10 @@ class HookPolicy(object):
                     self.on("version-control"):
                 return "ask", ("This command does %s, which always needs the human's yes first (agent-safety)."
                                % READONLY_BIT_RULE[0])
+            popup_destr = next((w for w in (editor_popup_destructive_words(words) for words in commands) if w), "")
+            if popup_destr and self.autonomy != "autonomous":
+                return "ask", ("This command takes a destructive Unreal popup choice (%s): at autonomy level %s this "
+                               "needs the human's yes first (agent-safety)." % (popup_destr, self.autonomy))
             if best[0]:
                 return best
             return "allow", ""
@@ -4335,14 +4339,23 @@ def _session_context(project, session=None, crashes=None, cwd=None):
                      "them seen) and tell the human before anything else." % "; ".join(crash_lines(crashes)))
     delegation = str(cfg_get(project.config, "delegation") or "flexible")
     autonomy = str(cfg_get(project.config, "autonomy") or "balanced")
+    spawn_agents = str(cfg_get(project.config, "spawn_agents") or "ask").strip().lower()
+    if spawn_agents not in ("never", "ask", "always"):
+        spawn_agents = "ask"
+    spawn_note = (
+        "always (in-workspace extra subagents allowed without asking; isolated branch/worktree clones still ask)"
+        if spawn_agents == "always" else
+        ("never (only installed uak-* specialists allowed)" if spawn_agents == "never" else
+         "ask (ask before spawning extra non-roster subagents)"))
     guide, local = root_guide(project)
     if local:
-        lines.append("Delegation: %s. Autonomy: %s. AgentKit's guide for this project is %s (the team's AGENTS.md "
-                     "does not hold it): read it first, and %s before non-trivial work."
-                     % (delegation, autonomy, guide, os.path.join("AgentKit", "custom", "notes.md")))
+        lines.append("Delegation: %s. Autonomy: %s. Spawning extra agents: %s. AgentKit's guide for this project is %s "
+                     "(the team's AGENTS.md does not hold it): read it first, and %s before non-trivial work."
+                     % (delegation, autonomy, spawn_note, guide, os.path.join("AgentKit", "custom", "notes.md")))
     else:
-        lines.append("Delegation: %s. Autonomy: %s. Read AGENTS.md and %s before non-trivial work."
-                     % (delegation, autonomy, os.path.join("AgentKit", "custom", "notes.md")))
+        lines.append("Delegation: %s. Autonomy: %s. Spawning extra agents: %s. Read AGENTS.md and %s before "
+                     "non-trivial work."
+                     % (delegation, autonomy, spawn_note, os.path.join("AgentKit", "custom", "notes.md")))
     rules = effective_rules(project)
     off = [r for r in HOOK_RULE_IDS if not rules["states"].get(r, True)]
     if not off:

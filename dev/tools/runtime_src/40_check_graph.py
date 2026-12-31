@@ -1656,11 +1656,12 @@ def _editor_close(ctx, a, p, quiet_if_closed=False):
         except McpTimeout:
             raise UakError("editor MCP timed out while checking for unsaved changes (a modal dialog or busy editor "
                            "may be blocking it)", EXIT_USAGE,
-                           hint="Ask the human to finish any open dialog, save, and close the editor.")
+                           hint="Inspect open popups with `uak editor popups` (or clean up a crashed/hung editor with "
+                                "`uak editor cleanup`), or ask the human to finish the dialog and save.")
         except McpUnreachable:
             if py_spec_found:
                 raise UakError("editor MCP disconnected while checking for unsaved changes", EXIT_ENV,
-                               hint="Check the editor state (`uak info`) or ask the human to check the editor.")
+                               hint="Check the editor state (`uak info`) or run `uak editor cleanup` if it crashed.")
             # MCP server is not listening: fall through to polite Windows WM_CLOSE fallback below
         except McpError as exc:
             raise UakError("editor MCP error while checking for unsaved changes: %s" % exc.message, EXIT_USAGE,
@@ -1684,10 +1685,11 @@ def _editor_close(ctx, a, p, quiet_if_closed=False):
     wstat, hwnd = _win_close_editor_window(st.pids[0], p.name)
     if wstat == "dialog_open":
         raise UakError("the editor appears to have a modal dialog open, so uak did not close it", EXIT_USAGE,
-                       hint="Ask the human to finish the dialog, save, and close the editor.")
+                       hint="Inspect the dialog with `uak editor popups` and handle it with `uak editor popup` "
+                            "(or ask the human to finish the dialog and save).")
     if wstat != "sent":
         raise UakError("could not find the main Unreal Editor window for pid %d (%s)" % (st.pids[0], wstat),
-                       EXIT_USAGE, hint="Ask the human to save and close the editor.")
+                       EXIT_USAGE, hint="Run `uak editor cleanup` if the editor crashed, or ask the human to close it.")
     wait_timeout = a.timeout or 20
     outcome = _wait_editor_exit(st.pids, wait_timeout, main_hwnd=hwnd)
     if outcome == "closed":
@@ -1700,10 +1702,11 @@ def _editor_close(ctx, a, p, quiet_if_closed=False):
     if outcome == "dialog_open":
         raise UakError("the editor stayed open with a dialog (likely unsaved changes waiting for 'Save Content'); "
                        "left running", EXIT_USAGE,
-                       hint="Ask the human to save (or discard) their changes and close the editor.")
+                       hint="Inspect with `uak editor popups` (use `uak editor popup` to decide, or ask the human to "
+                            "save/discard their changes).")
     raise UakError("the editor did not close within %ds (it likely has unsaved changes or an open dialog); "
                    "left running" % wait_timeout, EXIT_USAGE,
-                   hint="Ask the human to save and close the editor.")
+                   hint="Inspect with `uak editor popups` or run `uak editor cleanup` if the editor is hung/crashed.")
 
 
 def _editor_launch(ctx, a, p, map_override=None, action="open", close_info=None):
@@ -1750,11 +1753,1058 @@ def _editor_launch(ctx, a, p, map_override=None, action="open", close_info=None)
     return EXIT_OK
 
 
+_DESTRUCTIVE_POPUP_BUTTON_RX = _rx(
+    r"\b(?:don['\u2019]?t\s+save|do\s+not\s+save|discard(?:\s+all|\s+changes)?|save\s+none|"
+    r"skip\s+saving|close\s+without\s+saving|lose\s+changes|(?:force\s+)?delete(?:\s+all)?|"
+    r"destroy|overwrite(?:\s+all)?|wipe|erase)\b", re.I)
+_DELETE_DIALOG_RX = _rx(
+    r"\b(?:confirm\s+delete|delete\s+(?:asset|file|package|actor|selected)|force\s+delete|"
+    r"discard\s+changes|are\s+you\s+sure\s+you\s+want\s+to\s+delete|permanently\s+delete|"
+    r"overwrite\s+existing)\b", re.I)
+_SAVE_DIALOG_RX = _rx(
+    r"\b(?:save\s+(?:content|assets?|packages?|levels?|changes)|unsaved\s+(?:content|assets?|packages?|changes))\b",
+    re.I)
+_AFFIRMATIVE_BUTTON_RX = _rx(r"^(?:yes|ok|confirm|continue|proceed|force|yes\s+to\s+all)$", re.I)
+_DIALOG_LOG_HINT_RX = _rx(
+    r"(?:LogDialogs|FMessageDialog|Restore\s+Packages?|Package\s+Recovery|Missing\s+.*Modules|"
+    r"Fatal\s+error|Assertion\s+failed|Ensure\s+condition\s+failed|Save\s+Content|Unhandled\s+Exception)", re.I)
+
+_POPUP_VKEYS = {
+    "enter": 0x0D, "return": 0x0D,
+    "esc": 0x1B, "escape": 0x1B,
+    "space": 0x20,
+    "tab": 0x09,
+    "y": 0x59, "n": 0x4E,
+    "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
+}
+
+
+def _clean_button_label(text):
+    return re.sub(r"\s+", " ", str(text or "").replace("&", "")).strip()
+
+
+def _write_rgb_png(path, width, height, rgb_bytes):
+    """Write a 24-bit RGB PNG using Python stdlib only (struct + zlib)."""
+    import struct
+    import zlib
+
+    def _chunk(ctype, data):
+        body = ctype + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    stride = width * 3
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)
+        off = y * stride
+        rows.extend(rgb_bytes[off:off + stride])
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(bytes(rows), 6)) + _chunk(b"IEND", b"")
+    ensure_dir(os.path.dirname(path))
+    with open(path, "wb") as f:
+        f.write(png)
+
+
+def _win_capture_hwnd_png(hwnd, out_path):
+    """Windows only: capture window `hwnd` to a PNG file via PrintWindow/BitBlt (zero third-party deps)."""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    class _BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", wintypes.DWORD), ("biWidth", ctypes.c_long), ("biHeight", ctypes.c_long),
+            ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+            ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", ctypes.c_long), ("biYPelsPerMeter", ctypes.c_long),
+            ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD),
+        ]
+
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    g32 = ctypes.WinDLL("gdi32", use_last_error=True)
+    u32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.RECT)]
+    u32.GetWindowRect.restype = ctypes.c_int
+    u32.GetDC.argtypes = [ctypes.c_void_p]
+    u32.GetDC.restype = ctypes.c_void_p
+    u32.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    u32.ReleaseDC.restype = ctypes.c_int
+    u32.PrintWindow.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
+    u32.PrintWindow.restype = ctypes.c_int
+    g32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+    g32.CreateCompatibleDC.restype = ctypes.c_void_p
+    g32.CreateCompatibleBitmap.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    g32.CreateCompatibleBitmap.restype = ctypes.c_void_p
+    g32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    g32.SelectObject.restype = ctypes.c_void_p
+    g32.BitBlt.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                           ctypes.c_void_p, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
+    g32.BitBlt.restype = ctypes.c_int
+    g32.GetDIBits.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT, wintypes.UINT,
+                              ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
+    g32.GetDIBits.restype = ctypes.c_int
+    g32.DeleteObject.argtypes = [ctypes.c_void_p]
+    g32.DeleteObject.restype = ctypes.c_int
+    g32.DeleteDC.argtypes = [ctypes.c_void_p]
+    g32.DeleteDC.restype = ctypes.c_int
+
+    rect = wintypes.RECT()
+    if not u32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return False
+    w, h = int(rect.right - rect.left), int(rect.bottom - rect.top)
+    if w < 1 or h < 1 or w > 8192 or h > 8192:
+        return False
+    screen_dc = u32.GetDC(None)
+    if not screen_dc:
+        return False
+    mem_dc = None
+    hbm = None
+    old_bm = None
+    try:
+        mem_dc = g32.CreateCompatibleDC(screen_dc)
+        if not mem_dc:
+            return False
+        hbm = g32.CreateCompatibleBitmap(screen_dc, w, h)
+        if not hbm:
+            return False
+        old_bm = g32.SelectObject(mem_dc, hbm)
+        ok = bool(u32.PrintWindow(hwnd, mem_dc, 2))  # PW_RENDERFULLCONTENT for DWM/Slate
+        bmi = _BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bmi.biWidth = w
+        bmi.biHeight = -h  # top-down DIB
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = 0  # BI_RGB
+        buf = (ctypes.c_ubyte * (w * h * 4))()
+        got = g32.GetDIBits(mem_dc, hbm, 0, h, buf, ctypes.byref(bmi), 0) if ok else 0
+        raw = bytes(buf) if got else b""
+        if not got or not any(raw):
+            ok = bool(u32.PrintWindow(hwnd, mem_dc, 0))
+            got = g32.GetDIBits(mem_dc, hbm, 0, h, buf, ctypes.byref(bmi), 0) if ok else 0
+            raw = bytes(buf) if got else b""
+        if not got or not any(raw):
+            if g32.BitBlt(mem_dc, 0, 0, w, h, screen_dc, rect.left, rect.top, 0x00CC0020):  # SRCCOPY
+                got = g32.GetDIBits(mem_dc, hbm, 0, h, buf, ctypes.byref(bmi), 0)
+                raw = bytes(buf) if got else b""
+        if not got or len(raw) != w * h * 4:
+            return False
+        rgb = bytearray(w * h * 3)
+        rgb[0::3] = raw[2::4]
+        rgb[1::3] = raw[1::4]
+        rgb[2::3] = raw[0::4]
+        _write_rgb_png(out_path, w, h, bytes(rgb))
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        if old_bm and mem_dc:
+            g32.SelectObject(mem_dc, old_bm)
+        if hbm:
+            g32.DeleteObject(hbm)
+        if mem_dc:
+            g32.DeleteDC(mem_dc)
+        u32.ReleaseDC(None, screen_dc)
+
+
+def _win_uia_inspect(hwnd):
+    """Best-effort UI Automation inspection of a Slate/Unreal window on Windows. Returns (texts, buttons)."""
+    if not IS_WINDOWS or not hwnd:
+        return [], []
+    script = (
+        "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes; "
+        "$el = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]%d); "
+        "if (-not $el) { exit 0 }; "
+        "$all = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, "
+        "[System.Windows.Automation.Condition]::TrueCondition); "
+        "$texts = @(); $btns = @(); "
+        "foreach ($c in $all) { "
+        "  $ct = $c.Current.ControlType; $nm = [string]$c.Current.Name; "
+        "  if (-not $nm) { continue }; "
+        "  if ($ct -eq [System.Windows.Automation.ControlType]::Button -and $c.Current.IsEnabled) { $btns += $nm } "
+        "  elseif ($ct -eq [System.Windows.Automation.ControlType]::Text) { $texts += $nm } "
+        "}; "
+        "@{texts=($texts | Select-Object -First 20); buttons=($btns | Select-Object -First 20)} | ConvertTo-Json -Compress"
+        % int(hwnd)
+    )
+    rc, out = capture(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], timeout=4)
+    if rc != 0 or not out.strip():
+        return [], []
+    try:
+        doc = json.loads(out.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return [], []
+    if not isinstance(doc, dict):
+        return [], []
+    texts = doc.get("texts") or []
+    btns = doc.get("buttons") or []
+    if isinstance(texts, str):
+        texts = [texts]
+    if isinstance(btns, str):
+        btns = [btns]
+    out_texts = [str(x).strip() for x in texts if str(x).strip()]
+    out_btns = [{"label": str(b).strip(), "clean_label": _clean_button_label(b), "source": "uia"}
+                for b in btns if str(b).strip()]
+    return out_texts, out_btns
+
+
+def _win_uia_invoke(hwnd, button_label):
+    """Best-effort UI Automation InvokePattern click on a named button inside `hwnd`."""
+    if not IS_WINDOWS or not hwnd or not button_label:
+        return False
+    esc = str(button_label).replace("'", "''")
+    script = (
+        "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes; "
+        "$el = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]%d); "
+        "if (-not $el) { exit 2 }; "
+        "$cond = New-Object System.Windows.Automation.PropertyCondition("
+        "[System.Windows.Automation.AutomationElement]::ControlTypeProperty, "
+        "[System.Windows.Automation.ControlType]::Button); "
+        "$all = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond); "
+        "$want = '%s'.ToLowerInvariant(); "
+        "foreach ($c in $all) { "
+        "  $nm = ([string]$c.Current.Name).Replace('&','').Trim().ToLowerInvariant(); "
+        "  if ($nm -eq $want -and $c.Current.IsEnabled) { "
+        "    $pat = $c.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern); "
+        "    $pat.Invoke(); Write-Output 'INVOKED'; exit 0 "
+        "  } "
+        "}; exit 1" % (int(hwnd), esc)
+    )
+    rc, out = capture(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], timeout=6)
+    return rc == 0 and "INVOKED" in out
+
+
+def _win_list_project_windows(procs, project_name=""):
+    """Windows only: inspect visible top-level windows & popups for `procs`.
+    Returns {"popups": [...], "main_windows": {pid: {...}}}."""
+    if not IS_WINDOWS or not procs:
+        return {"popups": [], "main_windows": {}}
+    import ctypes
+    from ctypes import wintypes
+
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    enum_cb_t = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+    u32.EnumWindows.argtypes = [enum_cb_t, ctypes.c_void_p]
+    u32.EnumWindows.restype = ctypes.c_int
+    u32.EnumChildWindows.argtypes = [ctypes.c_void_p, enum_cb_t, ctypes.c_void_p]
+    u32.EnumChildWindows.restype = ctypes.c_int
+    u32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+    u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    u32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    u32.IsWindowVisible.restype = ctypes.c_int
+    u32.IsWindowEnabled.argtypes = [ctypes.c_void_p]
+    u32.IsWindowEnabled.restype = ctypes.c_int
+    u32.IsHungAppWindow.argtypes = [ctypes.c_void_p]
+    u32.IsHungAppWindow.restype = ctypes.c_int
+    u32.GetWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    u32.GetWindow.restype = ctypes.c_void_p
+    u32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+    u32.GetWindowTextLengthW.restype = ctypes.c_int
+    u32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    u32.GetWindowTextW.restype = ctypes.c_int
+    u32.GetClassNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    u32.GetClassNameW.restype = ctypes.c_int
+    u32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.RECT)]
+    u32.GetWindowRect.restype = ctypes.c_int
+    u32.GetDlgCtrlID.argtypes = [ctypes.c_void_p]
+    u32.GetDlgCtrlID.restype = ctypes.c_int
+    u32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    u32.GetWindowLongW.restype = ctypes.c_long
+
+    def _wtext(h):
+        n = u32.GetWindowTextLengthW(h)
+        if n <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(min(n + 1, 4096))
+        u32.GetWindowTextW(h, buf, len(buf))
+        return buf.value
+
+    def _wclass(h):
+        buf = ctypes.create_unicode_buffer(256)
+        n = u32.GetClassNameW(h, buf, 256)
+        return buf.value[:n] if n > 0 else ""
+
+    def _child_info(hwnd):
+        texts, btns = [], []
+
+        def _ccb(ch, _lp):
+            if not u32.IsWindowVisible(ch):
+                return 1
+            cls = _wclass(ch).lower()
+            txt = _wtext(ch).strip()
+            if not txt:
+                return 1
+            if cls == "button":
+                if not u32.IsWindowEnabled(ch):
+                    return 1
+                btype = u32.GetWindowLongW(ch, -16) & 0x0F  # BS_TYPEMASK
+                if btype in (0x00, 0x01, 0x0C, 0x0D, 0x0E, 0x0F):  # push / commandlink / split buttons
+                    btns.append({"label": txt, "clean_label": _clean_button_label(txt),
+                                 "ctrl_hwnd": int(ch), "ctrl_id": int(u32.GetDlgCtrlID(ch)), "source": "win32"})
+            elif cls in ("static", "edit", "syslink") or "richedit" in cls:
+                if txt not in texts:
+                    texts.append(txt)
+            return 1
+
+        ccb = enum_cb_t(_ccb)
+        u32.EnumChildWindows(hwnd, ccb, 0)
+        return texts, btns
+
+    proc_by_pid = {int(pr["pid"]): pr for pr in procs}
+    raw_wins = []
+
+    def _cb(hwnd, _lp):
+        wpid = wintypes.DWORD(0)
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+        pid = int(wpid.value)
+        if pid not in proc_by_pid:
+            return 1
+        if not u32.IsWindowVisible(hwnd):
+            return 1
+        rc = wintypes.RECT()
+        rect = [0, 0, 0, 0]
+        if u32.GetWindowRect(hwnd, ctypes.byref(rc)):
+            rect = [int(rc.left), int(rc.top), int(rc.right), int(rc.bottom)]
+        w, h = rect[2] - rect[0], rect[3] - rect[1]
+        cls = _wclass(hwnd)
+        pr = proc_by_pid[pid]
+        if (w < 40 or h < 24) and cls != "#32770" and pr["role"] not in ("crash_reporter", "werfault"):
+            return 1
+        owner = u32.GetWindow(hwnd, 4)  # GW_OWNER
+        raw_wins.append({
+            "hwnd": int(hwnd),
+            "pid": pid,
+            "process": pr["name"],
+            "role": pr["role"],
+            "class_name": cls,
+            "title": _wtext(hwnd).strip(),
+            "owner_hwnd": int(owner) if owner else 0,
+            "enabled": bool(u32.IsWindowEnabled(hwnd)),
+            "hung": bool(u32.IsHungAppWindow(hwnd)),
+            "rect": rect,
+        })
+        return 1
+
+    cb = enum_cb_t(_cb)
+    u32.EnumWindows(cb, 0)
+
+    proj_low = (project_name or "").lower()
+    main_windows = {}
+    by_pid = {}
+    for w in raw_wins:
+        by_pid.setdefault(w["pid"], []).append(w)
+
+    for pid, wins in by_pid.items():
+        pr = proc_by_pid[pid]
+        if pr["role"] != "editor":
+            continue
+        top = [w for w in wins if not w["owner_hwnd"] and w["class_name"] != "#32770"]
+        if not top:
+            continue
+
+        def _score(w):
+            low = w["title"].lower()
+            area = max(0, w["rect"][2] - w["rect"][0]) * max(0, w["rect"][3] - w["rect"][1])
+            hit = 2 if ("unreal editor" in low or (proj_low and proj_low in low)) else (1 if low else 0)
+            return (hit, area, len(w["title"]))
+
+        main_windows[pid] = max(top, key=_score)
+
+    popups = []
+    popups_by_pid = {}
+    for w in raw_wins:
+        pid = w["pid"]
+        main = main_windows.get(pid)
+        is_main = main is not None and main["hwnd"] == w["hwnd"]
+        if w["role"] in ("crash_reporter", "werfault") or "crash reporter" in w["title"].lower():
+            kind = "crash_reporter"
+        elif w["class_name"] == "#32770":
+            kind = "win32_dialog"
+        elif is_main:
+            if w["hung"]:
+                kind = "hung_editor"
+            else:
+                continue
+        else:
+            kind = "slate_popup"
+        texts, btns = _child_info(w["hwnd"])
+        if not btns and w["class_name"] != "#32770" and kind in ("slate_popup", "crash_reporter"):
+            utexts, ubtns = _win_uia_inspect(w["hwnd"])
+            for t in utexts:
+                if t not in texts:
+                    texts.append(t)
+            btns.extend(ubtns)
+        item = dict(w, kind=kind, text=texts, buttons=btns)
+        popups.append(item)
+        popups_by_pid.setdefault(pid, []).append(item)
+
+    for pid, main in main_windows.items():
+        if not main["enabled"] and not main["hung"] and not popups_by_pid.get(pid):
+            popups.append(dict(main, kind="modal_blocked", text=[], buttons=[]))
+
+    return {"popups": popups, "main_windows": main_windows}
+
+
+def _inspect_project_windows(procs, project_name=""):
+    """Inspect visible project Unreal windows/popups (Windows Win32; graceful fallback on POSIX)."""
+    if IS_WINDOWS:
+        return _win_list_project_windows(procs, project_name=project_name)
+    popups = []
+    for pr in procs:
+        if pr["role"] in ("crash_reporter", "werfault"):
+            popups.append({
+                "hwnd": 0, "pid": pr["pid"], "process": pr["name"], "role": pr["role"],
+                "class_name": "", "title": pr["name"], "owner_hwnd": 0,
+                "enabled": True, "hung": False, "rect": [0, 0, 0, 0],
+                "kind": "crash_reporter", "text": [], "buttons": [],
+            })
+    return {"popups": popups, "main_windows": {}}
+
+
+def _recent_dialog_log_hints(project, limit=8):
+    """Recent dialog / crash lines from the project's newest editor log (helpful context for Slate popups)."""
+    try:
+        path = _pick_log(project, None)
+        if not path or not os.path.isfile(path):
+            return []
+        lines = _tail_text_lines(path, 32768)[-120:]
+    except Exception:  # noqa: BLE001
+        return []
+    out = []
+    for raw in lines:
+        s = raw.strip()
+        if s and _DIALOG_LOG_HINT_RX.search(s):
+            out.append(s[:220])
+    return out[-limit:]
+
+
+def _popup_action_destructive(popup, action, value=""):
+    """(is_destructive, reason) for taking `action` with `value` on `popup`.
+    Polite --close and --key esc/tab are always safe. Clicking Don't Save/Discard/Delete, confirming a
+    Delete/Discard dialog, or sending blind --key/--click-at to a Save/Delete dialog counts as destructive."""
+    if action == "close":
+        return False, ""
+    val = str(value or "").strip()
+    title = str(popup.get("title") or "")
+    blob = " ".join([title] + [str(t) for t in (popup.get("text") or [])])
+    if action == "click":
+        if _DESTRUCTIVE_POPUP_BUTTON_RX.search(val):
+            return True, "button '%s'" % val
+        if _DELETE_DIALOG_RX.search(blob) and _AFFIRMATIVE_BUTTON_RX.match(val):
+            return True, "button '%s' on '%s'" % (val, title or "delete dialog")
+        return False, ""
+    if action == "key":
+        if val.lower() in ("esc", "escape", "tab"):
+            return False, ""
+        if _DELETE_DIALOG_RX.search(blob) or _SAVE_DIALOG_RX.search(blob):
+            return True, "key '%s' on '%s'" % (val, title or "save/delete dialog")
+        return False, ""
+    if action == "click_at":
+        if _DELETE_DIALOG_RX.search(blob) or _SAVE_DIALOG_RX.search(blob):
+            return True, "click-at %s on '%s'" % (val, title or "save/delete dialog")
+        return False, ""
+    return False, ""
+
+
+def _win_verify_hwnd_in_pids(hwnd, valid_pids):
+    """Windows only: verify `hwnd` is still a live visible window owned by one of `valid_pids`."""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    import ctypes
+    from ctypes import wintypes
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    u32.IsWindow.argtypes = [ctypes.c_void_p]
+    u32.IsWindow.restype = ctypes.c_int
+    u32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+    u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    if not u32.IsWindow(hwnd):
+        return False
+    wpid = wintypes.DWORD(0)
+    u32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+    return int(wpid.value) in valid_pids
+
+
+def _win_hwnd_alive(hwnd):
+    if not IS_WINDOWS or not hwnd:
+        return False
+    import ctypes
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    u32.IsWindow.argtypes = [ctypes.c_void_p]
+    u32.IsWindow.restype = ctypes.c_int
+    u32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    u32.IsWindowVisible.restype = ctypes.c_int
+    return bool(u32.IsWindow(hwnd) and u32.IsWindowVisible(hwnd))
+
+
+def _win_focus_hwnd(hwnd):
+    import ctypes
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    u32.IsIconic.argtypes = [ctypes.c_void_p]
+    u32.IsIconic.restype = ctypes.c_int
+    u32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    u32.ShowWindow.restype = ctypes.c_int
+    u32.BringWindowToTop.argtypes = [ctypes.c_void_p]
+    u32.BringWindowToTop.restype = ctypes.c_int
+    u32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+    u32.SetForegroundWindow.restype = ctypes.c_int
+    if u32.IsIconic(hwnd):
+        u32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    u32.BringWindowToTop(hwnd)
+    u32.SetForegroundWindow(hwnd)
+    time.sleep(0.08)
+
+
+def _win_popup_perform(hwnd, action, value, button_info=None, valid_pids=()):
+    """Windows only: perform one verified action ('close'|'click'|'key'|'click_at') on `hwnd`.
+    Returns (ok, method, closed, detail)."""
+    if not IS_WINDOWS:
+        return False, "unsupported", False, "Win32 popup control is only available on Windows"
+    if not _win_verify_hwnd_in_pids(hwnd, set(valid_pids)):
+        return False, "stale_hwnd", False, "popup window %s is no longer an open Unreal window for this project" % hwnd
+    import ctypes
+    from ctypes import wintypes
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    u32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
+    u32.PostMessageW.restype = ctypes.c_int
+    u32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.RECT)]
+    u32.GetWindowRect.restype = ctypes.c_int
+    u32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+    u32.SetCursorPos.restype = ctypes.c_int
+    u32.keybd_event.argtypes = [ctypes.c_ubyte, ctypes.c_ubyte, wintypes.DWORD, ctypes.c_void_p]
+    u32.mouse_event.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+
+    method = action
+    if action == "close":
+        if not u32.PostMessageW(hwnd, 0x0010, 0, 0):  # WM_CLOSE
+            return False, "wm_close", False, "PostMessageW(WM_CLOSE) failed"
+        method = "wm_close"
+    elif action == "click":
+        if button_info and button_info.get("source") == "win32" and button_info.get("ctrl_hwnd"):
+            ch = int(button_info["ctrl_hwnd"])
+            cid = int(button_info.get("ctrl_id") or 0)
+            u32.PostMessageW(ch, 0x00F5, 0, 0)  # BM_CLICK
+            time.sleep(0.15)
+            if _win_hwnd_alive(hwnd) and cid > 0:
+                u32.PostMessageW(hwnd, 0x0111, cid & 0xFFFF, ch)  # WM_COMMAND / BN_CLICKED
+            method = "win32_bm_click"
+        elif button_info and button_info.get("source") == "uia":
+            if not _win_uia_invoke(hwnd, button_info["clean_label"]):
+                return False, "uia_invoke", False, "UI Automation invoke failed for button '%s'" % button_info["clean_label"]
+            method = "uia_invoke"
+        else:
+            return False, "no_button", False, "button control is not directly clickable"
+    elif action == "key":
+        vk = _POPUP_VKEYS.get(str(value or "").lower())
+        if not vk:
+            return False, "bad_key", False, "unsupported key '%s'" % value
+        _win_focus_hwnd(hwnd)
+        if not _win_verify_hwnd_in_pids(hwnd, set(valid_pids)):
+            return False, "stale_hwnd", False, "popup closed before key was sent"
+        u32.keybd_event(vk, 0, 0, 0)
+        time.sleep(0.03)
+        u32.keybd_event(vk, 0, 0x0002, 0)  # KEYEVENTF_KEYUP
+        method = "win32_key"
+    elif action == "click_at":
+        x, y = value
+        rc = wintypes.RECT()
+        if not u32.GetWindowRect(hwnd, ctypes.byref(rc)):
+            return False, "click_at", False, "could not read popup window bounds"
+        w, h = int(rc.right - rc.left), int(rc.bottom - rc.top)
+        if x < 0 or y < 0 or x >= w or y >= h:
+            return False, "click_at", False, "coordinates (%d,%d) are outside popup size %dx%d" % (x, y, w, h)
+        _win_focus_hwnd(hwnd)
+        if not _win_verify_hwnd_in_pids(hwnd, set(valid_pids)):
+            return False, "stale_hwnd", False, "popup closed before click was sent"
+        u32.SetCursorPos(int(rc.left) + x, int(rc.top) + y)
+        time.sleep(0.04)
+        u32.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
+        time.sleep(0.03)
+        u32.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
+        method = "win32_click_at"
+    else:
+        return False, "unknown", False, "unknown popup action '%s'" % action
+
+    time.sleep(0.4)
+    closed = not _win_hwnd_alive(hwnd)
+    return True, method, closed, ""
+
+
+def _terminate_pid(pid, polite_hwnd=None, grace=3.0):
+    """Terminate a crashed/hung Unreal or CrashReportClient PID (never kills our own PID or parent)."""
+    pid = int(pid)
+    if pid <= 0 or pid in (os.getpid(), os.getppid()):
+        return False, "refused_self"
+    if not pid_alive(pid):
+        return True, "already_exited"
+    if IS_WINDOWS and polite_hwnd:
+        try:
+            import ctypes
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            u32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
+            u32.PostMessageW.restype = ctypes.c_int
+            u32.PostMessageW(int(polite_hwnd), 0x0010, 0, 0)  # WM_CLOSE
+            deadline = time.time() + max(0.2, float(grace))
+            while time.time() < deadline:
+                if not pid_alive(pid):
+                    return True, "wm_close"
+                time.sleep(0.15)
+        except Exception:  # noqa: BLE001
+            pass
+    if IS_WINDOWS:
+        subprocess.call(["taskkill", "/PID", str(pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.3)
+        return (not pid_alive(pid)), "taskkill"
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return (not pid_alive(pid)), "sigterm"
+    deadline = time.time() + max(0.2, float(grace))
+    while time.time() < deadline:
+        if not pid_alive(pid):
+            return True, "sigterm"
+        time.sleep(0.15)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    time.sleep(0.2)
+    return (not pid_alive(pid)), "sigkill"
+
+
+def _prune_old_popup_shots(project, max_age=86400.0, keep=20):
+    folder = os.path.join(project.local_dir, "popups")
+    if not os.path.isdir(folder):
+        return 0
+    now = time.time()
+    files = []
+    for name in os.listdir(folder):
+        if not name.lower().endswith(".png"):
+            continue
+        full = os.path.join(folder, name)
+        try:
+            st = os.stat(full)
+            files.append((st.st_mtime, full))
+        except OSError:
+            pass
+    files.sort(reverse=True)
+    removed = 0
+    for idx, (mtime, full) in enumerate(files):
+        if idx >= keep or (now - mtime) > max_age:
+            try:
+                os.remove(full)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def _editor_popups(ctx, a, p):
+    """Read-only inspection of open Unreal popups, dialogs, crash reporters, and hung windows for `p`."""
+    procs = list_project_unreal_processes(p)
+    win_info = _inspect_project_windows(procs, p.name)
+    popups = list(win_info.get("popups") or [])
+    want_shot = bool(getattr(a, "screenshot", False))
+    if want_shot and not OUT.dry_run and IS_WINDOWS:
+        _prune_old_popup_shots(p)
+        shots_dir = os.path.join(p.local_dir, "popups")
+        for pop in popups:
+            if pop.get("hwnd"):
+                out_png = os.path.join(shots_dir, "popup_%d.png" % int(pop["hwnd"]))
+                if _win_capture_hwnd_png(pop["hwnd"], out_png):
+                    pop["screenshot"] = os.path.relpath(out_png, p.dir).replace(os.sep, "/")
+    log_hints = _recent_dialog_log_hints(p) if popups else []
+    autonomy = str(cfg_get(p.config, "autonomy") or "balanced").lower()
+    out_popups = []
+    for pop in popups:
+        btns = [b["clean_label"] for b in (pop.get("buttons") or []) if b.get("clean_label")]
+        entry = {
+            "hwnd": pop.get("hwnd", 0),
+            "pid": pop.get("pid", 0),
+            "process": pop.get("process", ""),
+            "role": pop.get("role", ""),
+            "kind": pop.get("kind", ""),
+            "title": pop.get("title", ""),
+            "class_name": pop.get("class_name", ""),
+            "hung": bool(pop.get("hung")),
+            "rect": pop.get("rect", [0, 0, 0, 0]),
+            "text": pop.get("text", []),
+            "buttons": btns,
+        }
+        if pop.get("screenshot"):
+            entry["screenshot"] = pop["screenshot"]
+        out_popups.append(entry)
+    doc = {
+        "ok": True,
+        "action": "popups",
+        "platform": sys.platform,
+        "autonomy": autonomy,
+        "processes": [{"pid": pr["pid"], "name": pr["name"], "role": pr["role"]} for pr in procs],
+        "popups": out_popups,
+        "log_hints": log_hints,
+        "exit_code": EXIT_OK,
+    }
+    if a.json:
+        OUT.result(doc)
+        return EXIT_OK
+    if not out_popups:
+        if procs:
+            OUT.info("No open Unreal popups or crash dialogs found (%d project Unreal process(es) running)." % len(procs))
+        else:
+            OUT.info("No Unreal processes or popups running for %s." % p.name)
+        return EXIT_OK
+    OUT.text("Open Unreal popups for %s (%d):" % (p.name, len(out_popups)))
+    for pop in out_popups:
+        flags = []
+        if pop["hung"]:
+            flags.append("HUNG")
+        if pop["kind"]:
+            flags.append(pop["kind"])
+        OUT.text("  - hwnd=%d  pid=%d (%s)  [%s]  %r"
+                 % (pop["hwnd"], pop["pid"], pop["process"], ", ".join(flags), pop["title"] or "(untitled)"))
+        for line in (pop["text"] or [])[:6]:
+            OUT.text("      text: %s" % line[:180])
+        if pop["buttons"]:
+            OUT.text("      buttons: %s" % ", ".join("[%s]" % b for b in pop["buttons"]))
+        elif pop["kind"] in ("slate_popup", "crash_reporter", "modal_blocked"):
+            OUT.text("      buttons: (Slate UI; run `uak editor popups --screenshot` to view, then `uak editor popup --key/--click-at/--close`)")
+        if pop.get("screenshot"):
+            OUT.text("      screenshot: %s" % pop["screenshot"])
+    if log_hints:
+        OUT.text("\nRecent dialog/crash lines in editor log:")
+        for line in log_hints[-5:]:
+            OUT.text("  %s" % line)
+    return EXIT_OK
+
+
+def _match_popup_button(popup, wanted):
+    want = _clean_button_label(wanted).lower()
+    if not want:
+        return None, "button label is empty"
+    btns = popup.get("buttons") or []
+    exact = [b for b in btns if b.get("clean_label", "").lower() == want]
+    if len(exact) == 1:
+        return exact[0], ""
+    if len(exact) > 1:
+        return exact[0], ""
+    sub = [b for b in btns if want in b.get("clean_label", "").lower()]
+    if len(sub) == 1:
+        return sub[0], ""
+    if len(sub) > 1:
+        return None, "button '%s' matched multiple buttons: %s" % (wanted, ", ".join(b["clean_label"] for b in sub))
+    if btns:
+        return None, "button '%s' not found; available buttons: %s" % (wanted, ", ".join(b["clean_label"] for b in btns))
+    return None, ("no Win32/UIA buttons exposed on this popup (likely a Slate window); run `uak editor popups "
+                  "--screenshot` to read it, then use `--key <enter|esc|y|n>`, `--click-at X,Y`, or `--close`")
+
+
+def _parse_click_at(raw):
+    m = re.match(r"^\s*(\d+)\s*[,xX]\s*(\d+)\s*$", str(raw or ""))
+    if not m:
+        raise UakError("--click-at must be X,Y (non-negative pixel coordinates inside the popup window, e.g. 180,120)",
+                       EXIT_USAGE)
+    return int(m.group(1)), int(m.group(2))
+
+
+def _editor_popup_act(ctx, a, p):
+    """Act on / decide one open Unreal popup for this project (--click, --key, --click-at, or --close)."""
+    click_lbl = getattr(a, "click", None)
+    key_name = getattr(a, "key", None)
+    click_at_raw = getattr(a, "click_at", None)
+    do_close = bool(getattr(a, "close", False))
+    chosen = [name for name, on in (("click", bool(click_lbl)), ("key", bool(key_name)),
+                                    ("click_at", bool(click_at_raw)), ("close", do_close)) if on]
+    if len(chosen) != 1:
+        raise UakError("pass exactly one popup action: --click LABEL, --key KEY, --click-at X,Y, or --close",
+                       EXIT_USAGE, hint="Run `uak editor popups` first to see open popups and buttons.")
+    act_kind = chosen[0]
+    act_val = (click_lbl if act_kind == "click" else
+               key_name.strip().lower() if act_kind == "key" else
+               _parse_click_at(click_at_raw) if act_kind == "click_at" else "")
+    if act_kind == "key" and act_val not in _POPUP_VKEYS:
+        raise UakError("unsupported --key '%s' (supported: %s)"
+                       % (key_name, ", ".join(sorted(_POPUP_VKEYS.keys()))), EXIT_USAGE)
+
+    procs = list_project_unreal_processes(p)
+    win_info = _inspect_project_windows(procs, p.name)
+    popups = list(win_info.get("popups") or [])
+    want_hwnd = getattr(a, "hwnd", None)
+    target = None
+    if want_hwnd is not None:
+        for pop in popups:
+            if int(pop.get("hwnd") or 0) == int(want_hwnd):
+                target = pop
+                break
+        if target is None:
+            raise UakError("no open Unreal popup with hwnd=%s belongs to %s" % (want_hwnd, p.name), EXIT_USAGE,
+                           hint="Run `uak editor popups` to list current popups for this project.")
+    else:
+        actionable = [pop for pop in popups if pop.get("kind") != "hung_editor"]
+        if not actionable:
+            if popups:
+                raise UakError("only a hung Unreal Editor window is present (no dialog popup); use `uak editor cleanup`",
+                               EXIT_USAGE)
+            raise UakError("no open Unreal popups found for %s" % p.name, EXIT_USAGE)
+        if len(actionable) > 1:
+            listing = "; ".join("hwnd=%d %r" % (x["hwnd"], x["title"] or x["kind"]) for x in actionable[:5])
+            raise UakError("multiple Unreal popups are open (%s); pass --hwnd ID to choose one" % listing, EXIT_USAGE,
+                           hint="Run `uak editor popups` to inspect each popup.")
+        target = actionable[0]
+
+    btn_info = None
+    if act_kind == "click":
+        btn_info, err = _match_popup_button(target, click_lbl)
+        if err:
+            raise UakError(err, EXIT_USAGE)
+        act_val = btn_info["clean_label"]
+
+    destructive, why_destr = _popup_action_destructive(
+        target, act_kind, "%d,%d" % act_val if act_kind == "click_at" else act_val)
+    autonomy = str(cfg_get(p.config, "autonomy") or "balanced").lower()
+    allow_destr = bool(getattr(a, "allow_destructive", False))
+    if destructive and autonomy != "autonomous" and not allow_destr:
+        raise UakError(
+            "refusing destructive Unreal popup action (%s) at autonomy level '%s' without human approval"
+            % (why_destr, autonomy),
+            EXIT_USAGE,
+            hint="Ask the human first, then re-run with `--allow-destructive` once approved (in autonomous mode this "
+                 "runs without asking; polite `--close` or `--key esc` cancels safely).")
+
+    if OUT.dry_run:
+        doc = {"ok": True, "action": "popup", "dry_run": True, "hwnd": target["hwnd"], "pid": target["pid"],
+               "title": target["title"], "popup_action": act_kind,
+               "value": ("%d,%d" % act_val) if act_kind == "click_at" else act_val,
+               "destructive": destructive, "autonomy": autonomy, "exit_code": EXIT_OK}
+        if a.json:
+            OUT.result(doc)
+        else:
+            OUT.info("Would perform %s on popup hwnd=%d (%r)%s."
+                     % (act_kind, target["hwnd"], target["title"],
+                        " [destructive: allowed by autonomous mode]" if destructive and autonomy == "autonomous" else ""))
+        return EXIT_OK
+
+    valid_pids = [int(pr["pid"]) for pr in procs]
+    ok, method, closed, detail = _win_popup_perform(
+        target["hwnd"], act_kind, act_val, button_info=btn_info, valid_pids=valid_pids)
+    if not ok:
+        raise UakError("could not perform %s on popup hwnd=%d: %s" % (act_kind, target["hwnd"], detail), EXIT_ENV)
+    doc = {
+        "ok": True,
+        "action": "popup",
+        "hwnd": target["hwnd"],
+        "pid": target["pid"],
+        "title": target["title"],
+        "popup_action": act_kind,
+        "value": ("%d,%d" % act_val) if act_kind == "click_at" else act_val,
+        "method": method,
+        "closed": closed,
+        "destructive": destructive,
+        "autonomy": autonomy,
+        "exit_code": EXIT_OK,
+    }
+    if a.json:
+        OUT.result(doc)
+    else:
+        OUT.info("Performed %s on popup hwnd=%d (%r) via %s (%s)."
+                 % (act_kind, target["hwnd"], target["title"] or target["kind"], method,
+                    "popup closed" if closed else "popup still open — re-check with `uak editor popups`"))
+    return EXIT_OK
+
+
+def _active_job_pids(project):
+    """PIDs of currently running background `uak` jobs tracked in AgentKit/.local/jobs/*.json."""
+    out = set()
+    jdir = jobs_dir(project)
+    if not os.path.isdir(jdir):
+        return out
+    try:
+        names = os.listdir(jdir)
+    except OSError:
+        return out
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        job = load_json_or(os.path.join(jdir, name), None)
+        if not isinstance(job, dict) or job.get("status") != "running":
+            continue
+        for key in ("pid", "runner_pid"):
+            val = job.get(key)
+            if isinstance(val, int) and val > 0 and pid_alive(val):
+                out.add(val)
+    return out
+
+
+def _editor_cleanup(ctx, a, p):
+    """Clean up crashed/hung Unreal processes & CrashReportClient windows for this project.
+    Never force-kills a healthy, responding Unreal Editor."""
+    procs = list_project_unreal_processes(p)
+    win_info = _inspect_project_windows(procs, p.name)
+    main_windows = win_info.get("main_windows") or {}
+    popups = list(win_info.get("popups") or [])
+
+    crash_attached_pids = set()
+    for pr in procs:
+        if pr["role"] in ("crash_reporter", "werfault") and pr.get("target_pid"):
+            crash_attached_pids.add(int(pr["target_pid"]))
+    has_crash_reporter = any(pr["role"] in ("crash_reporter", "werfault") for pr in procs)
+
+    fatal = None
+    try:
+        fatal = log_fatal_line(p)
+    except Exception:  # noqa: BLE001
+        fatal = None
+    recent_fatal = bool(fatal and (time.time() - float(fatal[0])) < 1800.0)
+
+    crashes_info = []
+    try:
+        for c in new_crashes(p):
+            if not c.get("duplicate"):
+                crashes_info.append({"kind": c["kind"], "path": c["path"], "time": c["time"], "line": c["line"]})
+    except Exception:  # noqa: BLE001
+        pass
+
+    active_jobs = _active_job_pids(p)
+    include_headless = bool(getattr(a, "include_headless", False))
+
+    killed = []
+    kept_healthy = []
+    kept_headless = []
+    failed_kill = []
+    self_pids = {os.getpid(), os.getppid()}
+
+    # 1. CrashReportClient / WerFault windows belonging to this project
+    for pr in procs:
+        if pr["role"] not in ("crash_reporter", "werfault"):
+            continue
+        pid = int(pr["pid"])
+        polite = next((w["hwnd"] for w in popups if w.get("pid") == pid and w.get("hwnd")), None)
+        if OUT.dry_run:
+            killed.append({"pid": pid, "name": pr["name"], "role": pr["role"], "reason": "crash_reporter", "method": "dry_run"})
+            continue
+        ok, meth = _terminate_pid(pid, polite_hwnd=polite, grace=2.5)
+        rec = {"pid": pid, "name": pr["name"], "role": pr["role"], "reason": "crash_reporter", "method": meth}
+        (killed if ok else failed_kill).append(rec)
+
+    # 2. UnrealEditor / UE4Editor processes: ONLY terminate if confirmed crashed or hung
+    for pr in procs:
+        if pr["role"] != "editor":
+            continue
+        pid = int(pr["pid"])
+        if pid in self_pids:
+            continue
+        main = main_windows.get(pid)
+        reason = ""
+        if pid in crash_attached_pids:
+            reason = "crash_reporter_attached"
+        elif main and main.get("hung"):
+            # Confirm hung across a brief pause so a normal frame hitch is never mistaken for a hang
+            if not OUT.dry_run and not has_crash_reporter:
+                time.sleep(1.2)
+                recheck = _inspect_project_windows([pr], p.name).get("main_windows", {}).get(pid)
+                if recheck and recheck.get("hung"):
+                    reason = "hung_window"
+            else:
+                reason = "hung_window"
+        elif main is None and IS_WINDOWS and (has_crash_reporter or recent_fatal):
+            reason = "crashed_no_window"
+
+        if not reason:
+            pid_popups = [{"hwnd": w["hwnd"], "title": w["title"], "kind": w["kind"]}
+                          for w in popups if w.get("pid") == pid and w.get("kind") != "hung_editor"]
+            kept_healthy.append({
+                "pid": pid,
+                "name": pr["name"],
+                "modal_blocked": bool(main and not main.get("enabled")),
+                "popups": pid_popups,
+            })
+            continue
+        if OUT.dry_run:
+            killed.append({"pid": pid, "name": pr["name"], "role": "editor", "reason": reason, "method": "dry_run"})
+            continue
+        ok, meth = _terminate_pid(pid, polite_hwnd=None, grace=2.0)
+        rec = {"pid": pid, "name": pr["name"], "role": "editor", "reason": reason, "method": meth}
+        (killed if ok else failed_kill).append(rec)
+
+    # 3. Orphaned / crashed headless UnrealEditor-Cmd processes for this project
+    for pr in procs:
+        if pr["role"] != "headless":
+            continue
+        pid = int(pr["pid"])
+        if pid in self_pids:
+            continue
+        pid_wins = [w for w in popups if w.get("pid") == pid]
+        is_hung_or_crashed = (pid in crash_attached_pids or
+                              any(w.get("hung") or w.get("kind") == "win32_dialog" for w in pid_wins))
+        if is_hung_or_crashed or (include_headless and pid not in active_jobs):
+            reason = "crashed_or_hung_headless" if is_hung_or_crashed else "orphan_headless"
+            if OUT.dry_run:
+                killed.append({"pid": pid, "name": pr["name"], "role": "headless", "reason": reason, "method": "dry_run"})
+                continue
+            ok, meth = _terminate_pid(pid, polite_hwnd=None, grace=2.0)
+            rec = {"pid": pid, "name": pr["name"], "role": "headless", "reason": reason, "method": meth}
+            (killed if ok else failed_kill).append(rec)
+        else:
+            kept_headless.append({"pid": pid, "name": pr["name"], "tracked_job": pid in active_jobs})
+
+    pruned_shots = 0 if OUT.dry_run else _prune_old_popup_shots(p)
+    reopen_asked = bool(getattr(a, "reopen", False))
+    reopened = False
+    if reopen_asked:
+        if kept_healthy or failed_kill:
+            OUT.warn("Did not reopen editor because an existing project editor process is still running.")
+        else:
+            reopened = True
+
+    doc = {
+        "ok": not failed_kill,
+        "action": "cleanup",
+        "dry_run": OUT.dry_run,
+        "killed": killed,
+        "failed": failed_kill,
+        "kept_healthy": kept_healthy,
+        "kept_headless": kept_headless,
+        "pruned_screenshots": pruned_shots,
+        "recent_crashes": crashes_info[:3],
+        "reopen": reopened,
+        "exit_code": EXIT_OK if not failed_kill else EXIT_FAILED,
+    }
+    if reopened:
+        if not a.json and killed:
+            OUT.info("Cleaned up %d crashed/hung Unreal process(es); reopening editor..." % len(killed))
+        return _editor_launch(ctx, a, p, action="cleanup", close_info={"closed": bool(killed), "method": "cleanup"})
+
+    if a.json:
+        OUT.result(doc)
+        return EXIT_OK if not failed_kill else EXIT_FAILED
+
+    prefix = "Would clean up: " if OUT.dry_run else "Cleaned up: "
+    if killed:
+        OUT.info(prefix + ", ".join("%s (pid %d, %s)" % (k["name"], k["pid"], k["reason"]) for k in killed) + ".")
+    else:
+        OUT.info("No crashed or hung Unreal processes found for %s." % p.name)
+    for kh in kept_healthy:
+        if kh["modal_blocked"] or kh["popups"]:
+            OUT.warn("Editor pid %d is responsive with an open popup — left running. Inspect with `uak editor popups` "
+                     "and decide with `uak editor popup`." % kh["pid"])
+        else:
+            OUT.info("Editor pid %d is healthy and responsive — left running (use `uak editor close` or `restart`)."
+                     % kh["pid"])
+    if kept_headless:
+        OUT.info("Left %d headless commandlet process(es) running (pass `--include-headless` to terminate orphan "
+                 "headless runs)." % len(kept_headless))
+    if failed_kill:
+        OUT.error("Could not terminate: %s" % ", ".join("%s (pid %d)" % (x["name"], x["pid"]) for x in failed_kill))
+    if crashes_info:
+        top = crashes_info[0]
+        OUT.info("Latest crash: %s (%s) — %s (run `uak logs --crash` for full report)"
+                 % (top["time"], os.path.basename(top["path"]), top["line"][:140]))
+    return EXIT_OK if not failed_kill else EXIT_FAILED
+
+
 def cmd_editor(ctx, a):
     p = ctx.project()
     _require_game(p, "editor")
     action = getattr(a, "action", None) or "open"
-    if action == "open" and getattr(a, "save", False):
+    if action not in ("close", "restart") and getattr(a, "save", False):
         raise UakError("--save only applies to `uak editor close` or `uak editor restart`", EXIT_USAGE)
     if action == "close":
         code, info = _editor_close(ctx, a, p)
@@ -1767,6 +2817,12 @@ def cmd_editor(ctx, a):
             return code
         target_map = a.map or close_info.get("map") or None
         return _editor_launch(ctx, a, p, map_override=target_map, action="restart", close_info=close_info)
+    if action == "popups":
+        return _editor_popups(ctx, a, p)
+    if action == "popup":
+        return _editor_popup_act(ctx, a, p)
+    if action == "cleanup":
+        return _editor_cleanup(ctx, a, p)
     return _editor_launch(ctx, a, p, action="open")
 
 

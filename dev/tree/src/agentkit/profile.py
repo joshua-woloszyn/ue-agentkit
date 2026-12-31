@@ -41,8 +41,8 @@ SPAWN_AGENTS = OrderedDict([
     ("never", "Not allowed - only the installed AgentKit specialists may run; creating or spawning extra agents is "
               "blocked"),
     ("ask", "At user's request - ask you first before creating or spawning extra ad-hoc agents"),
-    ("always", "Always - the Director may create and spawn extra ad-hoc agents freely (all project rules and "
-               "read-only walls still hold)"),
+    ("always", "Always (no approval) - the Director may create and spawn extra in-workspace subagents without asking "
+               "(isolated branch/worktree clones still ask; all project rules and read-only walls still hold)"),
 ])
 BRIDGE_ACTIVATION = OrderedDict([
     ("uproject", "Editor-only entry in the .uproject (default; keeps the plugin out of game targets)"),

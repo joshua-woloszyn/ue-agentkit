@@ -68,6 +68,11 @@ KIND_WORDS = {
 ROLE_COLORS = ("#5b8cff", "#ffb547", "#2fd17c", "#ff5fcf", "#23c6bf", "#b57bff", "#ff8a3d", "#a17dff", "#8ee05f",
                "#3fb6ff", "#f08cff", "#ffc38a")
 DIRECTOR = "director"
+DIRECTOR_ALIASES = frozenset((DIRECTOR, "uak-director", "main", "unknown", ""))
+
+
+def is_director(who):
+    return str(who or "").strip().lower() in DIRECTOR_ALIASES
 DOING = ("read", "search", "edit", "build", "test", "editor", "vcs", "shell", "web", "plan", "delegate", "wait",
          "blocked", "think")
 FADE_ALPHA = 0.13           # how much of the body is left under the cursor when "fade" is on
@@ -587,10 +592,9 @@ FPS_MOVING = 30             # 7.2: how often the moving parts are drawn while so
 
 def role_label(who):
     """A role id as people read it: uak-gameplay-engineer -> Gameplay, uak-code-reviewer -> Reviewer."""
-    w = (who or "").strip()
-    if not w or w.lower() in (DIRECTOR, "main", "unknown"):
+    if is_director(who):
         return "Director"
-    w = w.lower()
+    w = (who or "").strip().lower()
     if w == "subagent":
         return "Specialist"
     if w.startswith("uak-"):
@@ -1866,6 +1870,7 @@ class _DarkScroll(object):
 
 TIDY_TITLES = (("notes", "Project notes"), ("memory", "Agent memory"), ("scratch", "Scratch files"),
                ("agentkit_new", "Setup's newer copies (.agentkit-new)"),
+               ("custom_rules", "Custom rules"), ("custom_skills", "Custom skills"),
                ("history", "Earlier tasks in this window's history"), ("touched", "The touched-files log"),
                ("open_items", "Open items in the hand-off note"))
 CLEANUP_HOW = ("To clean: type /uak-cleanup in Claude Code (in other agents, ask: \"Clean up the notes and "
@@ -2195,7 +2200,7 @@ class Feed(object):
     """Everything the window shows, built from the activity lines (dicts) as they come in."""
 
     def __init__(self, roles=()):
-        self.roles = [r for r in roles if r and r != DIRECTOR]
+        self.roles = [r for r in roles if r and not is_director(r)]
         self.reset()
 
     def reset(self):
@@ -2579,8 +2584,8 @@ class Feed(object):
             return
         kind = str(e.get("kind") or "")
         ts = _safe_ts(e.get("ts"))
-        who = str(e.get("who") or DIRECTOR)
-        if who in ("main", "unknown", ""):
+        who = str(e.get("who") or DIRECTOR).strip()
+        if is_director(who):
             who = DIRECTOR
         aid = str(e.get("id") or "").strip()[:64]
         label = str(e.get("label") or "").strip()[:40]
@@ -2650,8 +2655,9 @@ class Feed(object):
                 self.active[actor_key] = ts
             elif is_static and label:
                 self.static_note[who] = label
-            self.say = {"ts": ts, "who": who if e.get("who") else None,
-                        "key": actor_key if (e.get("who") or aid) else None,
+            has_who = who != DIRECTOR
+            self.say = {"ts": ts, "who": who if has_who else None,
+                        "key": actor_key if (has_who or aid) else None,
                         "what": str(e.get("what") or ""), "why": str(e.get("why") or "")}
             self.hint = self.hint or self.say["what"]
             self.finished = 0.0
@@ -2660,7 +2666,7 @@ class Feed(object):
             if is_static and not ephemeral and who not in self.roles:
                 self.roles.append(who)
             # 7.1: every action of this agent from here to its next status line belongs to this line's why
-            self.whys[actor_key if (e.get("who") or aid) else None] = (ts, self.say["why"])
+            self.whys[actor_key if (has_who or aid) else None] = (ts, self.say["why"])
             # the agent's own words are a row of the task's history too (6.8): in an agent without hook lines they
             # are all there is
             last_k = self.step_keys[-1] if self.step_keys else (self.steps[-1][1] if self.steps else "")
@@ -2839,7 +2845,7 @@ class Feed(object):
             self.roles.append(who)
         if kind == "delegate" and e.get("target"):
             target = str(e["target"])
-            if target not in self.roles and target != DIRECTOR and target.lower().startswith("uak-"):
+            if target not in self.roles and not is_director(target) and target.lower().startswith("uak-"):
                 self.roles.append(target)
         last_k = self.step_keys[-1] if self.step_keys else (self.steps[-1][1] if self.steps else "")
         if not self.steps or self.steps[-1][1:4] != (who, kind, what) or last_k != actor_key:
@@ -3265,7 +3271,7 @@ class Board(object):
     read from the Board and means the session in front."""
 
     def __init__(self, roles=()):
-        self.roles = [r for r in roles if r and r != DIRECTOR]
+        self.roles = [r for r in roles if r and not is_director(r)]
         self.reset()
 
     def reset(self):
@@ -3330,9 +3336,9 @@ class Board(object):
     def _feed_of(self, e):
         sid = e.get("session")
         sid = str(sid).strip() if isinstance(sid, (str, int)) and not isinstance(sid, bool) else ""
-        who = str(e.get("who") or "")
+        who = str(e.get("who") or "").strip()
         aid = str(e.get("id") or "").strip()[:64]
-        helper = who not in ("", DIRECTOR, "main", "unknown") or bool(aid)
+        helper = (not is_director(who)) or bool(aid)
         if sid in self.feeds and sid:
             return self.feeds[sid]
         if sid and not helper:

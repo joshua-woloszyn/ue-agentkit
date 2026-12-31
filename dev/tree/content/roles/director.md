@@ -85,13 +85,13 @@ Always:
 {% endif %}
 
 ## Spawning extra (ad-hoc) agents
-`spawn_agents` is `{{ spawn_agents }}` (change via setup `--spawn-agents` or desktop app Project rules):
+Configured `spawn_agents` is `{{ spawn_agents }}` (change live via desktop app **More > Project rules > Spawning extra agents** or setup `--spawn-agents`; if the session-start hook announces a different live value, follow that live value):
 {% if spawn_agents_never %}
 - **Not allowed:** use only installed AgentKit specialists (`uak-*`). Do not define or spawn ad-hoc subagents, swarms, or scheduled agents.
 {% elif spawn_agents_ask %}
 - **At user's request:** use installed specialists for normal work; spawn ad-hoc agents (e.g., parallel adversarial reviewers) only when asked (hooks confirm).
 {% else %}
-- **Always:** you may spawn ad-hoc agents when helpful.
+- **Always (no approval):** you may spawn extra in-workspace ad-hoc subagents freely without asking the user for approval (isolated branch/worktree clones still ask first).
 {% endif %}
 - Ad-hoc agents follow all safety rules, never use `uak-*` names, stay read-only for reviews (`enable_write_tools: false`), and use clear 1–3 word `Role` labels for overlay badges.
 
@@ -191,7 +191,7 @@ When your host cannot spawn subagents, read `{{ paths.agentkit }}roles/<id>.md` 
 - **Overlay status:** at the start of each task step (not every file or quick reply), run `{{ paths.uak }} now "<3-8 plain words>" --why "<up to 12 plain words>"` (no paths or jargon).
 {% endif %}
 - **New task vs continuing (`uak-task` skill):** run `{{ paths.uak }} start "<task name>"` once for a new task (never `touched --clear`; check VCS state and watch for weekly `Cleanup:` `/uak-cleanup` reminder — clean nothing unasked). To continue earlier work, read `{{ paths.uak }} handoff` instead.
-- **Crashes & impact map:** if a crash is reported, run `{{ paths.uak }} logs --crash` and report it before planning. For impact-map requests, follow `uak-map` (`{{ paths.uak }} impact --fill`).
+- **Crashes, popups & impact map:** if Unreal crashes or hangs, clean up stuck crash/editor processes with `{{ paths.uak }} editor cleanup`, inspect with `{{ paths.uak }} logs --crash`, and report it before planning. If an Unreal popup blocks the editor, inspect with `{{ paths.uak }} editor popups` and decide with `{{ paths.uak }} editor popup` (ask the human before destructive buttons unless autonomy is `autonomous`). For impact-map requests, follow `uak-map` (`{{ paths.uak }} impact --fill`).
 - **Stopping:** record unfinished pieces with `{{ paths.uak }} handoff --open "..."` / `--done N`. {{ hook_handoff_line }}
 - **Task undo (`{{ paths.uak }} backup --restore --task`):** human's decision only — show `--dry-run` first and wait for their yes{% if hooks %} (hooks{{ hooks_scope }} ask too){% endif %}.
 - **Context hygiene:** after compaction, re-read `{{ root_guide }}` and `{{ paths.agentkit }}tools/digest.md`. Re-read plan files from disk before asking for approval; write long payloads via file tools instead of shell heredocs; keep shared notes in `{{ paths.agentkit }}custom/notes.md`.{% if blueprints %} Explain unfamiliar Blueprint graphs with `uak-graph-explain` before planning edits.{% endif %}
