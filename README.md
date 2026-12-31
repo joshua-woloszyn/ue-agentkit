@@ -4,6 +4,14 @@ Unreal Engine ready structure, rules, safety hooks, CLI tooling (`uak`), and a l
 
 **Current version: 10.52** (kit version, not an Unreal Engine version; checked on UE 4.26–5.8, preview support for UE 5.9)
 
+## Overview (UE AgentKit 10.52)
+
+Walkthrough video for **UE AgentKit 10.52** (desktop app, guided setup, local vs. shared Perforce mode, live overlay, safety rules, `uak` CLI, live editor link, and clean uninstall):
+
+[![Watch UE AgentKit 10.52 Walkthrough](https://raw.githubusercontent.com/joshua-woloszyn/ue-agentkit/media/UE_AgentKit_10.52_Demo_thumb.png)](https://github.com/joshua-woloszyn/ue-agentkit/blob/media/UE_AgentKit_10.52_Demo.mp4)
+
+*[Watch or download the UE AgentKit 10.52 walkthrough MP4 (3:42, 9.4 MB)](https://github.com/joshua-woloszyn/ue-agentkit/blob/media/UE_AgentKit_10.52_Demo.mp4) · [Captions (.srt)](https://github.com/joshua-woloszyn/ue-agentkit/blob/media/UE_AgentKit_10.52_Demo.srt) — hosted on the separate `media` branch so it is not included in the default download.*
+
 ## What it sets up
 
 - **Hierarchical agent team:** a **Director** (main chat) that plans and delegates to **15 specialists** (gameplay, Blueprints, networking, UI, QA, code review, build tools, AI, world, tech art, audio, animation, rendering, read-only **Kit Doctor**, and **Housekeeper**).
