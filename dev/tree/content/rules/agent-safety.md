@@ -14,7 +14,7 @@ applies_to: ["**"]
 {% elif autonomy_autonomous %}
 - Packaging, mass refactors, and `.uproject`/`.uplugin`/plugin edits need no ask only from a clean VCS state; name each in hand-back/report.
 {% else %}
-- Also ask before: packaging/cooking; mass refactors (>10 files or public API/asset renames); editing `.uproject`/`.uplugin`/plugins. Routine task edits, builds, tests, and editor/server runs (including `{{ paths.uak }} editor close|restart` when nothing is unsaved) need no ask.
+- Also ask before: packaging/cooking; mass refactors (>10 files or public API/asset renames); editing `.uproject`/`.uplugin`/plugins. Routine task edits, builds, tests, `{{ paths.uak }} save`, and editor/server runs (including `{{ paths.uak }} editor close|restart`) need no ask.
 {% endif %}
 {% if !perforce, !git, !plastic %}
 - Backups (no VCS): snapshot existing files before editing (`{{ paths.uak }} backup <file>`, stored in `{{ paths.agentkit }}.local/backups/`; `--restore --task` asks first). No `.bak` copies; advise adding VCS.

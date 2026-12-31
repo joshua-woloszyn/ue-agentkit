@@ -338,17 +338,32 @@ def cmd_backup(ctx, a):
     if not a.files:
         raise UakError("give the files to snapshot: uak backup <file> [<file>...]", EXIT_USAGE,
                        hint="Snapshot a checked-out file you or the human already changed before changing it again.")
+    return _backup_take(p, a)
+
+
+def _backup_snapshot_files(p, files, note="", keep=None):
+    """Snapshot existing project files into a single new timestamped backup folder and append them to index.jsonl.
+    Returns (stamp, done, keep). Raises UakError if any file is missing, outside the project, or cannot be copied."""
+    root = backups_root(p)
     resolved_files = []
-    for f in a.files:
+    seen = set()
+    for f in files:
         rel, full = _backup_rel(p, f)
+        key = norm_for_compare(rel)
+        if key in seen:
+            continue
+        seen.add(key)
         if not os.path.isfile(full):
             raise UakError("not a file: %s" % f, EXIT_USAGE)
         resolved_files.append((f, rel, full))
+    keep_n = keep if keep is not None else _backups_keep()
+    if not resolved_files:
+        return None, [], keep_n
     stamp = _new_stamp(root)
     done = []
-    for f, rel, full in resolved_files:
+    for _f, rel, full in resolved_files:
         try:
-            size = _backup_io_retry(lambda: os.path.getsize(full))
+            size = _backup_io_retry(lambda f_src=full: os.path.getsize(f_src))
         except (OSError, IOError) as exc:
             if not done:
                 shutil.rmtree(os.path.join(root, stamp), ignore_errors=True)
@@ -363,9 +378,9 @@ def cmd_backup(ctx, a):
         if not OUT.dry_run:
             copied = False
             try:
-                _backup_io_retry(lambda: ensure_dir(os.path.dirname(dest)))
+                _backup_io_retry(lambda d=dest: ensure_dir(os.path.dirname(d)))
                 # copyfile: a read-only (checked-in) source gives a writable copy
-                _backup_io_retry(lambda: shutil.copyfile(full, dest))
+                _backup_io_retry(lambda f_src=full, d=dest: shutil.copyfile(f_src, d))
                 copied = True
                 fmode = _backup_posix_mode(full)
                 if fmode is not None:
@@ -373,15 +388,17 @@ def cmd_backup(ctx, a):
                         os.chmod(dest, (fmode & 0o777) | stat.S_IRUSR | stat.S_IWUSR)
                     except OSError:
                         pass
-                digest = _backup_io_retry(lambda: _file_sha256(dest))
+                digest = _backup_io_retry(lambda d=dest: _file_sha256(d))
                 rec = {"t": iso_now(), "ts": round(time.time(), 3), "stamp": stamp, "rel": rel,
                        "source": full, "dest": dest, "dest_rel": dest_rel, "size": size, "sha256": digest}
                 if fmode is not None:
                     rec["mode"] = fmode
+                if note:
+                    rec["note"] = note
                 line = json.dumps(rec, sort_keys=True) + "\n"
-                def _append_idx():
+                def _append_idx(ln=line):
                     with open(_backup_index(p), "a", encoding="utf-8") as idx:
-                        idx.write(line)
+                        idx.write(ln)
                 _backup_io_retry(_append_idx)
             except (OSError, IOError) as exc:
                 if copied:
@@ -395,9 +412,13 @@ def cmd_backup(ctx, a):
                                hint="Close any program holding the file open (such as Unreal Editor) or check folder "
                                     "permissions, then retry.")
         done.append({"file": rel, "snapshot": dest, "size": size})
-    keep = _backups_keep(a)
     if not OUT.dry_run:
-        _prune_backups(p, keep, keep_stamp=stamp)
+        _prune_backups(p, keep_n, keep_stamp=stamp)
+    return stamp, done, keep_n
+
+
+def _backup_take(p, a):
+    stamp, done, keep = _backup_snapshot_files(p, a.files, keep=_backups_keep(a))
     if a.json:
         OUT.result({"ok": True, "stamp": stamp, "snapshots": done, "keep": keep})
     else:

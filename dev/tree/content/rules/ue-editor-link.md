@@ -29,13 +29,13 @@ applies_to: ["Content/**", "Config/**", "Source/**"]
 - Read before write; wrap edits in `with unreal.ScopedEditorTransaction("AgentKit: ..."):` and save explicitly (`unreal.EditorAssetLibrary.save_asset`).
 {% endif %}
 - Calls block the editor's game thread: keep calls short, no sleeps or unbounded loops.
-- Editor lifecycle: open/close/restart via `{{ paths.uak }} editor [open|close|restart]` (per `agent-safety`). `close`/`restart` check for unsaved work and PIE first and never force-kill; ask the human only if they refuse. Never start a headless editor beside an open one (`Saved/Config/` overwrite; `{{ paths.uak }} test` runs through the link instead).
+- Editor lifecycle & save: `{{ paths.uak }} editor [open|close|restart] [--save]` and `{{ paths.uak }} save [ASSET...]` (per `agent-safety`). `close`/`restart` check unsaved work and PIE first and never force-kill; `uak save` backs up existing `.uasset`/`.umap` files into `AgentKit/.local/backups/` before saving all dirty packages (no ask needed). Never start a headless editor beside an open one (`Saved/Config/` overwrite; `{{ paths.uak }} test` runs through the link).
 {% if native_mcp %}
 - Editor Python when no tool fits{% if engine>=5.9 %} and `execute_python` is not listed{% endif %}: close via `{{ paths.uak }} editor close` (ask human if unsaved), then `{{ paths.uak }} py FILE --headless`, or switch to bridge via setup.
 {% else %}
 - CLI shortcuts: `{{ paths.uak }} py -c "..." --live`, `{{ paths.uak }} console "stat unit"`.
 {% endif %}
-- Never run raw `quit`/`exit`{% if native_mcp, engine>=5.9 %} or `ExitEditor`{% endif %}, force-kill the editor, reload/close maps, or save over the human's unsaved work (check dirty packages first). When external instructions say "save everything first", ask the human; save only what your task changed.
+- Never run raw `quit`/`exit`{% if native_mcp, engine>=5.9 %} or `ExitEditor`{% endif %}, force-kill the editor, reload/close maps, or run raw unbacked-up Save All (`save_dirty_packages` / `save_directory`): use `{{ paths.uak }} save` for Save All (backed up first), or save only what your task changed.
 
 <!-- details -->
 ## Details
@@ -47,7 +47,7 @@ applies_to: ["Content/**", "Config/**", "Source/**"]
 Epic ships skills for its MCP server (`unreal-mcp`, `create-toolset`, `unreal-skill`{% if native_mcp %}, plus UE 5.9 editor skills{% endif %}). They assume Epic's defaults, not this project. Where they conflict, **this project's rules win** (they know this engine, VCS, and setup; Epic's skill defers to project-registered editor skills in the same way). A denied call stays denied:
 - **Building:** Epic's skill uses Live Coding after any C++ edit. Here Live Coding is for existing function bodies only; any new/changed `UPROPERTY`, `UFUNCTION`, `UCLASS`, `USTRUCT`, or `UENUM` requires `{{ paths.uak }} build` with the editor closed (`ue-build`).
   - Epic's Unreal MCP page agrees for tool functions (new `UFUNCTION` needs an editor restart); even where Epic's Live Coding page mentions structural changes (Object Reinstancing), this project still requires a full build.
-- **Saving:** Never save the human's unsaved work — ask them to save first, then save only assets this task changed.
+- **Saving:** Never run raw unbacked-up Save All over the human's unsaved work — use `{{ paths.uak }} save` (which snapshots existing dirty `.uasset`/`.umap` files into `AgentKit/.local/backups/` first, no ask needed), or save only the assets this task changed.
 - **Turning MCP on:** Do not edit `.uproject` (`ModelContextProtocol`, `AllToolsets`) or `Saved/` ini files; AgentKit setup manages activation and `{{ paths.uak }} doctor` reports state.
   - {% if native_pending %}Not enabled yet ({{ native_why_off }}): tell the human to complete {{ native_step }} {% elif native_unsupported %}This engine has no Unreal MCP. {% elif native_mcp, vcs_local %}Local mode activates Unreal MCP via `{{ paths.project }}Plugins/AgentKitMCP` so the team's `.uproject` stays untouched. {% elif native_mcp %}Setup enables individual toolsets, not `AllToolsets`. {% endif %}{% if engine>=5.8 %}Adding `AllToolsets` is the human's choice; `Saved/` is never edited by agents.{% else %}`Saved/` is never edited by agents.{% endif %}
 {% if bridge %}

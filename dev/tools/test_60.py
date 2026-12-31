@@ -3503,12 +3503,12 @@ def t_epic_skills():
     build = read(os.path.join(proj, "AgentKit", "rules", "ue-build.md"))
     line = [l for l in claude_md.splitlines() if l.startswith("- Epic's Unreal skills for Claude Code")]
     check("E-7..E-11 CLAUDE.md has one line on Epic's skills: this project's rules win, why, and the short list "
-          "(full build after reflected changes, never save the human's work, no .uproject or Saved/ edit for MCP, "
+          "(full build after reflected changes, uak save instead of raw Save All, no .uproject or Saved/ edit for MCP, "
           "`uak pystub`)", rc == 0 and len(line) == 1 and "this project's rules win" in line[0] and
           "(they know this project's engine, version control and setup)" in line[0] and     # F-50: no claim on Epic
           "Epic's skill itself puts project instructions first" not in line[0] and
           "needs `AgentKit/tools/uak build` with the editor closed, not Live Coding" in line[0] and
-          "never save the human's unsaved work" in line[0] and "no `.uproject` or `Saved/` ini edit" in line[0] and
+          "save all only via `AgentKit/tools/uak save`" in line[0] and "no `.uproject` or `Saved/` ini edit" in line[0] and
           "`AgentKit/tools/uak pystub PATTERN`" in line[0] and "Next to Epic's own skills" in line[0],
           line or claude_md[-800:])
     section = rule.split("### Next to Epic's own skills", 1)[-1].split("\n### ", 1)[0] if \
@@ -3518,14 +3518,14 @@ def t_epic_skills():
           all(s in section for s in (
               "this project's rules win", "project-registered editor skills",                # F-50
               "**Building:**", "`AgentKit/tools/uak build` with the editor closed",
-              "`UFUNCTION` needs an editor restart", "**Saving:**", "human's unsaved work",
+              "`UFUNCTION` needs an editor restart", "**Saving:**", "`AgentKit/tools/uak save`",
               "**Turning MCP on:**", "Do not edit", "`AllToolsets` is the human's choice",
               "**`Intermediate/PythonStub/unreal.py`:**", "`AgentKit/tools/uak pystub PATTERN`")), section[:1500])
     check("E-7 ue-build says the full-build rule holds whatever another tool's skill says; E-9 the editor-link "
-          "essentials say to ask the human to save when a step says \"save everything first\"; agent-safety says "
+          "essentials ban raw unbacked-up Save All and point to uak save; agent-safety says "
           "which side wins when another tool's instructions disagree",
           "This holds whatever another tool's skill says" in build and
-          "ask the human to save; you save only what your task changed" in rule and
+          "use `AgentKit/tools/uak save` for Save All (backed up first)" in rule and
           "### When another tool's instructions disagree with these rules" in safety and
           "these rules win" in safety, [l[:200] for l in (build + rule + safety).splitlines() if "another" in l])
     # ---- E-10: the Python stub
@@ -3654,11 +3654,11 @@ def t_epic_skills():
     by, raw = doctor(proj, quiet)
     row = by.get("Epic skills", [])
     check("E-7..E-11 uak doctor sees the plugin in the project's .claude/settings.json (enabledPlugins) and says "
-          "the one-line rule: the project's rules win, a full build after reflected changes, never save the human's "
-          "work, no .uproject or Saved/ edit; it is a note, not a warning",
+          "the one-line rule: the project's rules win, a full build after reflected changes, save all only via uak save, "
+          "no .uproject or Saved/ edit; it is a note, not a warning",
           len(row) == 1 and row[0]["status"] == "info" and ".claude/settings.json" in row[0]["detail"] and
           "the project's rules win" in row[0]["detail"] and "not Live Coding" in row[0]["detail"] and
-          "never save the human's unsaved work" in row[0]["detail"] and
+          "save all only via `uak save`" in row[0]["detail"] and
           "Next to Epic's own skills" in row[0]["detail"], row or raw[-600:])
     rc, out2 = setup(proj, quiet, ["--yes"])
     seen = [n for n in notes_of(out2) if n.startswith("Epic's Unreal skills for Claude Code are on")]
@@ -11463,11 +11463,10 @@ def t_71_setup_guide_and_texts():
     rc, out = setup(proj, env, ["--yes", "--agents", "claude", "--editor-link", "native"])
     skill = read(os.path.join(proj, ".claude", "skills", "uak-editor", "SKILL.md"))
     world = read(os.path.join(proj, "AgentKit", "roles", "world-builder.md"))
-    check("B71-23 the uak-editor skill tells agents to save only the assets the task changed, by name, to note what "
-          "was unsaved before, and to ask the human before saving a level that already had unsaved changes; it no "
-          "longer offers save_directory on a folder (which saves the human's unsaved work too)",
-          "Save only the assets your task changed" in skill and "Never save a whole folder" in skill and
-          "ask the human before you save it" in skill and "save_directory(\"/Game/Data\"" not in skill and
+    check("B71-23 the uak-editor skill points Save All through uak save (auto-backed-up first), bans raw unbacked-up "
+          "save_directory/save_dirty_packages, and checks get_dirty_map_packages() before saving maps",
+          "Save assets your task changed" in skill and "uak save" in skill and
+          "Never call raw unbacked-up `save_directory`" in skill and "save_directory(\"/Game/Data\"" not in skill and
           "get_dirty_map_packages()" in skill, skill[skill.find("## 4."):][:1800])
     rule = read(os.path.join(proj, "AgentKit", "rules", "ue-editor-link.md"))
     agents = read(os.path.join(proj, "AGENTS.md"))
@@ -22456,6 +22455,344 @@ def t_editor_close_restart():
           (d_open, d_close, d_restart, ro_close, ro_restart))
 
 
+def t_uak_save():
+    """uak save (Save All + explicit paths) and uak editor close|restart --save: resolves .uasset/.umap on disk,
+    snapshots existing dirty files into AgentKit/.local/backups/ before saving (even without Perforce), refuses PIE
+    and transient-only maps, aborts save if backup fails, handles native save_assets for explicit paths, describes
+    save in overlay, and stays denied for read-only roles."""
+    print("\n== uak save (backed-up Save All)")
+    import io
+    import types
+    uak = load("uak_save_test", os.path.join(SRC, "content", "runtime", "uak.py"))
+
+    proj, env = new_project("p_uak_save")
+    rc0, _ = setup(proj, env, ["--yes", "--agents", "claude"], engine=E57)
+    check("SV-0 setup succeeds for uak save tests", rc0 == 0, rc0)
+
+    # Create real .uasset, .umap, OFPA external actor, and plugin asset on disk
+    bp_file = os.path.join(proj, "Content", "Characters", "BP_Hero.uasset")
+    map_file = os.path.join(proj, "Content", "Maps", "Main.umap")
+    ofpa_file = os.path.join(proj, "Content", "__ExternalActors__", "Maps", "Main", "A", "BC", "Actor1.uasset")
+    plug_uplugin = os.path.join(proj, "Plugins", "CoolTools", "CoolTools.uplugin")
+    plug_asset = os.path.join(proj, "Plugins", "CoolTools", "Content", "DA_Cool.uasset")
+    write(bp_file, "ORIGINAL_BP_BYTES_V1")
+    write(map_file, "ORIGINAL_MAP_BYTES_V1")
+    write(ofpa_file, "ORIGINAL_OFPA_BYTES_V1")
+    write(plug_uplugin, '{"FileVersion": 3, "VersionName": "1.0"}')
+    write(plug_asset, "ORIGINAL_PLUGIN_BYTES_V1")
+    p_obj = uak.Project(proj)
+    p_obj.config["editor"] = {"link": "bridge", "port": 18998}
+
+    # SV-1: _resolve_package_disk_file resolves /Game, OFPA, and plugin assets; rejects traversal/transient/missing
+    r_bp = uak._resolve_package_disk_file(p_obj, "/Game/Characters/BP_Hero.BP_Hero")
+    r_map = uak._resolve_package_disk_file(p_obj, "/Game/Maps/Main")
+    r_ofpa = uak._resolve_package_disk_file(p_obj, "/Game/__ExternalActors__/Maps/Main/A/BC/Actor1")
+    r_plug = uak._resolve_package_disk_file(p_obj, "/CoolTools/DA_Cool")
+    r_new = uak._resolve_package_disk_file(p_obj, "/Game/Characters/BP_BrandNew")
+    r_tmp = uak._resolve_package_disk_file(p_obj, "/Temp/Untitled_1")
+    r_trav = uak._resolve_package_disk_file(p_obj, "/Game/../../etc/passwd")
+    check("SV-1 _resolve_package_disk_file resolves /Game, .umap, OFPA, and plugin assets; returns None for new, /Temp, and traversal",
+          os.path.normpath(r_bp or "") == os.path.normpath(bp_file) and
+          os.path.normpath(r_map or "") == os.path.normpath(map_file) and
+          os.path.normpath(r_ofpa or "") == os.path.normpath(ofpa_file) and
+          os.path.normpath(r_plug or "") == os.path.normpath(plug_asset) and
+          r_new is None and r_tmp is None and r_trav is None,
+          (r_bp, r_map, r_ofpa, r_plug, r_new, r_tmp, r_trav))
+
+    # SV-2: _EDITOR_DIRTY_INSPECT_PY and _editor_save_packages_py executed against a fake unreal module
+    def _run_ue_py(code, unreal_mod):
+        orig = sys.modules.get("unreal")
+        buf = io.StringIO()
+        saved_out = sys.stdout
+        sys.modules["unreal"] = unreal_mod
+        try:
+            sys.stdout = buf
+            scope = {}
+            exec(compile(code, "<uak_save_py>", "exec"), scope)
+        finally:
+            sys.stdout = saved_out
+            if orig is None:
+                sys.modules.pop("unreal", None)
+            else:
+                sys.modules["unreal"] = orig
+        return uak._parse_editor_save_output(buf.getvalue()), scope.get("_line")
+
+    def _fake_ue_save(pie=False, dirty_content=(), dirty_maps=(), fail_save=(), has_save_packages=True):
+        mod = types.ModuleType("unreal")
+        state = {"dirty_content": list(dirty_content), "dirty_maps": list(dirty_maps),
+                 "saved_calls": [], "dirty_calls": 0}
+
+        class _Pkg(object):
+            def __init__(self, name):
+                self._n = name
+            def get_path_name(self):
+                return self._n
+
+        class _LES(object):
+            def is_in_play_in_editor(self):
+                return pie
+
+        mod.LevelEditorSubsystem = _LES
+        mod.get_editor_subsystem = lambda cls: cls()
+
+        class _Utils(object):
+            @staticmethod
+            def get_dirty_content_packages():
+                return [_Pkg(x) for x in state["dirty_content"]]
+            @staticmethod
+            def get_dirty_map_packages():
+                return [_Pkg(x) for x in state["dirty_maps"]]
+
+        if has_save_packages:
+            def _save_pkgs(pkgs, only_dirty=True):
+                names = [p.get_path_name() for p in pkgs]
+                state["saved_calls"].append(names)
+                for n in names:
+                    if n not in fail_save:
+                        if n in state["dirty_content"]:
+                            state["dirty_content"].remove(n)
+                        if n in state["dirty_maps"]:
+                            state["dirty_maps"].remove(n)
+                return all(n not in fail_save for n in names)
+            _Utils.save_packages = staticmethod(_save_pkgs)
+        else:
+            def _save_dirty(sm, sc):
+                state["dirty_calls"] += 1
+                state["dirty_maps"] = [m for m in state["dirty_maps"] if m.startswith("/Temp/") or m in fail_save]
+                state["dirty_content"] = [c for c in state["dirty_content"] if c in fail_save]
+                return True
+            _Utils.save_dirty_packages = staticmethod(_save_dirty)
+
+        mod.EditorLoadingAndSavingUtils = _Utils
+        return mod, state
+
+    m_insp, _ = _fake_ue_save(dirty_content=["/Game/Characters/BP_Hero"],
+                              dirty_maps=["/Game/Maps/Main", "/Temp/Untitled_1"])
+    d_insp, l_insp = _run_ue_py(uak._EDITOR_DIRTY_INSPECT_PY, m_insp)
+    d_save, _ = _run_ue_py(uak._editor_save_packages_py(["/Game/Maps/Main", "/Game/Characters/BP_Hero"], save_all=True), m_insp)
+    m_ro, _ = _fake_ue_save(dirty_content=["/Game/Characters/BP_Hero"], fail_save=["/Game/Characters/BP_Hero"])
+    d_ro, _ = _run_ue_py(uak._editor_save_packages_py(["/Game/Characters/BP_Hero"], save_all=True), m_ro)
+    m_race, st_race = _fake_ue_save(dirty_content=["/Game/Characters/BP_Hero", "/Game/ExtraDirty"], has_save_packages=False)
+    d_race, _ = _run_ue_py(uak._editor_save_packages_py(["/Game/Characters/BP_Hero"], save_all=True), m_race)
+
+    check("SV-2 inspect/save Python separates transient maps, saves only backed-up packages, detects still-dirty "
+          "(read-only) failures, and blocks save_dirty_packages if new dirty files appear mid-backup",
+          d_insp and d_insp["ok"] is True and d_insp["dirty_maps"] == ["/Game/Maps/Main"] and
+          d_insp["transient_maps"] == ["/Temp/Untitled_1"] and uak._parse_editor_save_output(l_insp) == d_insp and
+          d_save and d_save["ok"] is True and sorted(d_save["saved"]) == ["/Game/Characters/BP_Hero", "/Game/Maps/Main"] and
+          d_ro and d_ro["ok"] is False and d_ro["still_dirty"] == ["/Game/Characters/BP_Hero"] and
+          d_race and d_race["ok"] is False and d_race["reason"] == "changed_during_backup" and st_race["dirty_calls"] == 0,
+          (d_insp, d_save, d_ro, d_race, st_race))
+
+    # SV-3: End-to-end _editor_save backs up existing .uasset/.umap BEFORE editor overwrites them, and restore recovers V1!
+    class _SaveArgs(object):
+        def __init__(self, assets=(), timeout=None, json=False):
+            self.assets = list(assets)
+            self.timeout = timeout
+            self.json = json
+
+    class _FakeCtx(object):
+        def project(self):
+            return p_obj
+        def engine(self):
+            return uak.Engine(E57, "test")
+
+    def _run_save(args, ed_state, mcp_fn, dry_run=False, backup_fail=False):
+        orig_es = uak.editor_state
+        orig_dry = uak.OUT.dry_run
+        orig_mcp = uak.McpClient
+        orig_res = uak.resolve_editor_tool
+        orig_inv = uak.invoke_editor_tool
+        orig_bk = uak._backup_snapshot_files
+        uak.editor_state = lambda _p: ed_state
+        uak.OUT.dry_run = dry_run
+        class _FC(object):
+            def __init__(self, url, **_kw):
+                self.url = url
+            def close(self):
+                pass
+        uak.McpClient = _FC
+        uak.resolve_editor_tool = lambda client, kind: mcp_fn("resolve", kind)
+        uak.invoke_editor_tool = lambda client, spec, arguments, timeout=None: mcp_fn("invoke", (spec, arguments))
+        if backup_fail:
+            def _boom(*_a, **_kw):
+                raise uak.UakError("disk full", uak.EXIT_ENV)
+            uak._backup_snapshot_files = _boom
+        try:
+            return uak._editor_save(_FakeCtx(), args, p_obj, assets=args.assets)
+        except uak.UakError as err:
+            return err.code, err
+        finally:
+            uak.editor_state = orig_es
+            uak.OUT.dry_run = orig_dry
+            uak.McpClient = orig_mcp
+            uak.resolve_editor_tool = orig_res
+            uak.invoke_editor_tool = orig_inv
+            uak._backup_snapshot_files = orig_bk
+
+    save_calls = []
+
+    def _bridge_save_mcp(op, arg):
+        if op == "resolve":
+            if arg == "python":
+                return {"via": "direct", "tool": "ue_run_python", "schema": {"properties": {"code": {}, "mode": {}}}}
+            return None
+        _spec, arguments = arg
+        code_txt = arguments.get("code") or ""
+        if "_TARGETS =" not in code_txt:
+            return {"content": [{"type": "text", "text": uak._EDITOR_SAVE_MARKER + json.dumps({
+                "ok": True, "pie_running": False,
+                "dirty_maps": ["/Game/Maps/Main"],
+                "dirty_content": ["/Game/Characters/BP_Hero", "/Game/Characters/BP_BrandNew"],
+                "transient_maps": [],
+            })}]}
+        # Simulate Unreal overwriting the files on disk during save (AFTER backup must already have happened!)
+        save_calls.append(code_txt)
+        write(bp_file, "SAVED_BP_BYTES_V2")
+        write(map_file, "SAVED_MAP_BYTES_V2")
+        return {"content": [{"type": "text", "text": uak._EDITOR_SAVE_MARKER + json.dumps({
+            "ok": True, "reason": "saved",
+            "saved": ["/Game/Maps/Main", "/Game/Characters/BP_Hero", "/Game/Characters/BP_BrandNew"],
+            "still_dirty": [],
+        })}]}
+
+    rc_s1, info_s1 = _run_save(_SaveArgs(), uak.EditorState(True, [9100], True), _bridge_save_mcp)
+    stamp = info_s1.get("backup_stamp") if isinstance(info_s1, dict) else None
+    # Verify backup snapshot holds ORIGINAL V1 bytes while disk now has V2 bytes!
+    snap_bp = os.path.join(proj, "AgentKit", ".local", "backups", stamp or "", "Content", "Characters", "BP_Hero.uasset")
+    snap_map = os.path.join(proj, "AgentKit", ".local", "backups", stamp or "", "Content", "Maps", "Main.umap")
+    idx_txt = read(os.path.join(proj, "AgentKit", ".local", "backups", "index.jsonl")) if stamp else ""
+    # Restore V1 via real `uak backup --restore` (editor closed)
+    rc_rst, out_rst, err_rst = uak_run(proj, ["backup", "--restore", "Content/Characters/BP_Hero.uasset",
+                                              "--stamp", stamp or "x"],
+                                       env=dict(env, UAK_EDITOR_STATE="stopped"))
+    restored_bytes = read(bp_file)
+
+    # Abort before save when backup fails!
+    save_calls_before = len(save_calls)
+    rc_bkfail, err_bkfail = _run_save(_SaveArgs(), uak.EditorState(True, [9100], True), _bridge_save_mcp, backup_fail=True)
+
+    # Clean no-op & transient-only refusal & PIE refusal
+    def _simple_inspect(payload):
+        def _h(op, arg):
+            if op == "resolve":
+                return {"via": "direct", "tool": "ue_run_python", "schema": {"properties": {"code": {}, "mode": {}}}} if arg == "python" else None
+            return {"content": [{"type": "text", "text": uak._EDITOR_SAVE_MARKER + json.dumps(payload)}]}
+        return _h
+
+    rc_clean, info_clean = _run_save(_SaveArgs(), uak.EditorState(True, [9100], True),
+                                     _simple_inspect({"ok": True, "pie_running": False, "dirty_maps": [], "dirty_content": [], "transient_maps": []}))
+    rc_tr, err_tr = _run_save(_SaveArgs(), uak.EditorState(True, [9100], True),
+                              _simple_inspect({"ok": True, "pie_running": False, "dirty_maps": [], "dirty_content": [], "transient_maps": ["/Temp/Untitled_1"]}))
+    rc_pie, err_pie = _run_save(_SaveArgs(), uak.EditorState(True, [9100], True),
+                                _simple_inspect({"ok": True, "pie_running": True, "dirty_maps": [], "dirty_content": [], "transient_maps": []}))
+
+    check("SV-3 uak save snapshots existing .uasset/.umap BEFORE overwriting (restorable via uak backup --restore), "
+          "tracks new unsaved assets, aborts if backup fails, handles clean/transient/PIE cleanly",
+          rc_s1 == 0 and bool(stamp) and len(info_s1.get("backups") or []) == 2 and
+          info_s1.get("new_assets") == ["/Game/Characters/BP_BrandNew"] and
+          read(snap_bp) == "ORIGINAL_BP_BYTES_V1" and read(snap_map) == "ORIGINAL_MAP_BYTES_V1" and
+          '"before uak save"' in idx_txt and rc_rst == 0 and restored_bytes == "ORIGINAL_BP_BYTES_V1" and
+          rc_bkfail == uak.EXIT_ENV and len(save_calls) == save_calls_before and
+          rc_clean == 0 and info_clean.get("already_clean") is True and
+          rc_tr == uak.EXIT_USAGE and "transient" in err_tr.message and
+          rc_pie == uak.EXIT_USAGE and "Play In Editor" in err_pie.message,
+          (rc_s1, stamp, rc_rst, restored_bytes, (rc_bkfail, len(save_calls), save_calls_before),
+           (rc_clean, info_clean), (rc_tr, str(err_tr)), (rc_pie, str(err_pie))))
+
+    # SV-4: Stock UE 5.8 native MCP (no Python tool): Save All refuses honestly; explicit path backs up + calls save_assets
+    p_obj.config["editor"]["link"] = "native"
+    native_save_args = []
+
+    def _native_58_mcp(op, arg):
+        if op == "resolve":
+            if arg == "save_assets":
+                return {"via": "call_tool", "toolset": "AssetTools", "tool": "save_assets",
+                        "schema": {"properties": {"asset_paths": {"type": "array"}}}, "call_schema": {}}
+            return None
+        _spec, arguments = arg
+        native_save_args.append(arguments)
+        return {"content": [{"type": "text", "text": "saved"}]}
+
+    rc_n58_all, err_n58_all = _run_save(_SaveArgs(), uak.EditorState(True, [9101], True), _native_58_mcp)
+    rc_n58_one, info_n58_one = _run_save(_SaveArgs(["/Game/Characters/BP_Hero"]), uak.EditorState(True, [9101], True), _native_58_mcp)
+    check("SV-4 stock UE 5.8 native MCP refuses Save All honestly and backs up + calls AssetTools.save_assets for explicit paths",
+          rc_n58_all == uak.EXIT_USAGE and "no live editor Python tool" in err_n58_all.message and
+          rc_n58_one == 0 and bool(info_n58_one.get("backup_stamp")) and
+          native_save_args == [{"asset_paths": ["/Game/Characters/BP_Hero"]}],
+          ((rc_n58_all, str(err_n58_all)), (rc_n58_one, info_n58_one), native_save_args))
+
+    # SV-5: `uak editor close --save` / `restart --save` + `--save` rejected on `open`
+    p_obj.config["editor"]["link"] = "bridge"
+
+    class _EdArgs(object):
+        def __init__(self, action="close", save=False, map=None, no_mcp=False, timeout=None, json=False):
+            self.action = action
+            self.save = save
+            self.map = map
+            self.no_mcp = no_mcp
+            self.timeout = timeout
+            self.json = json
+
+    orig_es, orig_wait, orig_spawn = uak.editor_state, uak._wait_editor_exit, uak.spawn_detached
+    orig_mcp, orig_res, orig_inv = uak.McpClient, uak.resolve_editor_tool, uak.invoke_editor_tool
+    try:
+        try:
+            uak.cmd_editor(_FakeCtx(), _EdArgs("open", save=True))
+            open_save_err = None
+        except uak.UakError as err:
+            open_save_err = err
+        uak.editor_state = lambda _p: uak.EditorState(True, [9102], True)
+        uak._wait_editor_exit = lambda pids, timeout, main_hwnd=None: "closed"
+        restarted_cmds = []
+        uak.spawn_detached = lambda cmd, cwd=None, **_kw: (restarted_cmds.append(list(cmd)) or 5555)
+        steps_seen = []
+
+        class _FC2(object):
+            def __init__(self, url, **_kw):
+                self.url = url
+            def close(self):
+                pass
+        uak.McpClient = _FC2
+        uak.resolve_editor_tool = lambda client, kind: (
+            {"via": "direct", "tool": "ue_run_python", "schema": {"properties": {"code": {}, "mode": {}}}}
+            if kind == "python" else None)
+
+        def _inv_close_save(client, spec, arguments, timeout=None):
+            c = arguments.get("code") or ""
+            if "__UAK_EDITOR_CLOSE__:" in c:
+                steps_seen.append("close")
+                return {"content": [{"type": "text", "text": uak._EDITOR_CLOSE_MARKER + json.dumps({
+                    "ok": True, "reason": "clean", "quitted": True, "map": "/Game/Maps/Main"})}]}
+            if "_TARGETS =" in c:
+                steps_seen.append("save")
+                return {"content": [{"type": "text", "text": uak._EDITOR_SAVE_MARKER + json.dumps({
+                    "ok": True, "reason": "saved", "saved": ["/Game/Characters/BP_Hero"], "still_dirty": []})}]}
+            steps_seen.append("inspect")
+            return {"content": [{"type": "text", "text": uak._EDITOR_SAVE_MARKER + json.dumps({
+                "ok": True, "pie_running": False, "dirty_maps": [],
+                "dirty_content": ["/Game/Characters/BP_Hero"], "transient_maps": []})}]}
+
+        uak.invoke_editor_tool = _inv_close_save
+        rc_rs = uak.cmd_editor(_FakeCtx(), _EdArgs("restart", save=True))
+    finally:
+        uak.editor_state, uak._wait_editor_exit, uak.spawn_detached = orig_es, orig_wait, orig_spawn
+        uak.McpClient, uak.resolve_editor_tool, uak.invoke_editor_tool = orig_mcp, orig_res, orig_inv
+
+    check("SV-5 `uak editor open --save` is refused; `uak editor restart --save` runs inspect -> backup -> save -> close -> launch",
+          open_save_err is not None and open_save_err.code == uak.EXIT_USAGE and
+          rc_rs == 0 and steps_seen == ["inspect", "save", "close"] and
+          len(restarted_cmds) == 1 and "/Game/Maps/Main" in restarted_cmds[0],
+          (open_save_err, rc_rs, steps_seen, restarted_cmds))
+
+    # SV-6: Overlay label and read-only role denial on `uak save`
+    d_save_lbl = uak.describe_shell("AgentKit/tools/uak save")
+    ro_save = uak.readonly_shell_verdict("AgentKit/tools/uak save")
+    check("SV-6 overlay labels `uak save` as Saving Unreal assets and read-only roles stay denied",
+          d_save_lbl[:2] == ("editor", "Saving Unreal assets") and ro_save[0] == "deny",
+          (d_save_lbl, ro_save))
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -22499,7 +22836,7 @@ def main():
                t_1046_antigravity_and_ephemeral, t_1047_antigravity_hardening, t_1049_kit_problems,
                t_1050_codex_astra, t_ue5_skills, t_prompt_facts_and_role_refs,
                t_wave2_runtime_and_backup, t_wave3_setup_json_hooks, t_wave4_rules_and_overlay,
-               t_wave5_readonly_editor_mcp, t_plan_options, t_editor_close_restart):
+               t_wave5_readonly_editor_mcp, t_plan_options, t_editor_close_restart, t_uak_save):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

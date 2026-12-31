@@ -393,6 +393,12 @@ TOOL_KINDS = {
         "toolset_hint": r"live ?coding",
         "arg_names": (),
     },
+    "save_assets": {
+        "direct": ("save_assets",),
+        "regex": r"^save_?assets?$",
+        "toolset_hint": r"asset",
+        "arg_names": ("asset_paths", "paths", "assets", "asset_path", "path"),
+    },
 }
 
 # What to do instead when the native link (Epic's MCP, UE 5.8 and newer) offers no tool for editor Python or console
@@ -565,7 +571,14 @@ def editor_tool_args(spec, kind, value):
             break
     if key is None:
         key = list(props)[0] if len(props) == 1 else names[0]
-    args = {key: value}
+    prop_type = (props.get(key) or {}).get("type") if isinstance(props.get(key), dict) else None
+    val = value
+    if kind == "save_assets":
+        if isinstance(value, (list, tuple)):
+            val = value[0] if (prop_type == "string" and len(value) == 1) else list(value)
+        elif prop_type == "array":
+            val = [value]
+    args = {key: val}
     if kind == "python" and ("mode" in lower or spec["tool"] == "ue_run_python"):
         args[lower.get("mode", "mode")] = "exec"
     return args

@@ -1077,8 +1077,9 @@ def _port_kept(project_dir, port, target=NATIVE_INI):
 EPIC_CLAUDE_PLUGIN = "unreal-engine-skills-for-claude-code"
 EPIC_SKILLS_RULE = ("Where Epic's skills and this project's rules differ, the project's rules win (they know this "
                     "project's engine, version control and setup): a full build with the editor closed after a new or "
-                    "changed UPROPERTY, UFUNCTION or UCLASS (not Live Coding); never save the human's unsaved work; "
-                    "no .uproject or Saved/ ini edit to turn MCP on (setup did that)")
+                    "changed UPROPERTY, UFUNCTION or UCLASS (not Live Coding); save all only via `uak save` (backs up "
+                    "existing files first, never raw Save All); no .uproject or Saved/ ini edit to turn MCP on (setup "
+                    "did that)")
 
 
 def epic_claude_plugin(det, answers, own=True):

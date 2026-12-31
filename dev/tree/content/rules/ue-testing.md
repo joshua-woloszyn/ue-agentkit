@@ -29,7 +29,7 @@ applies_to: ["Source/**/Tests/**", "Source/**/*Test*.cpp", "Source/**/*Spec.cpp"
 ## Details
 {% if bp_only %}
 ### Functional tests (Blueprint)
-- Create a Blueprint with parent class `FunctionalTest` and place it in a test map (one map per area, e.g. `/Game/Tests/FTEST_Inventory`); save the map so the test is registered (a map saves as a whole: if it already had unsaved changes of the human's, ask first).
+- Create a Blueprint with parent class `FunctionalTest` and place it in a test map (one map per area, e.g. `/Game/Tests/FTEST_Inventory`); save the map so the test is registered (a map saves as a whole: if it already had unsaved edits, use `{{ paths.uak }} save` so the on-disk map is backed up first).
 - Set up in `Event Prepare Test`, act in `Event Start Test`, check with the `Assert ...` nodes (`Assert True`, `Assert Equal (Integer)`, `Assert Is Valid`, ...), and end every path with `Finish Test` (`Succeeded` or `Failed`, plus a message). Set `Time Limit` so a stuck test fails instead of hanging.
 - Names come from the map path and the actor label: `/Game/Tests/FTEST_Inventory` with an actor labelled `Stack` is `Project.Functional Tests.Tests.FTEST_Inventory.Stack`. Maps under `/Game/Developers` are skipped by default.
 - Disable a test with its `Is Enabled` flag only with the human's agreement, and report it.

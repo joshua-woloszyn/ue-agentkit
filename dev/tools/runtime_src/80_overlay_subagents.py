@@ -1003,7 +1003,8 @@ _SHELL_READERS = frozenset(("cat", "head", "tail", "less", "more", "type", "get-
                             "jq", "nl"))
 _UAK_PLAIN = {
     "build": ("build", "Building the project"), "test": ("test", "Running tests"),
-    "editor": ("editor", "Starting the Unreal editor"), "py": ("editor", "Running a script in the Unreal editor"),
+    "editor": ("editor", "Starting the Unreal editor"), "save": ("editor", "Saving Unreal assets"),
+    "py": ("editor", "Running a script in the Unreal editor"),
     "console": ("editor", "Sending a command to the Unreal editor"),
     "graph-selftest": ("editor", "Checking the Blueprint tools"), "doctor": ("shell", "Checking the setup"),
     "impact": ("search", "Checking what depends on this"), "logs": ("read", "Reading the game's log"),
