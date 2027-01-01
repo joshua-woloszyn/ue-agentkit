@@ -8,9 +8,9 @@ Unreal Engine ready structure, rules, safety hooks, CLI tooling (`uak`), and a l
 
 Walkthrough video for **UE AgentKit 10.52** (desktop app, guided setup, local vs. shared Perforce mode, live overlay, safety rules, `uak` CLI, live editor link, and clean uninstall):
 
-[![Watch UE AgentKit 10.52 Walkthrough](https://raw.githubusercontent.com/joshua-woloszyn/ue-agentkit/media/UE_AgentKit_10.52_Demo_thumb.png)](https://github.com/joshua-woloszyn/ue-agentkit/blob/media/UE_AgentKit_10.52_Demo.mp4)
+[![Watch UE AgentKit 10.52 Walkthrough on YouTube](https://img.youtube.com/vi/QU6fTSzEeLk/maxresdefault.jpg)](https://youtu.be/QU6fTSzEeLk)
 
-*[Watch or download the UE AgentKit 10.52 walkthrough MP4 (3:42, 9.4 MB)](https://github.com/joshua-woloszyn/ue-agentkit/blob/media/UE_AgentKit_10.52_Demo.mp4) · [Captions (.srt)](https://github.com/joshua-woloszyn/ue-agentkit/blob/media/UE_AgentKit_10.52_Demo.srt) — hosted on the separate `media` branch so it is not included in the default download.*
+*[Watch the UE AgentKit 10.52 walkthrough on YouTube (3:42)](https://youtu.be/QU6fTSzEeLk)*
 
 ## What it sets up
 
