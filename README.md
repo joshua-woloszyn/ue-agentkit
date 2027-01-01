@@ -14,8 +14,8 @@ Walkthrough video for **UE AgentKit 10.52** (desktop app, guided setup, local vs
 
 ## What it sets up
 
-- **Hierarchical agent team:** a **Director** (main chat) that plans and delegates to **15 specialists** (gameplay, Blueprints, networking, UI, QA, code review, build tools, AI, world, tech art, audio, animation, rendering, read-only **Kit Doctor**, and **Housekeeper**).
-- **21 AI coding agents supported:** Claude Code, Codex, GitHub Copilot, Cursor, Google Antigravity (App, IDE, `agy`), Gemini CLI, Qwen Code, Factory Droid, Goose, OpenCode, Windsurf, Cline, Roo Code, Kilo Code, Devin, Kiro, Amp, Augment, Junie, Aider, and Continue.
+- **Hierarchical agent team:** a **Director** (main chat) that plans and delegates to up to **14 specialists**, depending on the project (gameplay, C++ systems, Blueprints, networking, abilities (GAS), AI, UI, tech art with animation and rendering, world building with audio, build tools, QA, code review, read-only **Kit Doctor**, and **Housekeeper**).
+- **21 AI coding agents supported:** Claude Code, Codex, GitHub Copilot, Cursor, Google Antigravity (App, IDE, `agy`), Gemini CLI, Qwen Code, Factory Droid, Goose, OpenCode, Devin (with Windsurf), Cline, Kilo Code, Kiro, Amp, Augment Code, JetBrains Junie, JetBrains AI Assistant, Zed, Aider, and Continue.
 - **Safety hooks in 9 agents:** Claude Code, Codex, Copilot, Cursor, Gemini CLI, Google Antigravity, Qwen Code, Factory Droid, and Goose. Per-project rules (`AgentKit/custom/hooks.json` and `AgentKit/custom/hooks/*.json`) are sealed in the app folder so edits behind your back cannot loosen them.
 - **Shared engine CLI (`uak`):** `build`, `test`, `check` (`headers`, `includes`, `analyze`, `assets`, `refs`), `editor` (`open|close|restart|cleanup|popups|popup`), `save`, `py`, `console`, `logs`, `impact`, `backup`, `start`, `cl`, `handoff`, `status`, `doctor`, `rules`, `tidy`, `overlay`, and more.
 - **Live editor & Blueprint graph access:** Epic's native MCP on UE 5.8+, `AgentKitBridge` Python MCP plugin on UE 4.26–5.7, and opt-in C++ `AgentKitGraph` plugin for programmatic Blueprint graph layout and editing on UE 4.26–5.7.
@@ -56,6 +56,7 @@ If your app is 10.3 or older, it still queries the old repository address (`ue-a
   - `dev/tools/`: test suite, fake engines/projects (`fixtures/`), art builders, bundler, and Windows installer builder.
   - `dev/*.md`: full user manual (`README.md`), `QUICKSTART.md`, `CHANGELOG.md`, `MAINTAINING.md`, `HISTORY.md`, and `OPEN_BUGS.md`.
 - `docs/` — Developer guides:
+  - [docs/DESIGN.md](docs/DESIGN.md): what each feature is for and why it is built the way it is.
   - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): system components, bundling, hook/seal security model, and plugins.
   - [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md): local dev workflow, running tests safely, and release packaging.
 
