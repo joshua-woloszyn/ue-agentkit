@@ -56,6 +56,7 @@ If your app is 10.3 or older, it still queries the old repository address (`ue-a
   - `dev/tools/`: test suite, fake engines/projects (`fixtures/`), art builders, bundler, and Windows installer builder.
   - `dev/*.md`: full user manual (`README.md`), `QUICKSTART.md`, `CHANGELOG.md`, `MAINTAINING.md`, `HISTORY.md`, and `OPEN_BUGS.md`.
 - `docs/` — Developer guides:
+  - [docs/DESIGN.md](docs/DESIGN.md): what each feature is for and why it is built the way it is.
   - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): system components, bundling, hook/seal security model, and plugins.
   - [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md): local dev workflow, running tests safely, and release packaging.
 

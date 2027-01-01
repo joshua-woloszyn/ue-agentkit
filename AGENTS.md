@@ -5,6 +5,7 @@ This repository holds the published releases (`releases/`) and the development f
 - **Using the kit:** see [README.md](README.md). Only `releases/UE_AgentKit_Setup_<version>.exe` or `releases/ue_agentkit_setup.cmd` goes to a user/project.
 - **Changing the kit:** follow the standing rules below, then read [dev/MAINTAINING.md](dev/MAINTAINING.md) for the code map, test suite, and packaging details (also see [dev/AGENT_FILE_STANDARDS.md](dev/AGENT_FILE_STANDARDS.md), [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md), and [dev/AGENTS.md](dev/AGENTS.md)).
 - **Talking to the owner:** use plain, short words; do not assume undocumented choices without asking.
+- **Why it is built this way:** see [docs/DESIGN.md](docs/DESIGN.md). Update it in the same change when a feature, a default or a big decision changes.
 
 ## Standing development rules
 
