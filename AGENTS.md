@@ -19,6 +19,7 @@ This repository holds the published releases (`releases/`) and the development f
 - Open a **Pull Request (PR)** against `main` for review. Never push, merge a PR, or publish without the owner's explicit request.
 - Merge PRs to `main` with a **squash merge** so each release is **one clean commit** (`UE AgentKit <version>`). No git tags or GitHub Releases unless asked.
 - Commit hygiene: use the owner's GitHub no-reply email (`214880322+joshua-woloszyn@users.noreply.github.com`), plain messages, and **no AI or `Co-Authored-By:` attribution lines**.
+- **Names on GitHub:** name every branch, commit, PR, issue and comment after its task (e.g., `docs/design-document`), and leave out any reference to the AI agent or tool that did the work (e.g., `claude/...`, session links, "Generated with ..."). If a tool already named the branch, rename it before pushing. Naming the agents the kit supports is fine when the change is about them.
 
 ### Publishing & version bumps (`+0.01`)
 - **Only publish when the owner explicitly asks.** Pushing `releases/latest.json` triggers the live in-app auto-updater for users within ~5 minutes.
