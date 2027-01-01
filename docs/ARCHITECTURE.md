@@ -11,7 +11,7 @@ dev/tree/
   src/agentkit/          Setup generator, 21 built-in agent adapters, wizard, desktop app, updater, companion, hook rules
   content/
     instructions/        Root guide templates (AGENTS.root.md, CLAUDE.md, AgentKit_README.md, footers)
-    roles/               Director + 15 specialist role definitions (YAML frontmatter + Markdown)
+    roles/               Director + 14 specialist role definitions (YAML frontmatter + Markdown)
     rules/               Modular UE & safety rules (ue-core, agent-safety, reporting, ue-cpp, ...)
     skills/              Slash-command & workflow skills (uak-build, uak-test, report, uak-impact, ...)
     runtime/             Per-project runtime copied into AgentKit/tools/ (uak_start.py, uak.py, overlay.py, art/)
