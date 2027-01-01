@@ -3036,7 +3036,46 @@ def _readonly_uak(args):
         return None             # 10.3: the project's rules, only read
     if sub == "cl" and not [x for x in more if not x.startswith("-")] and not flags & {"--new", "--reopen"}:
         return None
+    if sub == "editor" and more[:1] == ["popups"] and "--screenshot" not in flags:
+        return None
     return "deny", "`uak %s` changes the project, the editor or AgentKit's state" % sub
+
+
+def editor_popup_destructive_words(words):
+    """Describe a destructive `uak editor popup` shell command (`--allow-destructive` or a destructive `--click`
+    button label), or "" when safe or not a popup command."""
+    if not words:
+        return ""
+    w = [x.strip("\"'") for x in words if x.strip("\"'")]
+    if not w:
+        return ""
+    prog = _program_name(w[0])
+    args = w[1:]
+    if prog in _INTERPRETERS + ("cmd", "pwsh", "powershell", "env", "timeout"):
+        inner = next((i for i, a in enumerate(args) if not a.startswith("-") and a.lower() != "utf8"
+                      and _program_name(a) in _UAK_PROGRAMS), None)
+        if inner is None:
+            return ""
+        prog, args = "uak", args[inner + 1:]
+    if prog not in _UAK_PROGRAMS:
+        return ""
+    pos = [a for a in args if a not in ("--json", "--dry-run")]
+    if len(pos) < 2 or pos[0].lower() != "editor" or pos[1].lower() != "popup":
+        return ""
+    rest = pos[2:]
+    for i, tok in enumerate(rest):
+        low = tok.lower()
+        if low == "--allow-destructive":
+            return "--allow-destructive"
+        if low == "--click" and i + 1 < len(rest):
+            lbl = rest[i + 1]
+            if _DESTRUCTIVE_POPUP_BUTTON_RX.search(lbl):
+                return "--click '%s'" % lbl
+        elif low.startswith("--click="):
+            lbl = tok.split("=", 1)[1]
+            if _DESTRUCTIVE_POPUP_BUTTON_RX.search(lbl):
+                return "--click '%s'" % lbl
+    return ""
 
 
 def _sed_writes(script):

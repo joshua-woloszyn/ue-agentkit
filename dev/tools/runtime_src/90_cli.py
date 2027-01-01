@@ -601,6 +601,149 @@ def tidy_survey(project):
           "For each: keep your file (the Housekeeper deletes the .agentkit-new copy) or take setup's (you merge or "
           "replace it yourself; it may hold your own lines).", "housekeeper",
           [{"path": os.path.relpath(f[0], workspace).replace(os.sep, "/")} for f in new[:40]])
+
+    # 4b. custom rules & custom skills (read-only audit: flag built-in overrides, disabled checks, and review for contradictions)
+    managed_abs = set()
+    builtin_skill_ids = set()
+    mdoc = load_json_or(os.path.join(agentkit, "manifest.json"), {}) or {}
+    for ent in (mdoc.get("entries") if isinstance(mdoc, dict) and isinstance(mdoc.get("entries"), list) else []):
+        if not isinstance(ent, dict) or ent.get("kind") != "file":
+            continue
+        epath = str(ent.get("path") or "").strip()
+        if not epath:
+            continue
+        managed_abs.add(os.path.normcase(os.path.realpath(os.path.join(workspace, *epath.split("/")))))
+        managed_abs.add(os.path.normcase(os.path.realpath(os.path.join(project.dir, *epath.split("/")))))
+        m_sk = re.search(r"(?:^|/)skills/([^/]+)/SKILL\.md$", epath.replace("\\", "/"), re.I)
+        if m_sk:
+            builtin_skill_ids.add(m_sk.group(1).lower())
+    builtin_rule_ids = set()
+    rules_dir = os.path.join(agentkit, "rules")
+    if os.path.isdir(rules_dir):
+        for fn in os.listdir(rules_dir):
+            if fn.lower().endswith(".md"):
+                builtin_rule_ids.add(os.path.splitext(fn)[0].lower())
+
+    cr_files, cr_findings, cr_items = [], [], []
+    # AgentKit/custom/rules/*.md
+    for full, size, mtime in _tidy_files(os.path.join(custom, "rules")):
+        if not full.lower().endswith(".md") or os.path.basename(full).lower() == "readme.md":
+            continue
+        rel = os.path.relpath(full, project.dir).replace(os.sep, "/")
+        rid = os.path.splitext(os.path.basename(full))[0].lower()
+        overrides = rid in builtin_rule_ids
+        txt = (read_text(full) if size < 4 * 1024 * 1024 else "") or ""
+        lines = txt.count("\n") + (1 if txt and not txt.endswith("\n") else 0)
+        cr_files.append((full, size, mtime))
+        cr_items.append({"path": rel, "id": rid, "kind": "kit_custom_rule", "bytes": size, "lines": lines,
+                         "overrides_builtin": overrides})
+        if overrides:
+            cr_findings.append("%s overrides built-in rule `%s` (check for contradictions or stale lines)" % (rel, rid))
+        if size > TIDY_NOTES_BIG or lines > TIDY_NOTES_LINES:
+            cr_findings.append("%s is %d KB / %d lines (keep custom rules concise)" % (rel, max(1, size // 1024), lines))
+    # AgentKit/custom/hooks.json (only when the user added entries)
+    hooks_json = os.path.join(custom, "hooks.json")
+    if os.path.isfile(hooks_json):
+        hdoc = load_json_or(hooks_json, None)
+        if isinstance(hdoc, dict):
+            n_entries = sum(len(hdoc.get(k) or []) for k in CUSTOM_RULE_LISTS if isinstance(hdoc.get(k), list))
+            if n_entries:
+                try:
+                    st = os.stat(hooks_json)
+                    cr_files.append((hooks_json, st.st_size, st.st_mtime))
+                except OSError:
+                    pass
+                rel = os.path.relpath(hooks_json, project.dir).replace(os.sep, "/")
+                cr_items.append({"path": rel, "id": "hooks", "kind": "hook_lists", "entries": n_entries})
+                cr_findings.append("%s has %d custom hook rule(s)" % (rel, n_entries))
+    # AgentKit/custom/hooks/*.json (flag built-in checks switched off)
+    hooks_dir = os.path.join(custom, "hooks")
+    if os.path.isdir(hooks_dir):
+        for fn in sorted(os.listdir(hooks_dir)):
+            if not fn.lower().endswith(".json"):
+                continue
+            full = os.path.join(hooks_dir, fn)
+            sw = load_json_or(full, None)
+            if isinstance(sw, dict) and sw.get("on") is False:
+                try:
+                    st = os.stat(full)
+                    cr_files.append((full, st.st_size, st.st_mtime))
+                except OSError:
+                    pass
+                rel = os.path.relpath(full, project.dir).replace(os.sep, "/")
+                rid = os.path.splitext(fn)[0].lower()
+                cr_items.append({"path": rel, "id": rid, "kind": "hook_switch_off"})
+                cr_findings.append("%s switches off built-in safety check `%s`" % (rel, rid))
+    # Unmanaged host rule folders (.claude/rules, .agents/rules, .cursor/rules, .github/instructions, .kiro/steering, .cline/rules)
+    seen_cr = set(os.path.normcase(os.path.realpath(f[0])) for f in cr_files)
+    for rdir in (".claude/rules", ".agents/rules", ".cursor/rules", ".github/instructions", ".kiro/steering",
+                 ".cline/rules"):
+        for full, size, mtime in _tidy_files(os.path.join(workspace, *rdir.split("/"))):
+            if full.endswith(".agentkit-new") or os.path.basename(full).lower() == "readme.md":
+                continue
+            if not full.lower().endswith((".md", ".mdc", ".txt")):
+                continue
+            real = os.path.normcase(os.path.realpath(full))
+            if real in managed_abs or real in seen_cr:
+                continue
+            seen_cr.add(real)
+            rel = os.path.relpath(full, workspace).replace(os.sep, "/")
+            rid = os.path.splitext(os.path.basename(full))[0].lower()
+            cr_files.append((full, size, mtime))
+            cr_items.append({"path": rel, "id": rid, "kind": "host_custom_rule", "bytes": size})
+    if cr_files and not cr_findings:
+        cr_findings.append("%d custom rule file(s) active — review for staleness or contradictions with kit rules"
+                           % len(cr_files))
+    group("custom_rules", "Custom rules (AgentKit/custom/rules/, Project rules & host rules)", cr_files, cr_findings,
+          "Read-only review: the Housekeeper lists these custom rules and flags overrides or potential contradictions "
+          "against built-in kit rules, notes, or each other. You decide whether to amend or remove any (re-run setup "
+          "after changing AgentKit/custom/rules/).", "human", cr_items[:50])
+
+    cs_files, cs_findings, cs_items = [], [], []
+    # AgentKit/custom/skills/*/SKILL.md (and loose *.md)
+    for full, size, mtime in _tidy_files(os.path.join(custom, "skills")):
+        if not full.lower().endswith(".md") or os.path.basename(full).lower() == "readme.md":
+            continue
+        rel = os.path.relpath(full, project.dir).replace(os.sep, "/")
+        parent_name = os.path.basename(os.path.dirname(full)).lower()
+        sid = parent_name if os.path.basename(full).upper() == "SKILL.MD" else os.path.splitext(os.path.basename(full))[0].lower()
+        overrides = sid in builtin_skill_ids or sid.startswith("uak-") or sid == "report"
+        txt = (read_text(full) if size < 4 * 1024 * 1024 else "") or ""
+        lines = txt.count("\n") + (1 if txt and not txt.endswith("\n") else 0)
+        cs_files.append((full, size, mtime))
+        cs_items.append({"path": rel, "id": sid, "kind": "kit_custom_skill", "bytes": size, "lines": lines,
+                         "overrides_builtin": overrides})
+        if overrides:
+            cs_findings.append("%s overrides built-in skill `%s` (check for contradictions or drift)" % (rel, sid))
+        if size > 20 * 1024 or lines > 500:
+            cs_findings.append("%s is %d KB / %d lines (keep custom skills under 500 lines / 20 KB)"
+                               % (rel, max(1, size // 1024), lines))
+    # Unmanaged host skill folders (.claude/skills, .agents/skills, .cline/skills, .kiro/skills)
+    seen_cs = set(os.path.normcase(os.path.realpath(f[0])) for f in cs_files)
+    for sdir in (".claude/skills", ".agents/skills", ".cline/skills", ".kiro/skills"):
+        for full, size, mtime in _tidy_files(os.path.join(workspace, *sdir.split("/"))):
+            if full.endswith(".agentkit-new") or os.path.basename(full).upper() != "SKILL.MD":
+                continue
+            real = os.path.normcase(os.path.realpath(full))
+            if real in managed_abs or real in seen_cs:
+                continue
+            seen_cs.add(real)
+            rel = os.path.relpath(full, workspace).replace(os.sep, "/")
+            sid = os.path.basename(os.path.dirname(full)).lower()
+            shadows = sid in builtin_skill_ids or sid.startswith("uak-") or sid == "report"
+            cs_files.append((full, size, mtime))
+            cs_items.append({"path": rel, "id": sid, "kind": "host_custom_skill", "bytes": size,
+                             "overrides_builtin": shadows})
+            if shadows:
+                cs_findings.append("%s shadows built-in skill `%s`" % (rel, sid))
+    if cs_files and not cs_findings:
+        cs_findings.append("%d custom skill file(s) active — review for staleness or contradictions with kit skills"
+                           % len(cs_files))
+    group("custom_skills", "Custom skills (AgentKit/custom/skills/ & host skills)", cs_files, cs_findings,
+          "Read-only review: the Housekeeper lists these custom skills and flags overrides or potential contradictions "
+          "against built-in kit skills, rules, or each other. You decide whether to amend or remove any (re-run setup "
+          "after changing AgentKit/custom/skills/).", "human", cs_items[:50])
+
     # 5. the kit's own records: each through its own uak command, which the human confirms again
     backups = _tidy_files(backups_root(project))
     group("snapshots", "Snapshots (uak backup)", backups, [],
@@ -1010,15 +1153,37 @@ def build_parser(json_errors=False):
                    help="headless run uses the project's own Saved/ folder instead of an isolated one")
     p.add_argument("--timeout", type=int, default=None, help="seconds")
 
-    p = add("editor", cmd_editor, "open, close or restart the editor (close/restart check for unsaved work first)")
-    p.add_argument("action", nargs="?", default="open", choices=("open", "close", "restart"),
-                   help="open (default), close (only when nothing is unsaved), or restart")
+    p = add("editor", cmd_editor,
+            "open, close, restart, clean up crashed sessions, or inspect/handle popups for the Unreal editor")
+    p.add_argument("action", nargs="?", default="open",
+                   choices=("open", "close", "restart", "cleanup", "popups", "popup"),
+                   help="open (default), close, restart, cleanup (crashed/hung Unreal & CrashReportClient), "
+                        "popups (inspect dialogs), or popup (act on a popup)")
     p.add_argument("--map", default=None)
     p.add_argument("--no-mcp", action="store_true", help="do not start the native MCP server")
     p.add_argument("--save", action="store_true",
                    help="close/restart: back up and save unsaved editor assets/maps first (`uak save`)")
     p.add_argument("--timeout", type=int, default=None,
                    help="seconds to wait for the editor to close cleanly (default 30, or 20 for window close)")
+    p.add_argument("--screenshot", action="store_true",
+                   help="popups: save PNG screenshots of open Unreal popups under AgentKit/.local/popups/")
+    p.add_argument("--hwnd", type=int, default=None,
+                   help="popup: target window handle (from `uak editor popups`; optional when only one is open)")
+    p.add_argument("--click", default=None, metavar="LABEL",
+                   help="popup: click a named button on a Win32/UIA dialog")
+    p.add_argument("--key", default=None, metavar="KEY",
+                   help="popup: send a key (enter, esc, space, tab, y, n, arrows) to the popup")
+    p.add_argument("--click-at", dest="click_at", default=None, metavar="X,Y",
+                   help="popup: click pixel coordinates X,Y inside a Slate popup window")
+    p.add_argument("--close", action="store_true",
+                   help="popup: send polite WM_CLOSE to dismiss the popup")
+    p.add_argument("--allow-destructive", dest="allow_destructive", action="store_true",
+                   help="popup: permit destructive choices (Don't Save, Discard, Delete) after human approval "
+                        "(not required in autonomous mode)")
+    p.add_argument("--include-headless", dest="include_headless", action="store_true",
+                   help="cleanup: also terminate orphan UnrealEditor-Cmd processes not tracked as active jobs")
+    p.add_argument("--reopen", action="store_true",
+                   help="cleanup: relaunch the editor after cleaning up crashed/hung processes")
 
     p = add("save", cmd_save, "back up existing dirty .uasset/.umap files and save unsaved changes in the live editor")
     p.add_argument("assets", nargs="*", metavar="ASSET",

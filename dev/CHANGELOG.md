@@ -2,6 +2,26 @@
 
 Versioning rule (see `AGENTS.md` and `MAINTAINING.md`): only publish when the owner asks, and only bump the version by `+0.01` with two decimal places (`10.4` -> `10.41` -> ... -> `10.49` -> `10.50` -> `10.51`; `11.00` -> `11.01`) on push/ship/publish (or more when the owner asks). Versions are ordered as decimal numbers. Larger minor bumps need `--owner-approved-bump` and major bumps (`X.00`) need `--owner-approved-major` (without approval, `X.99` steps to `X.991`).
 
+## 10.54
+
+Fixes the phantom `"Director"` specialist badge when `uak now --who Director` is called, adds agent-facing Unreal crash cleanup (`uak editor cleanup`) and popup inspection/decision commands (`uak editor popups`, `uak editor popup`) with autonomy-gated destructive choices, makes **Always (no approval)** for spawning extra subagents take effect live without re-running setup, and adds read-only custom rules & custom skills contradiction review to cleanup notes and memory (`uak tidy` / `/uak-cleanup` / `housekeeper`).
+
+What generated projects get that differs from 10.53: updated `AgentKit/tools/uak_main.py` (`cmd_now` / `_activity_who` Director normalization, project-scoped `list_project_unreal_processes`, `uak editor cleanup|popups|popup` with pure-stdlib Win32 popup screenshot capture and autonomy-gated destructive choice enforcement in both runtime and hooks, live `spawn_agents` session-start announcement, `custom_rules` and `custom_skills` groups in `uak tidy`, and updated overlay activity labels), updated `AgentKit/tools/overlay.py` (`is_director` / `DIRECTOR_ALIASES` handling for legacy `uak-director` logs and `custom_rules` / `custom_skills` in `TIDY_TITLES`), updated rules/roles/skills (`agent-safety.md`, `ue-editor-link.md`, `director.md`, `housekeeper.md`, `uak-editor/SKILL.md`, `uak-cleanup/SKILL.md`), updated Project Rules label (`Always (no approval)` in `hookrules.py` / `profile.py`), updated `AgentKitBridge.uplugin` / `AgentKitGraph.uplugin` versions, and 10.54 version strings. Neither plugin's code changed: no rebuild is needed after this update. What an existing project must do: click "Update AgentKit to 10.54" in the app (or run the new setup file once).
+
+### Added
+- **Agent-facing Unreal crash cleanup & popup handling (`uak editor cleanup|popups|popup`, `uak-editor/SKILL.md`, `ue-editor-link.md`, `agent-safety.md`, `director.md`):**
+  - `uak editor cleanup [--include-headless] [--reopen]` terminates only **this project's** `CrashReportClient`/`CrashReportClientEditor`, attached `WerFault`, confirmed crashed/hung `UnrealEditor`, and crashed/orphan `UnrealEditor-Cmd` processes while preserving `Saved/Crashes/` for `uak logs --crash` and never force-killing a healthy, responding editor.
+  - `uak editor popups [--screenshot]` lists open Win32 dialogs (text + buttons), Unreal Slate popups (UIA + recent log hints + optional pure-stdlib PNG captures under `AgentKit/.local/popups/`), Crash Reporters, and hung editor windows (read-only; allowed for read-only roles without `--screenshot`).
+  - `uak editor popup [--hwnd ID] (--click LABEL | --key KEY | --click-at X,Y | --close) [--allow-destructive]` verifies the HWND belongs to this project's Unreal processes before acting. Destructive choices (*Don't Save*, *Discard*, *Delete*, confirming Delete dialogs, or blind `--key`/`--click-at` on Save/Delete dialogs) run without asking in `autonomous` mode and ask first by default in `balanced` / `ask` modes (enforced in both hooks and runtime).
+- **Live "Always (no approval)" for extra subagents (`75_hooks_policy.py`, `director.md`, `hookrules.py`, `profile.py`):** clarifies the mode label as **Always (no approval)** and announces the live `spawn_agents` setting from `AgentKit/project.json` on every session start so toggling it in Project Rules takes effect without re-running setup (isolated branch/worktree clones still ask first).
+- **Custom rules & custom skills contradiction review in cleanup (`90_cli.py`, `overlay.py`, `uak-cleanup/SKILL.md`, `housekeeper.md`):** `uak tidy` and the overlay cleanup summary surface active custom rules, custom skills, built-in overrides, `hooks.json` lists, and disabled hook checks; `/uak-cleanup` offers a read-only contradiction review by the Housekeeper so the user can decide whether to amend or remove any custom rules or skills (Housekeeper stays strictly read-only on rules/skills/hooks).
+
+### Fixed
+- [2] `uak now --who Director` rendered a phantom `"Director"` specialist badge in the Overlay `TEAM` panel - `uak.py` (`cmd_now`, `_activity_who`), `overlay.py` (`is_director`, `role_label`, `Feed.add`, `Board._feed_of`) - normalizes `director`, `uak-director`, `main`, and `unknown` to the main Director in new entries and renders legacy `"uak-director"` log lines cleanly without fabricating a specialist (severity 2).
+
+### Still open
+See `OPEN_BUGS.md`.
+
 ## 10.53
 
 Fixes update-banner button text clipping in the desktop app, adds separate views and side-by-side comparison for multi-option plans in the overlay and `uak report`, adds safe `uak editor close` / `uak editor restart` (checking unsaved changes and Play In Editor first, never force-killing), and adds `uak save` (Save All backed up automatically to `AgentKit/.local/backups/` before saving, plus `--save` for `uak editor close|restart`).

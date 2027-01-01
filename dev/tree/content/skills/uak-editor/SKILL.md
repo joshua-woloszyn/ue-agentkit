@@ -103,11 +103,19 @@ print("after:", asset.get_editor_property("damage"), "saved:", saved)
 - **Save Niagara and MetaSound assets before PIE:** newly created or modified Niagara systems and MetaSound graphs should be explicitly saved before launching PIE to avoid live-compile crashes.
 - **Change notifications & `_C` class paths:** mutate asset properties through `set_editor_property` (or C++ `Modify()` + `PostEditChangeProperty`) rather than raw memory/attribute edits, and remember a Blueprint asset path is `/Game/Path/BP_Foo` while its generated class path is `/Game/Path/BP_Foo.BP_Foo_C` (`load_blueprint_class`).
 
+### Crashed sessions & editor popups
+- **Clean up a crashed or hung Unreal session:** run `{{ paths.uak }} editor cleanup` (add `--include-headless` to clear orphan `UnrealEditor-Cmd` runs, or `--reopen` to relaunch once cleared).
+  - Closes/terminates this project's `CrashReportClient` / `WerFault` windows and confirmed hung/crashed `UnrealEditor` processes without deleting `Saved/Crashes/` (so `{{ paths.uak }} logs --crash` still works). Never force-kills a healthy, responding editor.
+- **Inspect blocking Unreal popups:** run `{{ paths.uak }} editor popups` (read-only; add `--screenshot` to save PNG captures under `AgentKit/.local/popups/` for Slate popups whose buttons aren't Win32 controls).
+- **Act on / decide a popup:** run `{{ paths.uak }} editor popup` (pass `--hwnd <ID>` when multiple popups are open) with one action:
+  - `--click "<Button>"` (Win32/UIA button), `--key <enter|esc|y|n|space|tab>`, `--click-at X,Y` (Slate coordinates from `--screenshot`), or `--close` (polite `WM_CLOSE`, e.g. close Crash Reporter without sending or cancel Save Content).
+  - **Destructive buttons** (`Don't Save`, `Discard`, `Delete`, or confirming a Delete/Save dialog blindly):{% if autonomy_autonomous %} allowed without asking in `autonomous` mode (report what you chose in your hand-back).{% else %} ask the human first at autonomy `{{ autonomy }}`, then re-run with `--allow-destructive` once approved (in `autonomous` mode no ask is needed).{% endif %}
+
 ## 5. Triage
 | Symptom | Fix |
 |---|---|
-| Connection refused / no server | Editor not running or link not started: section 1 |
-| Call times out | A modal dialog is open (ask the human to close it), the script is too long (split it), or the unfocused editor is throttled (Editor Preferences > General > Performance > Use Less CPU when in Background: off) |
+| Connection refused / no server | Editor not running or link not started: section 1 (if crashed/hung, run `{{ paths.uak }} editor cleanup --reopen` and `{{ paths.uak }} logs --crash`) |
+| Call times out | Check for a blocking modal dialog with `{{ paths.uak }} editor popups` (handle with `{{ paths.uak }} editor popup`), check if hung (`{{ paths.uak }} editor cleanup`), split long scripts, or turn off Background CPU Throttling |
 | `AttributeError` / property not found | Python names are snake_case; inspect with `print(dir(obj))` |
 | Asset not found | Use `/Game/Folder/Asset` object paths; list with {% if bridge %}`ue_find_assets`{% else %}`AssetTools` `find_assets` (`folder_path="/Game/Folder"`){% endif %} |
 {% if bridge %}

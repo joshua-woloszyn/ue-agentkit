@@ -22794,6 +22794,295 @@ def t_uak_save():
           (d_save_lbl, ro_save))
 
 
+def t_cleanup_sessions_director_spawn():
+    """10.54: phantom Director subagent fix (`uak now --who Director`), agent-facing Unreal crash cleanup and
+    popup inspection/decision (`uak editor cleanup|popups|popup`, destructive buttons autonomous-only without ask),
+    live `spawn_agents` ("Always (no approval)") sync, and custom rules/skills contradiction audit in cleanup."""
+    print("\n== 10.54: phantom Director fix, Unreal crash/popup uak actions, live spawn_agents, custom rules/skills cleanup")
+    proj, env = new_project("cs_1054")
+    rc, out = setup(proj, env, ["--yes", "--agents", "claude,antigravity", "--editor-link", "bridge",
+                                "--allow-editor-config", "--vcs", "none", "--delegation", "strict"], engine=E57)
+    check("CS-0 setup succeeds", rc == 0, out[-500:])
+    if rc != 0:
+        return
+
+    uak = load("uak_cs_1054", os.path.join(SRC, "content", "runtime", "uak.py"))
+    ov = load("ov_cs_1054", os.path.join(SRC, "content", "runtime", "overlay.py"))
+    hr = load("hr_cs_1054", os.path.join(SRC, "src", "agentkit", "hookrules.py"))
+
+    # CS-1: `uak now --who Director` (and aliases) never creates a phantom uak-director specialist
+    rc_n1, out_n1, _ = uak_run(proj, ["now", "Testing status", "--why", "repro", "--who", "Director"], env=env)
+    rc_n2, _, _ = uak_run(proj, ["now", "Second check", "--why", "repro2", "--who", "uak-director"], env=env)
+    env_dir = dict(env, UAK_ROLE="Director")
+    rc_n3, _, _ = uak_run(proj, ["now", "Env check", "--why", "repro3"], env=env_dir)
+    act_lines = [json.loads(ln) for ln in read(os.path.join(proj, "AgentKit", ".local", "activity.jsonl")).splitlines()
+                 if ln.strip()]
+    say_lines = [e for e in act_lines if e.get("kind") == "say"]
+    bad_who = [e.get("who") for e in say_lines if e.get("who")]
+
+    # Legacy log with "uak-director" also renders cleanly in overlay.py without phantom role or session misrouting
+    board = ov.Board(["uak-director", "uak-gameplay-engineer"])
+    board.add({"kind": "say", "session": "s_dir", "ts": 1000.0, "who": "uak-director",
+               "what": "Legacy line", "why": "legacy why"})
+    f_dir = board.feeds.get("s_dir")
+    check("CS-1 `uak now --who Director` writes empty who (never uak-director) and overlay.py handles legacy uak-director cleanly",
+          rc_n1 == 0 and rc_n2 == 0 and rc_n3 == 0 and len(say_lines) == 3 and not bad_who and
+          ov.role_label("uak-director") == "Director" and ov.is_director("Director") and
+          "uak-director" not in board.roles and f_dir is not None and
+          "uak-director" not in f_dir.roles and "uak-director" not in f_dir.worked and
+          (f_dir.say or {}).get("who") is None and f_dir.why_for(ov.DIRECTOR, 1001.0) == "legacy why",
+          (rc_n1, bad_who, board.roles, list(board.feeds.keys()), getattr(f_dir, "roles", None),
+           getattr(f_dir, "worked", None), getattr(f_dir, "say", None)))
+
+    # CS-2: Agent-facing Unreal crash cleanup (`uak editor cleanup`) & popup inspection/decision (`popups` / `popup`)
+    p_obj = uak.Project(proj)
+    proj_uproj = p_obj.uproject
+    # 2a. Strict project scoping in list_project_unreal_processes (ignores unrelated project's editor & crash reporter)
+    fake_raw_procs = [
+        {"pid": 1001, "ppid": 500, "name": "UnrealEditor.exe", "cmdline": 'UnrealEditor.exe "%s"' % proj_uproj},
+        {"pid": 1002, "ppid": 1001, "name": "CrashReportClientEditor.exe", "cmdline": "CrashReportClientEditor.exe -Unattended"},
+        {"pid": 1003, "ppid": 400, "name": "WerFault.exe", "cmdline": "WerFault.exe -u -p 1001 -s 42"},
+        {"pid": 1004, "ppid": 500, "name": "UnrealEditor-Cmd.exe", "cmdline": 'UnrealEditor-Cmd.exe "%s" -run=pythonscript' % proj_uproj},
+        {"pid": 2001, "ppid": 500, "name": "UnrealEditor.exe", "cmdline": 'UnrealEditor.exe "C:/Other/OtherGame.uproject"'},
+        {"pid": 2002, "ppid": 2001, "name": "CrashReportClientEditor.exe", "cmdline": 'CrashReportClientEditor.exe "C:/Other/Saved/Crashes/UECC-1"'},
+    ]
+    orig_list_all = uak._list_all_unreal_processes
+    orig_inspect_win = uak._inspect_project_windows
+    orig_perform = uak._win_popup_perform
+    orig_term = uak._terminate_pid
+    try:
+        uak._list_all_unreal_processes = lambda: list(fake_raw_procs)
+        scoped = uak.list_project_unreal_processes(p_obj)
+        scoped_pids = sorted(pr["pid"] for pr in scoped)
+        scoped_roles = dict((pr["pid"], pr["role"]) for pr in scoped)
+
+        # 2b. Destructive popup classifier & autonomy policy (autonomous allows without ask; balanced/ask refuse/ask)
+        pop_missing = {"hwnd": 111, "pid": 1001, "process": "UnrealEditor.exe", "role": "editor", "kind": "win32_dialog",
+                       "title": "Missing Modules", "class_name": "#32770", "hung": False, "rect": [0, 0, 400, 200],
+                       "text": ["Would you like to rebuild them now?"],
+                       "buttons": [{"label": "&Yes", "clean_label": "Yes", "ctrl_hwnd": 11, "ctrl_id": 6, "source": "win32"},
+                                   {"label": "&No", "clean_label": "No", "ctrl_hwnd": 12, "ctrl_id": 7, "source": "win32"}]}
+        pop_save = {"hwnd": 222, "pid": 1001, "process": "UnrealEditor.exe", "role": "editor", "kind": "slate_popup",
+                    "title": "Save Content", "class_name": "UnrealWindow", "hung": False, "rect": [0, 0, 500, 320],
+                    "text": ["Save modified assets?"],
+                    "buttons": [{"label": "Save Selected", "clean_label": "Save Selected", "source": "uia"},
+                                {"label": "Don't Save", "clean_label": "Don't Save", "source": "uia"},
+                                {"label": "Cancel", "clean_label": "Cancel", "source": "uia"}]}
+        pop_del = {"hwnd": 333, "pid": 1001, "process": "UnrealEditor.exe", "role": "editor", "kind": "win32_dialog",
+                   "title": "Confirm Delete", "class_name": "#32770", "hung": False, "rect": [0, 0, 400, 200],
+                   "text": ["Are you sure you want to delete BP_Hero?"],
+                   "buttons": [{"label": "Yes", "clean_label": "Yes", "ctrl_hwnd": 21, "ctrl_id": 6, "source": "win32"},
+                               {"label": "No", "clean_label": "No", "ctrl_hwnd": 22, "ctrl_id": 7, "source": "win32"}]}
+        pop_crash = {"hwnd": 444, "pid": 1002, "process": "CrashReportClientEditor.exe", "role": "crash_reporter",
+                     "kind": "crash_reporter", "title": "Unreal Engine Crash Reporter", "class_name": "UnrealWindow",
+                     "hung": False, "rect": [0, 0, 600, 400], "text": [],
+                     "buttons": [{"label": "Close Without Sending", "clean_label": "Close Without Sending", "source": "uia"}]}
+
+        d_miss_yes, _ = uak._popup_action_destructive(pop_missing, "click", "Yes")
+        d_crash_close, _ = uak._popup_action_destructive(pop_crash, "click", "Close Without Sending")
+        d_save_sel, _ = uak._popup_action_destructive(pop_save, "click", "Save Selected")
+        d_save_dont, _ = uak._popup_action_destructive(pop_save, "click", "Don't Save")
+        d_save_esc, _ = uak._popup_action_destructive(pop_save, "key", "esc")
+        d_save_enter, _ = uak._popup_action_destructive(pop_save, "key", "enter")
+        d_save_xy, _ = uak._popup_action_destructive(pop_save, "click_at", "250,280")
+        d_save_close, _ = uak._popup_action_destructive(pop_save, "close", "")
+        d_del_yes, _ = uak._popup_action_destructive(pop_del, "click", "Yes")
+        d_del_no, _ = uak._popup_action_destructive(pop_del, "click", "No")
+
+        # 2c. Runtime enforcement in _editor_popup_act across balanced vs autonomous
+        performed = []
+        uak._win_popup_perform = lambda hwnd, act, val, button_info=None, valid_pids=(): (
+            performed.append((hwnd, act, val)) or (True, "mock", True, ""))
+        uak._inspect_project_windows = lambda procs, project_name="": {
+            "popups": [pop_save, pop_del, pop_missing],
+            "main_windows": {1001: {"hwnd": 999, "pid": 1001, "title": "Unreal Editor", "enabled": False, "hung": False}},
+        }
+        ctx = uak.Context(None)
+        ctx._project = p_obj
+        parser = uak.build_parser()
+
+        # Balanced mode: safe click allowed; destructive Don't Save refused without --allow-destructive; allowed with flag
+        rc_ok_bal = uak.cmd_editor(ctx, parser.parse_args(["editor", "popup", "--hwnd", "111", "--click", "Yes"]))
+        bal_refused = False
+        try:
+            uak.cmd_editor(ctx, parser.parse_args(["editor", "popup", "--hwnd", "222", "--click", "Don't Save"]))
+        except uak.UakError as exc:
+            bal_refused = "autonomy level 'balanced'" in str(exc)
+        bal_del_refused = False
+        try:
+            uak.cmd_editor(ctx, parser.parse_args(["editor", "popup", "--hwnd", "333", "--click", "Yes"]))
+        except uak.UakError as exc:
+            bal_del_refused = "autonomy level 'balanced'" in str(exc)
+        rc_bal_approved = uak.cmd_editor(ctx, parser.parse_args(
+            ["editor", "popup", "--hwnd", "222", "--click", "Don't Save", "--allow-destructive"]))
+
+        # Autonomous mode: destructive Don't Save and Confirm Delete Yes run directly WITHOUT --allow-destructive
+        cfg_path = os.path.join(proj, "AgentKit", "project.json")
+        cfg_orig = json.loads(read(cfg_path))
+        cfg_auto = json.loads(read(cfg_path))
+        cfg_auto.setdefault("answers", {})["autonomy"] = "autonomous"
+        cfg_auto["autonomy"] = "autonomous"
+        write(cfg_path, json.dumps(cfg_auto, indent=2))
+        p_auto = uak.Project(proj)
+        ctx_auto = uak.Context(None)
+        ctx_auto._project = p_auto
+        rc_auto_dont = uak.cmd_editor(ctx_auto, parser.parse_args(["editor", "popup", "--hwnd", "222", "--click", "Don't Save"]))
+        rc_auto_del = uak.cmd_editor(ctx_auto, parser.parse_args(["editor", "popup", "--hwnd", "333", "--click", "Yes"]))
+
+        # 2d. Hook policy: destructive popup commands ask in balanced & ask, allow in autonomous; read-only role can only run `popups`
+        pol_auto = uak.HookPolicy(p_auto)
+        h_auto_dont, _ = pol_auto.decide(uak.HookCall("claude", "pre-tool", {
+            "tool_name": "Bash", "tool_input": {"command": 'AgentKit/tools/uak editor popup --click "Don\'t Save"'}}))
+        h_auto_flag, _ = pol_auto.decide(uak.HookCall("claude", "pre-tool", {
+            "tool_name": "Bash", "tool_input": {"command": "AgentKit/tools/uak editor popup --allow-destructive --key enter"}}))
+
+        write(cfg_path, json.dumps(cfg_orig, indent=2))
+        p_bal = uak.Project(proj)
+        pol_bal = uak.HookPolicy(p_bal)
+        h_bal_safe, _ = pol_bal.decide(uak.HookCall("claude", "pre-tool", {
+            "tool_name": "Bash", "tool_input": {"command": 'AgentKit/tools/uak editor popup --click "Yes"'}}))
+        h_bal_clean, _ = pol_bal.decide(uak.HookCall("claude", "pre-tool", {
+            "tool_name": "Bash", "tool_input": {"command": "AgentKit/tools/uak editor cleanup"}}))
+        h_bal_dont, _ = pol_bal.decide(uak.HookCall("claude", "pre-tool", {
+            "tool_name": "Bash", "tool_input": {"command": 'AgentKit/tools/uak editor popup --click "Don\'t Save"'}}))
+        h_bal_flag, _ = pol_bal.decide(uak.HookCall("claude", "pre-tool", {
+            "tool_name": "Bash", "tool_input": {"command": "AgentKit/tools/uak editor popup --allow-destructive --key enter"}}))
+        h_ro_popups, _ = pol_bal.decide(uak.HookCall("claude", "pre-tool", {
+            "tool_name": "Bash", "agent_type": "uak-code-reviewer",
+            "tool_input": {"command": "AgentKit/tools/uak editor popups --json"}}))
+        h_ro_shot, _ = pol_bal.decide(uak.HookCall("claude", "pre-tool", {
+            "tool_name": "Bash", "agent_type": "uak-code-reviewer",
+            "tool_input": {"command": "AgentKit/tools/uak editor popups --screenshot"}}))
+        h_ro_act, _ = pol_bal.decide(uak.HookCall("claude", "pre-tool", {
+            "tool_name": "Bash", "agent_type": "uak-code-reviewer",
+            "tool_input": {"command": "AgentKit/tools/uak editor popup --close"}}))
+        h_ro_clean, _ = pol_bal.decide(uak.HookCall("claude", "pre-tool", {
+            "tool_name": "Bash", "agent_type": "uak-code-reviewer",
+            "tool_input": {"command": "AgentKit/tools/uak editor cleanup"}}))
+
+        # 2e. `uak editor cleanup`: kills crash reporter + WerFault + crashed/hung editor, NEVER kills healthy editor
+        killed_pids = []
+        uak._terminate_pid = lambda pid, polite_hwnd=None, grace=3.0: (killed_pids.append(pid) or (True, "mock_kill"))
+        ctx_bal = uak.Context(None)
+        ctx_bal._project = p_bal
+        # Case A: healthy responsive editor (pid 1010) + crash reporter from earlier crash (pid 1002, unattached)
+        uak._list_all_unreal_processes = lambda: [
+            {"pid": 1010, "ppid": 500, "name": "UnrealEditor.exe", "cmdline": 'UnrealEditor.exe "%s"' % proj_uproj},
+            {"pid": 1002, "ppid": 9999, "name": "CrashReportClientEditor.exe", "cmdline": 'CrashReportClientEditor.exe "%s"' % proj_uproj},
+            {"pid": 1004, "ppid": 500, "name": "UnrealEditor-Cmd.exe", "cmdline": 'UnrealEditor-Cmd.exe "%s" -run=pythonscript' % proj_uproj},
+        ]
+        uak._inspect_project_windows = lambda procs, project_name="": {
+            "popups": [pop_crash],
+            "main_windows": {1010: {"hwnd": 888, "pid": 1010, "title": "Unreal Editor", "enabled": True, "hung": False}},
+        }
+        rc_clean_a = uak.cmd_editor(ctx_bal, parser.parse_args(["editor", "cleanup"]))
+        killed_a = list(killed_pids)
+        killed_pids.clear()
+
+        # Case B: crashed editor (pid 1001, CrashReportClient attached + WerFault) + hung headless (pid 1004)
+        uak._list_all_unreal_processes = lambda: list(fake_raw_procs)
+        uak._inspect_project_windows = lambda procs, project_name="": {
+            "popups": [pop_crash, {"hwnd": 555, "pid": 1004, "process": "UnrealEditor-Cmd.exe", "role": "headless",
+                                   "kind": "win32_dialog", "title": "Assertion failed", "hung": True, "text": [], "buttons": []}],
+            "main_windows": {1001: {"hwnd": 777, "pid": 1001, "title": "Unreal Editor", "enabled": False, "hung": True}},
+        }
+        rc_clean_b = uak.cmd_editor(ctx_bal, parser.parse_args(["editor", "cleanup"]))
+        killed_b = sorted(killed_pids)
+
+        # 2f. Pure-stdlib PNG writer produces valid PNG signature & chunks
+        test_png = os.path.join(proj, "AgentKit", ".local", "popups", "test_shot.png")
+        uak._write_rgb_png(test_png, 2, 2, b"\xff\x00\x00\x00\xff\x00\x00\x00\xff\xff\xff\xff")
+        png_bytes = open(test_png, "rb").read()
+        png_ok = png_bytes.startswith(b"\x89PNG\r\n\x1a\n") and b"IHDR" in png_bytes and b"IEND" in png_bytes
+    finally:
+        uak._list_all_unreal_processes = orig_list_all
+        uak._inspect_project_windows = orig_inspect_win
+        uak._win_popup_perform = orig_perform
+        uak._terminate_pid = orig_term
+
+    check("CS-2 `uak editor cleanup|popups|popup` is project-scoped, protects healthy editors, and gates destructive popup choices by autonomy",
+          scoped_pids == [1001, 1002, 1003, 1004] and scoped_roles[1002] == "crash_reporter" and scoped_roles[1003] == "werfault" and
+          (not d_miss_yes and not d_crash_close and not d_save_sel and not d_save_esc and not d_save_close and not d_del_no) and
+          (d_save_dont and d_save_enter and d_save_xy and d_del_yes) and
+          rc_ok_bal == 0 and bal_refused and bal_del_refused and rc_bal_approved == 0 and
+          rc_auto_dont == 0 and rc_auto_del == 0 and
+          h_auto_dont == "allow" and h_auto_flag == "allow" and
+          h_bal_safe == "allow" and h_bal_clean == "allow" and h_bal_dont == "ask" and h_bal_flag == "ask" and
+          h_ro_popups == "allow" and h_ro_shot == "deny" and h_ro_act == "deny" and h_ro_clean == "deny" and
+          rc_clean_a == 0 and killed_a == [1002] and
+          rc_clean_b == 0 and killed_b == [1001, 1002, 1003, 1004] and png_ok,
+          (scoped_pids, (d_save_dont, d_del_yes, d_save_esc, d_crash_close),
+           (bal_refused, bal_del_refused, rc_auto_dont, rc_auto_del),
+           (h_auto_dont, h_auto_flag, h_bal_safe, h_bal_clean, h_bal_dont, h_bal_flag),
+           (h_ro_popups, h_ro_shot, h_ro_act, h_ro_clean), (killed_a, killed_b, png_ok)))
+
+    # CS-3: Live `spawn_agents` ("Always (no approval)") works without re-running setup; branch/worktree still asks
+    hr.set_spawn_agents(proj, "always")
+    p_live = uak.Project(proj)
+    ctx_txt = uak._session_context(p_live)
+    pol = uak.HookPolicy(p_live)
+    d_def, _ = pol.decide(uak.HookCall("antigravity", "pre-tool", {
+        "tool_name": "define_subagent", "tool_input": {"name": "custom-auditor", "enable_write_tools": False}}))
+    d_inv_ok, _ = pol.decide(uak.HookCall("antigravity", "pre-tool", {
+        "tool_name": "invoke_subagent", "tool_input": {"Subagents": [{"TypeName": "research", "Role": "Scout"}]}}))
+    d_inv_br, _ = pol.decide(uak.HookCall("antigravity", "pre-tool", {
+        "tool_name": "invoke_subagent", "tool_input": {"Subagents": [
+            {"TypeName": "research", "Role": "Scout", "Workspace": "branch"}]}}))
+    d_wt, _ = pol.decide(uak.HookCall("claude", "pre-tool", {
+        "tool_name": "Agent", "tool_input": {"subagent_type": "Explore", "isolation": "worktree"}}))
+    dir_md = read(os.path.join(proj, "AgentKit", "roles", "director.md"))
+    always_label = dict((row[0], row[1]) for row in hr.SPAWN_AGENT_MODES).get("always")
+    check("CS-3 `Always (no approval)` announces live in session context, skips in-workspace prompts, and keeps branch/worktree asking",
+          always_label == "Always (no approval)" and
+          "Spawning extra agents: always (in-workspace extra subagents allowed without asking" in ctx_txt and
+          d_def == "allow" and d_inv_ok == "allow" and d_inv_br == "ask" and d_wt == "ask" and
+          "session-start hook announces a different live value" in dir_md,
+          (always_label, ctx_txt[:300], d_def, d_inv_ok, d_inv_br, d_wt))
+
+    # CS-4: `uak tidy`, `overlay.tidy_summary`, `uak-cleanup`, and `housekeeper.md` cover custom rules/skills (read-only)
+    write(os.path.join(proj, "AgentKit", "custom", "rules", "ue-cpp.md"), "# Override C++ rule\nAlways do X.\n")
+    write(os.path.join(proj, "AgentKit", "custom", "rules", "team-style.md"), "# Team style\nUse prefixes.\n")
+    write(os.path.join(proj, "AgentKit", "custom", "hooks.json"),
+          json.dumps({"never_touch": ["Content/Locked/**"], "ask_touch": [], "never_run": [], "ask_run": []}))
+    write(os.path.join(proj, "AgentKit", "custom", "hooks", "binary-assets.json"), json.dumps({"on": False}))
+    write(os.path.join(proj, ".claude", "rules", "extra-team.md"), "# Extra host rule\n")
+    write(os.path.join(proj, "AgentKit", "custom", "skills", "uak-build", "SKILL.md"), "---\nname: uak-build\n---\nOverride.\n")
+    write(os.path.join(proj, "AgentKit", "custom", "skills", "my-tool", "SKILL.md"), "---\nname: my-tool\n---\nCustom.\n")
+    write(os.path.join(proj, ".agents", "skills", "extra-helper", "SKILL.md"), "---\nname: extra-helper\n---\nExtra.\n")
+
+    rc_td, out_td, _ = uak_run(proj, ["tidy", "--json"], env=env)
+    doc_td = json.loads(out_td[out_td.index("{"):])
+    groups = dict((g["key"], g) for g in doc_td.get("groups", []))
+    cr = groups.get("custom_rules") or {}
+    cs = groups.get("custom_skills") or {}
+    summary_txt = ov.tidy_summary(doc_td)
+
+    cleanup_skill = read(os.path.join(proj, ".claude", "skills", "uak-cleanup", "SKILL.md"))
+    editor_skill = read(os.path.join(proj, ".claude", "skills", "uak-editor", "SKILL.md"))
+    hk_role = read(os.path.join(proj, "AgentKit", "roles", "housekeeper.md"))
+    # Housekeeper hook wall stays strictly intact on custom rules/skills
+    d_hk_rule, _ = pol.decide(uak.HookCall("claude", "pre-tool", {
+        "tool_name": "Edit", "agent_type": "uak-housekeeper",
+        "tool_input": {"file_path": os.path.join(proj, "AgentKit", "custom", "rules", "team-style.md")}}))
+    d_hk_skill, _ = pol.decide(uak.HookCall("claude", "pre-tool", {
+        "tool_name": "Edit", "agent_type": "uak-housekeeper",
+        "tool_input": {"file_path": os.path.join(proj, "AgentKit", "custom", "skills", "my-tool", "SKILL.md")}}))
+
+    check("CS-4 `uak tidy` and cleanup docs report custom rules/skills (no user-side crashed_sessions) while keeping Housekeeper read-only",
+          rc_td == 0 and cr.get("files") == 5 and cr.get("who") == "human" and
+          any("overrides built-in rule `ue-cpp`" in f for f in cr.get("findings", [])) and
+          any("switches off built-in safety check `binary-assets`" in f for f in cr.get("findings", [])) and
+          cs.get("files") == 3 and cs.get("who") == "human" and
+          any("overrides built-in skill `uak-build`" in f for f in cs.get("findings", [])) and
+          "crashed_sessions" not in groups and
+          "Custom rules:" in summary_txt and "Custom skills:" in summary_txt and
+          "custom_rules" in cleanup_skill and "contradictions" in cleanup_skill and
+          "editor cleanup" in editor_skill and "editor popups" in editor_skill and "editor popup" in editor_skill and
+          "Custom rules and custom skills (read-only audit only)" in hk_role and
+          d_hk_rule == "deny" and d_hk_skill == "deny",
+          (cr, cs, list(groups.keys()), summary_txt[:300], d_hk_rule, d_hk_skill))
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -22837,7 +23126,8 @@ def main():
                t_1046_antigravity_and_ephemeral, t_1047_antigravity_hardening, t_1049_kit_problems,
                t_1050_codex_astra, t_ue5_skills, t_prompt_facts_and_role_refs,
                t_wave2_runtime_and_backup, t_wave3_setup_json_hooks, t_wave4_rules_and_overlay,
-               t_wave5_readonly_editor_mcp, t_plan_options, t_editor_close_restart, t_uak_save):
+               t_wave5_readonly_editor_mcp, t_plan_options, t_editor_close_restart, t_uak_save,
+               t_cleanup_sessions_director_spawn):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

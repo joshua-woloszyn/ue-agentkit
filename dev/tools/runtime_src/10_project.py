@@ -996,6 +996,157 @@ def editor_state(project):
     return EditorState(False)
 
 
+_UNREAL_ALL_WIN_NAMES = (
+    "UnrealEditor.exe", "UE4Editor.exe",
+    "UnrealEditor-Cmd.exe", "UE4Editor-Cmd.exe",
+    "CrashReportClient.exe", "CrashReportClientEditor.exe",
+    "WerFault.exe",
+)
+_WERFAULT_PID_RX = _rx(r"(?:^|\s)[/-]p\s+(\d+)\b", re.I)
+
+
+def _list_all_unreal_processes():
+    """Return [{"pid", "ppid", "name", "cmdline"}] for Unreal Editor, commandlets, CrashReportClient, and WerFault."""
+    rows = []
+    if IS_WINDOWS:
+        filt = " OR ".join("Name=''%s''" % n for n in _UNREAL_ALL_WIN_NAMES)
+        script = ("Get-CimInstance -ClassName Win32_Process -Filter '%s' | "
+                  "ForEach-Object { [string]$_.ProcessId + '|' + [string]$_.ParentProcessId + '|' + "
+                  "[string]$_.Name + '|' + [string]$_.CommandLine }" % filt)
+        rc, text = capture(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], timeout=30)
+        if rc == 0:
+            for line in text.splitlines():
+                parts = line.split("|", 3)
+                if len(parts) == 4 and parts[0].strip().isdigit():
+                    ppid = int(parts[1].strip()) if parts[1].strip().isdigit() else 0
+                    rows.append({
+                        "pid": int(parts[0].strip()),
+                        "ppid": ppid,
+                        "name": parts[2].strip(),
+                        "cmdline": parts[3].strip(),
+                    })
+            return rows
+        if which("wmic"):
+            for name in _UNREAL_ALL_WIN_NAMES:
+                rc, text = capture(["wmic", "process", "where", "name='%s'" % name, "get",
+                                    "ProcessId,ParentProcessId,CommandLine", "/format:list"], timeout=20)
+                cur = {}
+                for line in text.replace("\r", "").splitlines():
+                    if not line.strip():
+                        if cur.get("pid"):
+                            rows.append(cur)
+                        cur = {}
+                    elif line.startswith("CommandLine="):
+                        cur["cmdline"] = line[len("CommandLine="):]
+                    elif line.startswith("ParentProcessId=") and line[len("ParentProcessId="):].strip().isdigit():
+                        cur["ppid"] = int(line[len("ParentProcessId="):].strip())
+                    elif line.startswith("ProcessId=") and line[len("ProcessId="):].strip().isdigit():
+                        cur["pid"] = int(line[len("ProcessId="):].strip())
+                        cur["name"] = name
+                        cur.setdefault("ppid", 0)
+                        cur.setdefault("cmdline", "")
+                if cur.get("pid"):
+                    rows.append(cur)
+        return rows
+    rc, out = capture(["ps", "axww", "-o", "pid=,ppid=,command="])
+    rx = re.compile(r"(UnrealEditor-Cmd|UE4Editor-Cmd|UnrealEditor|UE4Editor|CrashReportClientEditor|CrashReportClient)")
+    for line in out.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3 or not parts[0].isdigit():
+            continue
+        m = rx.search(parts[2].split(" -")[0])
+        if not m:
+            continue
+        rows.append({
+            "pid": int(parts[0]),
+            "ppid": int(parts[1]) if parts[1].isdigit() else 0,
+            "name": m.group(1),
+            "cmdline": parts[2].strip(),
+        })
+    return rows
+
+
+def _crash_dir_matches_project(cmdline, project):
+    """True when a CrashReportClient command line points to a crash folder whose CrashContext belongs to `project`."""
+    if not cmdline:
+        return False
+    pdir = project.dir.replace("\\", "/").lower().rstrip("/")
+    pname = (project.name or "").lower()
+    if pdir and pdir in cmdline.replace("\\", "/").lower():
+        return True
+    if project.uproject and cmdline_mentions_project(cmdline, project.uproject):
+        return True
+    if pname and re.search(r'(?:^|[\s"\'/=:\\-])(?:ue-)?%s(?=["\'\s/\\,;.]|$)' % re.escape(pname),
+                           cmdline, re.I):
+        return True
+    # Check any crash folder path token on the command line for CrashContext.runtime-xml
+    for tok in re.findall(r'"([^"]+)"|(\S+)', cmdline):
+        cand = (tok[0] or tok[1] or "").strip().rstrip("\\/")
+        if not cand or cand.startswith("-"):
+            continue
+        xml = os.path.join(cand, "CrashContext.runtime-xml") if os.path.isdir(cand) else ""
+        if xml and os.path.isfile(xml):
+            try:
+                with open(xml, "rb") as f:
+                    raw = f.read(16384)
+                head = raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8", "replace").lower()
+            except Exception:  # noqa: BLE001
+                head = ""
+            if head and ((pname and (("<gamename>ue-%s<" % pname) in head or ("<gamename>%s<" % pname) in head or
+                                     ("<projectname>%s<" % pname) in head)) or
+                         (pdir and pdir in head.replace("\\", "/"))):
+                return True
+    return False
+
+
+def list_project_unreal_processes(project):
+    """Project-scoped Unreal processes: [{"pid", "ppid", "name", "role", "cmdline", "target_pid"}].
+    Roles: 'editor', 'headless', 'crash_reporter', 'werfault'. Strictly limited to `project`."""
+    if not project.uproject:
+        return []
+    raw = _list_all_unreal_processes()
+    out = []
+    project_pids = set()
+    deferred_crash = []
+    deferred_wer = []
+    for row in raw:
+        name = str(row.get("name") or "")
+        low = name.lower()
+        cmd = str(row.get("cmdline") or "")
+        pid = int(row.get("pid") or 0)
+        ppid = int(row.get("ppid") or 0)
+        if not pid:
+            continue
+        if low.startswith(("unrealeditor-cmd", "ue4editor-cmd")):
+            if cmdline_mentions_project(cmd, project.uproject):
+                out.append({"pid": pid, "ppid": ppid, "name": name, "role": "headless",
+                            "cmdline": cmd, "target_pid": None})
+                project_pids.add(pid)
+        elif low.startswith(("unrealeditor", "ue4editor")):
+            if cmdline_mentions_project(cmd, project.uproject):
+                role = "headless" if _NON_INTERACTIVE_RX.search(cmd) else "editor"
+                out.append({"pid": pid, "ppid": ppid, "name": name, "role": role,
+                            "cmdline": cmd, "target_pid": None})
+                project_pids.add(pid)
+        elif low.startswith("crashreportclient"):
+            deferred_crash.append((pid, ppid, name, cmd))
+        elif low.startswith("werfault"):
+            deferred_wer.append((pid, ppid, name, cmd))
+    for pid, ppid, name, cmd in deferred_crash:
+        attached = ppid if ppid in project_pids else None
+        if attached is not None or _crash_dir_matches_project(cmd, project):
+            out.append({"pid": pid, "ppid": ppid, "name": name, "role": "crash_reporter",
+                        "cmdline": cmd, "target_pid": attached})
+            project_pids.add(pid)
+    for pid, ppid, name, cmd in deferred_wer:
+        m = _WERFAULT_PID_RX.search(cmd)
+        target = int(m.group(1)) if m else None
+        if (target and target in project_pids) or ppid in project_pids:
+            out.append({"pid": pid, "ppid": ppid, "name": name, "role": "werfault",
+                        "cmdline": cmd, "target_pid": target or (ppid if ppid in project_pids else None)})
+    return out
+
+
 def _newest_file(folder, names):
     """(name, mtime) of the most recently modified of `names` in `folder`; (None, -1.0) when none is readable."""
     best, when = None, -1.0

@@ -1048,7 +1048,10 @@ def describe_shell(command):
                 ed_act = next((x.lower() for x in args[args.index(sub) + 1:] if not x.startswith("-")), "open")
                 kind = "editor"
                 what = {"close": "Closing the Unreal editor",
-                        "restart": "Restarting the Unreal editor"}.get(ed_act, "Starting the Unreal editor")
+                        "restart": "Restarting the Unreal editor",
+                        "cleanup": "Cleaning up a crashed Unreal session",
+                        "popups": "Checking Unreal editor popups",
+                        "popup": "Handling an Unreal editor popup"}.get(ed_act, "Starting the Unreal editor")
             else:
                 kind, what = _UAK_PLAIN.get(sub, ("shell", "Checking the project's state"))
             rest = [a for a in args[args.index(sub) + 1:] if not a.startswith("-")] if sub in args else []
@@ -1401,9 +1404,12 @@ def describe_call(call, project):
     return {"kind": "think", "what": "Working", "detail": _plain(tool, 40)}
 
 
+_DIRECTOR_NAMES = frozenset(("director", "uak-director", "main", "unknown", ""))
+
+
 def _activity_who(call):
-    who = _who(call)
-    return "" if who in ("director", "unknown", "") else who
+    who = str(_who(call) or "").strip()
+    return "" if who.lower() in _DIRECTOR_NAMES else who
 
 
 # -- 9.8: what each edit changed, for the overlay --------------------------------------------------------------------
@@ -3349,15 +3355,18 @@ def cmd_now(ctx, a):
         raise UakError('say what you are doing in a few plain words: uak now "Adding a key check to the door" '
                        '--why "the door must stay shut without the red key"', EXIT_USAGE)
     inferred = _infer_shell_entry(p) or {}
-    ephemeral = bool(getattr(a, "ephemeral", False) or inferred.get("ephemeral"))
-    who = str(a.who or os.environ.get("UAK_ROLE") or "").strip()
-    if who:
-        if not ephemeral and not who.lower().startswith("uak-"):
-            who = "uak-" + who.lower()
-    elif inferred.get("who"):
-        who = str(inferred.get("who") or "").strip()
-    aid = _norm_actor_id(getattr(a, "id", "") or inferred.get("id") or "")
-    label = _plain(getattr(a, "label", "") or inferred.get("label") or "", 40)
+    raw_who = str(a.who or os.environ.get("UAK_ROLE") or "").strip()
+    explicit_director = bool(raw_who and raw_who.lower() in _DIRECTOR_NAMES)
+    ephemeral = False if explicit_director else bool(getattr(a, "ephemeral", False) or inferred.get("ephemeral"))
+    if explicit_director:
+        who = ""
+    elif raw_who:
+        who = ("uak-" + raw_who.lower()) if (not ephemeral and not raw_who.lower().startswith("uak-")) else raw_who
+    else:
+        inf_who = str(inferred.get("who") or "").strip()
+        who = "" if inf_who.lower() in _DIRECTOR_NAMES else inf_who
+    aid = "" if explicit_director else _norm_actor_id(getattr(a, "id", "") or inferred.get("id") or "")
+    label = "" if explicit_director else _plain(getattr(a, "label", "") or inferred.get("label") or "", 40)
     if not OUT.dry_run:
         entry = {"kind": "say", "what": what, "why": _plain(a.why, 160), "who": who}
         if aid:
