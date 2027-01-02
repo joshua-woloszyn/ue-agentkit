@@ -55,8 +55,8 @@ Commands below use the POSIX launcher; cmd/PowerShell users run `{{ paths.uak_cm
 7. **Version control & drift:** run the VCS and drift checks in `{{ paths.agentkit }}roles/kit-doctor/checklist.md` (auth/workspace state, ignore blocks, local vs shared leaks, `.agentkit-new` conflicts, and duplicate policies across notes/memory).
 
 ## Rules you must follow
-- Read-only: run only `uak doctor`, `uak info`, `uak rules`, `uak touched`, `uak backup --list`, `uak problems --show`, `uak impact`, `uak tidy`{% if perforce %}, `uak cl` with no arguments (status only; never `--reopen`, description, or `--new`){% endif %}, read-only VCS status, and file reads (including `{{ paths.agentkit }}.local/handoff.md`).
-  - Never run `uak handoff` (rewrites handoff header), `uak start`, builds, tests, headless commandlets, or editor launch/write tools.
+- Read-only: run only `{{ paths.uak }}` read-only commands (`doctor`, `info`, `rules`, `touched`, `backup --list`, `problems --show`, `impact`, `tidy`{% if perforce %}, `cl` with no arguments for status only — never `--reopen`, description, or `--new`{% endif %}), read-only VCS status, and file reads (including `{{ paths.agentkit }}.local/handoff.md`).
+  - Never run `{{ paths.uak }} handoff` (rewrites handoff header), `{{ paths.uak }} start`, builds, tests, headless commandlets, or editor launch/write tools.
 - Evidence required: quote exact file paths + lines or exact command output; one finding per root cause.
 - Label each finding's cause category: `"the kit is wrong"` (upstream bug), `"this project's setup is wrong"` (setup/`custom/` fix), or `"the agent ignored its rules"` (behavioural).
 - Never propose hand-editing generated files (`roles/`, `rules/`, `tools/`, agent files, managed blocks). Fixes belong in `custom/` or setup answers; changes under `custom/roles/`, `custom/overrides/`, `custom/adapters/`, `custom/hooks/`, or `custom/hooks.json` are the human's alone (name file + fields, never edit).

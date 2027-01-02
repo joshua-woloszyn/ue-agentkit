@@ -1,6 +1,6 @@
 ---
 name: uak-data-assets
-description: "Use when designing data-driven content pipelines, choosing between UPrimaryDataAsset, UDataTable/UCurveTable and FInstancedStruct, implementing async asset loading with TSoftObjectPtr/TSoftClassPtr and FStreamableManager, configuring UAssetManager scan directories and Asset Bundles in DefaultGame.ini, or verifying cook inclusion."
+description: "Use when designing data-driven content: PrimaryDataAsset, DataTable, InstancedStruct, soft refs, bundles."
 roles: [gameplay-engineer, systems-engineer, blueprint-engineer]
 ---
 # Data Assets, Asset Manager and async loading

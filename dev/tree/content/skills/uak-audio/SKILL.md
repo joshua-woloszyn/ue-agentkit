@@ -1,6 +1,6 @@
 ---
 name: uak-audio
-description: "Use when building or debugging Unreal audio with MetaSounds, Quartz, Submixes and Audio Modulation: preventing MetaSound pin-type crash bugs, save-before-PIE, UAudioComponent pooling and lifetime, attenuation and concurrency voice budgets, submix effects, and quantized Quartz triggering."
+description: "Use when building UE audio: MetaSounds, Quartz, Submixes, Audio Modulation, pooling, and voice budgets."
 requires: ["features:metasounds"]
 roles: [tech-artist, world-builder, gameplay-engineer]
 ---

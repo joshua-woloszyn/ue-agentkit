@@ -1,6 +1,6 @@
 ---
 name: uak-editor
-description: "Use when you need the running Unreal Editor - starting it, checking the unreal-mcp link, querying or changing assets, Blueprints, level actors or the selection through its tools (native toolsets, or editor Python and console commands over the AgentKitBridge link) - and for the headless Python fallback when the editor is closed."
+description: "Use when starting the UE Editor, checking unreal-mcp, inspecting/editing assets/actors, or running Python."
 requires: [editor_link]
 ---
 # Drive the live editor ({{ engine.label }})

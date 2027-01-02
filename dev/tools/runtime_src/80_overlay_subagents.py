@@ -2738,10 +2738,81 @@ def report_facts(ctx, project, as_json=False):
     return EXIT_OK
 
 
+def _is_wsl():
+    """True when running inside Windows Subsystem for Linux (where the Windows desktop app or WSLg can show windows)."""
+    if IS_WINDOWS or sys.platform == "darwin":
+        return False
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    try:
+        return "microsoft" in read_text("/proc/version").lower()
+    except (OSError, IOError):
+        return False
+
+
+def _can_show_overlay_window(project):
+    """(can_show, reason): whether the human has a way to see the overlay window (or desktop app / phone companion)
+    for this project. When False, `uak report` tells the agent it may show the report in chat."""
+    if not overlay_on(project):
+        return False, "overlay is switched off in this project"
+    if overlay_running(project) or app_running():
+        return True, "running"
+    if not IS_WINDOWS and sys.platform != "darwin" and not _is_wsl() and not has_screen():
+        return False, "no display is available in this session"
+    if app_command():
+        return True, "app available"
+    try:
+        import importlib.util
+        if importlib.util.find_spec("tkinter") is not None:
+            return True, "available"
+    except (ImportError, ValueError, AttributeError):
+        pass
+    if overlay_python(project):
+        return True, "available"
+    return False, "no Python with tkinter is available"
+
+
+def _autofill_report_header(project, body, planned=False):
+    """O10: if a finished report starts with a bare `Task: <title>` (no ` | ` metadata fields), auto-fill the standard
+    VCS branch/changelist, `finished`, elapsed time, and specialist runs from project state. Already-formatted headers
+    and planned reports stay byte-identical."""
+    if planned or not body:
+        return body
+    lines = body.split("\n", 1)
+    first = lines[0]
+    if " | " in first:
+        return body
+    session = load_session(project)
+    vcs = project_vcs_kind(project)
+    if vcs == "perforce":
+        cl = session.get("task_cl") if isinstance(session.get("task_cl"), dict) else None
+        vcs_part = ("changelist %s" % cl["number"]) if (cl and cl.get("number")) else "no changelist"
+    elif vcs == "git":
+        rc, out = capture(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=project.dir, timeout=5)
+        br = (out or "").strip().splitlines()[0] if rc == 0 and (out or "").strip() else ""
+        vcs_part = ("branch %s" % br) if (br and br != "HEAD") else "no branch"
+    elif vcs == "plastic":
+        vcs_part = "no branch"
+    else:
+        vcs_part = "no version control"
+    parts = [first.rstrip(), vcs_part, "finished"]
+    since = session.get("task_started")
+    if since:
+        entries = [e for e in read_touched(project) if str(e.get("t", "")) >= since and e.get("event") != "trimmed"]
+        summary = touched_summary(project, entries, since=since)
+        if summary.get("elapsed"):
+            parts.append(summary["elapsed"])
+        runs = summary.get("runs") or {}
+        if runs:
+            parts.append("runs: " + ", ".join("%s %d" % (k, v) for k, v in sorted(runs.items())))
+    new_first = " | ".join(parts)
+    return new_first + ("\n" + lines[1] if len(lines) > 1 else "")
+
+
 def cmd_report(ctx, a):
-    """7.8: the report of the task (the `report` skill), attached to the task in the overlay window, never written into
-    the chat: `uak report` reads it from stdin or --file (`--plan`: the planned report, `--option`: one plan option);
-    `--facts` prints what it is built from; `--show` prints the last one."""
+    """7.8 / 10.55 (M15, O10): the report of the task (the `report` skill), attached to the task in the overlay window
+    (or allowed in chat when no overlay window can open): `uak report` reads it from stdin or --file (`--plan`: the
+    planned report, `--option`: one plan option); `--facts` prints what it is built from; `--show` prints the last."""
     p = ctx.project()
     opt = _plain(getattr(a, "option", None) or "", 24)
     if opt and not a.plan:
@@ -2797,6 +2868,7 @@ def cmd_report(ctx, a):
     if not _REPORT_HEAD_RX.match(body.split("\n", 1)[0]):
         raise UakError("this is not a %s: its first line is the \"Task: ...\" line of the `report` skill's template; "
                        "nothing was attached" % what, EXIT_USAGE)
+    body = _autofill_report_header(p, body, planned=bool(a.plan))
     if OUT.dry_run:
         if a.json:
             OUT.result({"ok": True, "dry_run": True, "plan": bool(a.plan), "option": opt or None,
@@ -2805,14 +2877,18 @@ def cmd_report(ctx, a):
             OUT.text("would attach the %s (%d lines) to the task in the overlay window" % (what, body.count("\n") + 1))
         return EXIT_OK
     attach_report(p, body, planned=a.plan, session=os.environ.get(SESSION_ENV, ""), option=opt or None)
+    win_ok, win_why = _can_show_overlay_window(p)
     if a.json:
         OUT.result({"ok": True, "plan": bool(a.plan), "option": opt or None, "attached": True,
-                    "lines": body.count("\n") + 1, "overlay_on": bool(overlay_on(p))})
+                    "lines": body.count("\n") + 1, "overlay_on": bool(overlay_on(p)),
+                    "window_available": win_ok, "show_in_chat": not win_ok, "window_reason": win_why})
         return EXIT_OK
-    OUT.text("The %s is attached to the task in the overlay window. Do not repeat it in the chat." % what)
-    if not overlay_on(p):
-        OUT.text("(The overlay is switched off in this project: `uak report --show%s` prints it.)" % (
-            " --plan" if a.plan else ""))
+    if win_ok:
+        OUT.text("The %s is attached to the task in the overlay window. Do not repeat it in the chat." % what)
+    else:
+        OUT.text("The %s was saved, but no overlay window can open here (%s). Show the %s in the chat so the human "
+                 "can see it." % (what, win_why, what))
+        OUT.text("(Run `AgentKit/tools/uak report --show%s` to print it later.)" % (" --plan" if a.plan else ""))
     return EXIT_OK
 
 
@@ -4430,7 +4506,6 @@ def name_subagent(project, call):
                 call.actor_label = str(rec.get("label") or "").strip()
                 call.actor_ephemeral = bool(rec.get("ephemeral"))
                 call.subagent_readonly = bool(rec.get("readonly"))
-                call.subagent_defined_write = bool(rec.get("defined_write"))
                 call.parent_id = str(rec.get("parent") or call.root_conversation_id or "")
                 now_ts = time.time()
                 if call.event in ("pre-tool", "post-tool") and (

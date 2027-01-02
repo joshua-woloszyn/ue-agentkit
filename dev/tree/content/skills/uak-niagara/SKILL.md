@@ -1,6 +1,6 @@
 ---
 name: uak-niagara
-description: "Use when authoring, wiring or optimizing Niagara VFX systems: duplicating working template emitters, User. namespace parameters, CPU vs GPU simulation targets and fixed GPU bounds, ENCPoolMethod component pooling, UNiagaraEffectType scalability, save-before-PIE crash prevention, and profiling with stat Niagara and fx.Niagara.DumpComponents."
+description: "Use when authoring/optimizing Niagara VFX: template emitters, User params, GPU bounds, pooling, stats."
 requires: ["features:niagara"]
 roles: [tech-artist]
 ---

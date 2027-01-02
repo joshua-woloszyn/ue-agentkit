@@ -208,8 +208,8 @@ def _check_id(item, warnings):
 # Frontmatter keys that hold id lists and may be patched additively in an override: `skills+: [x]` appends,
 # `skills-: [y]` removes, `skills: [...]` still replaces the whole list (frontmatter.py; AgentKit/custom/README.md).
 LIST_KEYS = ("skills", "rules", "requires", "applies_to", "owns")
-# 7.8: skills the kit renamed: an override written for the old name still means the skill
-SKILL_RENAMES = {"touched-files-list": "report"}
+# 7.8 / 10.55 (O1): skills the kit renamed or folded: an override written for the old name still means the skill
+SKILL_RENAMES = {"touched-files-list": "report", "uak-map": "uak-impact"}
 
 
 def _list_for(key, value):
@@ -387,7 +387,7 @@ def select(facts, answers, custom_dir=None, strict=False):
     for skill in skills.values():
         targets = _id_list(skill.meta.get("roles"), warnings, "`roles:` of skill %s" % skill.id)
         if skill.meta.get("all_roles"):
-            targets = list(roles)
+            targets = [r for r in roles if not (skill.id == "uak-impact" and r == "housekeeper")]
         for ident in targets:
             if ident not in roles:
                 if ident not in known_roles and warnings is not None:
@@ -531,9 +531,12 @@ def role_rules(role, rules):
 
 
 def role_rules_section(role, rules, facts):
-    """Markdown appended to a role body: the rule files this role must read (adapters write role.body as is)."""
+    """Markdown appended to a role body: the rule files this role must read (and on-demand skill names for
+    specialists, so Claude Code loads skills on demand instead of preloading every SKILL.md into context)."""
     ids = role.meta.get("rules") or []
-    if not ids and role.meta.get("tier") == "director":
+    skill_ids = role.meta.get("skills") or []
+    is_director = role.meta.get("tier") == "director"
+    if not ids and is_director:
         return ""
     base = facts["paths"]["agentkit"] + "rules/"
     lines = ["## Rules for this role", "Read the matching rule file before you work in that area:"]
@@ -546,6 +549,8 @@ def role_rules_section(role, rules, facts):
         guide = ("`%s`" % facts["root_guide"]) if facts.get("root_guide_local") else "the root `AGENTS.md`"
         lines.append("- Always on (in %s: summarized there, or linked under More rules when the file had no room; then read it): %s"
                      % (guide, ", ".join("`%s%s.md`" % (base, ident) for ident in always)))
+    if not is_director and skill_ids:
+        lines.append("- Skills (load on demand when relevant): %s" % ", ".join("`%s`" % s for s in skill_ids))
     return "\n".join(lines) + "\n"
 
 

@@ -2612,7 +2612,6 @@ class HookCall(object):
         self.actor_label = ""
         self.actor_ephemeral = False
         self.subagent_readonly = False
-        self.subagent_defined_write = False
         self.who = ""
         for key in spec["who_keys"]:
             if isinstance(self.payload.get(key), str) and self.payload[key]:

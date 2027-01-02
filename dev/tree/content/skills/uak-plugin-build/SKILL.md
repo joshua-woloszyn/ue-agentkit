@@ -1,6 +1,6 @@
 ---
 name: uak-plugin-build
-description: "Use when building, packaging or releasing the Unreal plugin in this repository - RunUAT BuildPlugin through uak package or per engine install, targeting several engine versions from one source tree, fixing errors that appear only in BuildPlugin or on another engine version, and checking .uplugin hygiene (module types, loading phases, platform lists, plugin dependencies, versions) before distribution or a Fab/Marketplace submission."
+description: "Use when building/packaging a standalone UE plugin via uak package (BuildPlugin) and checking .uplugin."
 requires: [plugin_project]
 ---
 # Build and package the plugin {{ project.name }}

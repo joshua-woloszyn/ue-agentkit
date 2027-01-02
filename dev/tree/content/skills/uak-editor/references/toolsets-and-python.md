@@ -33,9 +33,14 @@ Runs via `ue_run_python` (editor open) or `{{ paths.uak }} py FILE --headless` (
 {% endif %}
 ```python
 import unreal
+{% if ue5 %}
 eas = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+actors = eas.get_all_level_actors()
+{% else %}
+actors = unreal.EditorLevelLibrary.get_all_level_actors()
+{% endif %}
 with unreal.ScopedEditorTransaction("AgentKit: tag lights"):
-    for a in eas.get_all_level_actors():
+    for a in actors:
         if isinstance(a, unreal.PointLight):
             a.set_editor_property("tags", list(a.tags) + ["Tuned"])
 ```
@@ -52,14 +57,14 @@ with unreal.ScopedEditorTransaction("AgentKit: tag lights"):
   - {% if graph_plugin %}AgentKitGraph is installed (`unreal.AgentKitGraphLibrary`{% if bridge %} and `ue_graph_*`{% endif %}): export/import copy-paste text, move nodes, comment boxes, RPC/replication flags, compile{% if bridge %}, and `ue_graph_screenshot`{% endif %} (`uak-graph-text` skill).{% else %}Without AgentKitGraph (enable via setup `--graph-plugin`), write paste-able graph text (`uak-graph-text` skill) or numbered steps.{% endif %}{% if native_mcp, graph_plugin %} With the editor open use `BlueprintTools`; run `AgentKitGraphLibrary` via `{{ paths.uak }} py FILE --headless`{% if engine>=5.9 %} (or `execute_python` on 5.9){% endif %} for comments/layout.{% elif native_mcp %} Use `BlueprintTools` (`create_node`, `connect_pins`, `write_graph_dsl`).{% endif %}
   - {% if graph_plugin %}Run `{{ paths.uak }} graph-selftest` after compiling the plugin or engine/kit updates (Director or Blueprint writer only, never read-only roles; `{{ paths.uak }} doctor` shows the last result). Missing `AgentKitGraphLibrary` functions mean a stale binary: save/close editor, run full `{{ paths.uak }} build`, run `{{ paths.uak }} graph-selftest`, then reopen.{% endif %}
 {% if !native_mcp %}
-- Lost error text: bool+out functions return `None` on failure and drop the message; read `ue_log_tail` (`errors_only`) or `{{ paths.uak }} logs --errors` right after.
-- Unreadable properties (node positions, function graphs, non-instance-editable variables, unexposed settings): report them as unreadable rather than guessing.
+- Lost error text: bool+out functions return `None` on failure; read `ue_log_tail` (`errors_only`) or `{{ paths.uak }} logs --errors` right after.
+- Unreadable properties (node positions, function graphs, non-instance-editable variables, unexposed settings): report as unreadable instead of guessing.
 {% endif %}
-- `BlueprintInternalUseOnly` functions (`Ease`, `BeginDeferredActorSpawnFromClass`) cannot be called or pasted; use their editor nodes.
-- Generated extras: new override graphs auto-wire a `Parent` call; new child Blueprints include disabled placeholder events — inspect and clean them.
-- Re-imported custom events lose RPC flags if the compiled class still has the old function: delete the old event, compile, then import.
-- Graph text traps: rotator defaults use `Pitch,Yaw,Roll`; `ForLoop`/`ForEachLoop` exec pins differ; missing target functions import pinless; impure calls wired only as values are pruned on compile.
-- Never run a headless editor (`{{ paths.uak }} py FILE --headless`, `-run=` commandlet, `UnrealEditor-Cmd`) while this project is open: on exit it overwrites `Saved/Config/<Platform>Editor/*.ini` (`{{ paths.uak }} test` routes through the link; `uak test --headless` isolates `Saved/`).
+- `BlueprintInternalUseOnly` functions (`Ease`, `BeginDeferredActorSpawnFromClass`) cannot be called/pasted; use their editor nodes.
+- Generated extras: new override graphs auto-wire `Parent`; new child Blueprints add disabled placeholder events — inspect and clean them.
+- Re-imported custom events lose RPC flags if the compiled class still has the old function: delete old event, compile, then import.
+- Graph text traps: rotators use `Pitch,Yaw,Roll`; `ForLoop`/`ForEachLoop` exec pins differ; missing targets import pinless; impure calls wired only as values prune on compile.
+- Never run a headless editor (`{{ paths.uak }} py FILE --headless`, `-run=`, `UnrealEditor-Cmd`) while open: on exit it overwrites `Saved/Config/<Platform>Editor/*.ini` (`{{ paths.uak }} test` uses the link; `--headless` isolates `Saved/`).
 {% if perforce %}
-- Perforce scripted saves: with the editor's Perforce provider enabled, scripted saves of new or existing assets open them in the default changelist (even with auto-add off){% if hooks %} and bypass the touched-files log{% endif %}. Run `{{ paths.uak }} cl` after scripted saves, move only this task's files with `{{ paths.uak }} cl --reopen <file>`, and leave the human's files in the default changelist.
+- Perforce scripted saves: with editor Perforce on, scripted saves open assets in the default changelist{% if hooks %} and bypass the touched-files log{% endif %}. Run `{{ paths.uak }} cl`, move only this task's files (`{{ paths.uak }} cl --reopen <file>`), and leave the human's files in default.
 {% endif %}

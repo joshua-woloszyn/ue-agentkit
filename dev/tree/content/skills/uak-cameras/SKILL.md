@@ -1,6 +1,6 @@
 ---
 name: uak-cameras
-description: "Use when building or debugging Unreal gameplay cameras: USpringArmComponent and first/third-person rigs, APlayerCameraManager view-target blends (SetViewTargetWithBlend), UCameraModifier stacks, UCameraShakeBase shakes, FOV and ultrawide aspect-ratio constraints, split-screen cameras, and UE5's Gameplay Cameras plugin."
+description: "Use when building/debugging UE cameras: SpringArm, PlayerCameraManager blends, modifiers, shakes, FOV."
 requires: ["!plugin_project"]
 roles: [gameplay-engineer, blueprint-engineer]
 ---
@@ -36,7 +36,7 @@ Commands below use the POSIX launcher; cmd/PowerShell users run `{{ paths.uak_cm
 - **Check plugin maturity & version first (`uak-api-check`):** inspect `<EngineRoot>/Engine/Plugins/Cameras/GameplayCameras/GameplayCameras.uplugin` (`IsExperimentalVersion` / `IsBetaVersion`) and local headers before adopting it — node classes and C++ APIs changed significantly across UE 5.4–5.9. Only migrate an existing camera stack to `GameplayCameras` when the project already uses it or the human explicitly chooses it.
 {% endif %}
 
-## 5. Verification
+## {% if ue5 %}5{% else %}4{% endif %}. Verification
 - Live/PIE debug console: `showdebug camera` (shows active ViewTarget, POV location/rotation/FOV, active camera modifiers, and blend weights), `show Collision` (check `ECC_Camera` boom probe).
 - {% if cpp %}Run `{{ paths.uak }} build` and automation tests covering view-target blends, pitch clamping, and modifier stacking/removal (`{{ paths.uak }} test`).{% else %}Compile touched Blueprints and run PIE / functional tests (`{{ paths.uak }} test`).{% endif %}
 - Visually verify framing, wall-collision behavior, and ultrawide/aspect-ratio framing via `uak-visual-check`, and have the human playtest live camera feel and motion comfort.

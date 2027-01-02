@@ -1,6 +1,6 @@
 ---
 name: uak-test
-description: "Use when you need to run Unreal automation tests headless or in the live editor, choose a test filter, write a new test (simple automation test, Automation Spec, functional test or CQTest), or triage failing, timing-out or missing tests and decide whether the code or the test is wrong."
+description: "Use when running, writing, or triaging UE automation, spec, CQTest, or functional tests via uak test."
 ---
 # Automation tests ({{ engine.label }})
 

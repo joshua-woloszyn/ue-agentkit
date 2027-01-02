@@ -1,6 +1,6 @@
 ---
 name: uak-graph-text
-description: "Use when you must create, change, lay out or comment Blueprint graph nodes, pins and wires on an engine without a native graph toolset: read and write graphs as the editor's copy-paste text through the AgentKitGraph plugin (ue_graph_* tools or unreal.AgentKitGraphLibrary), or write a paste-able text file for the human when the plugin is not installed. Covers the text format, the workflow, and the import pitfalls."
+description: "Use when reading, editing, laying out, or commenting Blueprint graphs via AgentKitGraph or graph text."
 requires: [blueprints]
 roles: [blueprint-engineer, gameplay-engineer, ui-engineer, gas-engineer, ai-engineer, network-engineer, qa-engineer, world-builder, tech-artist]
 ---

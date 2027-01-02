@@ -1,6 +1,6 @@
 ---
 name: uak-mp-test
-description: "Use when multiplayer behavior must be tested for real - running a local dedicated or listen server plus N clients, adding network emulation (lag, loss), correlating server and client logs, setting up multiplayer PIE, or hunting authority and replication bugs that only appear with separate processes, latency or late joiners."
+description: "Use when running local dedicated/listen server + clients via uak server/clients with net emulation."
 requires: [multiplayer]
 ---
 # Local multiplayer testing

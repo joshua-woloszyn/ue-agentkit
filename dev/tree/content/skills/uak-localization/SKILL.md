@@ -1,6 +1,6 @@
 ---
 name: uak-localization
-description: "Use when writing, auditing or gathering localizable text in Unreal: enforcing FText with LOCTEXT/NSLOCTEXT and String Tables, catching FText::FromString bugs that break translation, culture-aware vs culture-invariant formatting, running GatherText without dirtying unrelated assets, and testing with pseudo-localization."
+description: "Use when writing, auditing, or gathering localizable UE text: FText, LOCTEXT, String Tables, GatherText."
 requires: ["features:localization"]
 roles: [ui-engineer, gameplay-engineer, code-reviewer]
 ---

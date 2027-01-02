@@ -1,6 +1,6 @@
 ---
 name: uak-editor-tools
-description: "Use when building Unreal Editor tooling, UEditorSubsystem, IDetailCustomization, UToolMenus extensions, Editor Utility Widgets, Commandlets, or UE 5.8/5.9 custom C++/Python Unreal MCP ToolsetDefinition tools and project agent skills while keeping editor code strictly out of Runtime modules."
+description: "Use when building UE Editor tooling: UEditorSubsystem, DetailCustomization, ToolMenus, Commandlets, MCP."
 roles: [build-tools-engineer, systems-engineer]
 ---
 # Editor tooling and custom Unreal MCP toolsets
@@ -34,7 +34,7 @@ Verify exact class/macro headers in `<EngineRoot>/Engine/Plugins/` (`ModelContex
 - **Project/plugin skills (`UAgentSkill` / `Skills/`):** keep project-specific editor workflows registered as project skills (or in `{{ paths.agentkit }}custom/skills/`) aligned with AgentKit safety rules — never bypass read-only or confirmation walls.
 {% endif %}
 
-## 4. Verification
+## {% if engine>=5.8 %}4{% else %}3{% endif %}. Verification
 - {% if cpp %}Close the editor, run `{{ paths.uak }} build` (and verify a **Game** target or cook check so no editor header leaked into Runtime!), then run `{{ paths.uak }} test` and inspect `{{ paths.uak }} logs --errors`.{% else %}Compile the Editor Utility Widget/Blueprint, verify zero shipping asset references it (`{{ paths.uak }} check refs`), and confirm clean execution in the editor with zero `LogBlueprint` errors.{% endif %}
 {% if engine>=5.8 %}
 - For custom MCP tools, verify discovery via `list_toolsets` / `{{ mcp_describe }}` and test a read-only probe call before shipping.

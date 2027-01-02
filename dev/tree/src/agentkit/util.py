@@ -197,10 +197,7 @@ def rmtree_force(path):
 
 def resolve_path(path):
     """Absolute, normalized, symlink- and junction-resolved path (also for paths that do not exist yet)."""
-    path = os.path.abspath(path)
-    if not IS_WINDOWS or sys.version_info >= (3, 8):
-        return os.path.realpath(path)
-    return _resolve_windows37(path)
+    return os.path.realpath(os.path.abspath(path))
 
 
 def file_identity(path):
@@ -216,41 +213,6 @@ def file_identity(path):
     except (OSError, ValueError):
         pass
     return ("path", os.path.normcase(resolve_path(path)))
-
-
-def _strip_long_prefix(path):
-    if path.startswith("\\\\?\\UNC\\"):
-        return "\\\\" + path[8:]
-    if path.startswith("\\\\?\\"):
-        return path[4:]
-    return path
-
-
-def _resolve_windows37(path, hops=0):
-    """os.path.realpath on Windows before 3.8 ignores symlinks and junctions: resolve the longest existing prefix
-    with GetFinalPathNameByHandle, follow a dangling symlink by hand, and append the parts that do not exist yet."""
-    try:
-        import nt
-        final = nt._getfinalpathname
-    except (ImportError, AttributeError):
-        return os.path.normpath(path)
-    head, tail = os.path.normpath(path), []
-    while True:
-        if os.path.exists(head):
-            try:
-                head = _strip_long_prefix(final(head))
-            except OSError:
-                pass
-            break
-        if os.path.islink(head) and hops < 40:     # dangling symlink: where would a write through it land?
-            target = os.path.join(os.path.dirname(head), _strip_long_prefix(os.readlink(head)))
-            return _resolve_windows37(os.path.join(target, *tail), hops + 1)
-        parent = os.path.dirname(head)
-        if parent == head:
-            break
-        tail.insert(0, os.path.basename(head))
-        head = parent
-    return os.path.normpath(os.path.join(head, *tail))
 
 
 _DRIVE = re.compile(r"^[A-Za-z]:")

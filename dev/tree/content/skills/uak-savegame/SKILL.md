@@ -1,6 +1,6 @@
 ---
 name: uak-savegame
-description: "Use when implementing or auditing SaveGame slots, actor/profile serialization, or schema migrations across game patches: USaveGame, AsyncSaveGameToSlot/AsyncLoadGameFromSlot, SaveGame UPROPERTY serialization with FObjectAndNameAsStringProxyArchive, FCustomVersion schema upgrades, banning raw UObject* refs in saves, and round-trip automation tests."
+description: "Use when implementing/auditing USaveGame async save/load, SaveGame serialization, and FCustomVersion."
 roles: [gameplay-engineer, systems-engineer]
 ---
 # SaveGame, serialization and schema versioning

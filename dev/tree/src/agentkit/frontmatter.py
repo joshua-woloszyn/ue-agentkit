@@ -126,11 +126,12 @@ def _scalar(value):
     return value
 
 
-# "@" may not start a plain YAML scalar (reserved indicator), and "," breaks inline lists, so both are quoted
+# "@" may not start a plain YAML scalar (reserved indicator); inside inline flow lists, "," must also be quoted
 _PLAIN_SAFE = re.compile(r"^[A-Za-z0-9_./()+-][A-Za-z0-9 _./@()+'-]*$")
+_PLAIN_SAFE_SCALAR = re.compile(r"^[A-Za-z0-9_./()+-][A-Za-z0-9 _./@()+,'-]*$")
 
 
-def quote(value):
+def quote(value, in_list=False):
     """Serialize a scalar for YAML output (also valid for most agents' frontmatter parsers)."""
     if value is True:
         return "true"
@@ -141,7 +142,8 @@ def quote(value):
     if isinstance(value, int):
         return str(value)
     text = str(value)
-    if _PLAIN_SAFE.match(text) and text.lower() not in ("true", "false", "null", "yes", "no", "on", "off") \
+    pat = _PLAIN_SAFE if in_list else _PLAIN_SAFE_SCALAR
+    if pat.match(text) and text.lower() not in ("true", "false", "null", "yes", "no", "on", "off") \
             and not re.match(r"^-?\d", text) and not text.endswith(" ") and text != "-" and not text.startswith("- "):
         return text
     esc = (text.replace("\\", "\\\\").replace('"', '\\"')
@@ -156,7 +158,7 @@ def dump(meta):
         if value is None:
             continue
         if isinstance(value, (list, tuple)):
-            lines.append("%s: [%s]" % (key, ", ".join(quote(v) for v in value)))
+            lines.append("%s: [%s]" % (key, ", ".join(quote(v, in_list=True) for v in value)))
         else:
             lines.append("%s: %s" % (key, quote(value)))
     lines.append("---")

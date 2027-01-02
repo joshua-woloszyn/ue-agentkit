@@ -1,6 +1,6 @@
 ---
 name: uak-pcg
-description: "Use when building, extending or debugging UE5 Procedural Content Generation (PCG) graphs: deterministic seeds, exclusion volumes, World Partitioned PCG grids, custom C++ UPCGSettings/IPCGElement or Blueprint PCG nodes, runtime vs editor generation, and profiling point density and instanced mesh cost."
+description: "Use when building/debugging UE5 PCG graphs: seeds, exclusion volumes, partitioned grids, custom nodes."
 requires: ["features:pcg"]
 roles: [world-builder]
 ---

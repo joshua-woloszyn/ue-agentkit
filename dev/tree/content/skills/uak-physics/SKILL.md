@@ -1,6 +1,6 @@
 ---
 name: uak-physics
-description: "Use when configuring Chaos Physics, collision channels and presets, line/sweep/overlap traces, Hit vs Overlap events, rigid bodies and constraints, or debugging collision mismatches with pxvis collision and show Collision."
+description: "Use when configuring Chaos Physics, collision channels/presets, traces, Hit vs Overlap, constraints, pxvis."
 roles: [gameplay-engineer, systems-engineer]
 ---
 # Chaos Physics and collision

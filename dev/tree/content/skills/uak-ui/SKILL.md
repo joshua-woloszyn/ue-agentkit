@@ -1,6 +1,6 @@
 ---
 name: uak-ui
-description: "Use when building or debugging UMG widgets, Slate widgets, CommonUI menus/layer stacks, or MVVM ViewModels: CreateWidget owning-player context, BindWidget/BindWidgetOptional, NativeConstruct/NativeDestruct delegate cleanup, InvalidationBox/RetainerBox, virtualized ListView/TileView, CommonUI gamepad focus routing, and MVVM bindings over Tick."
+description: "Use when building/debugging UMG/Slate widgets, CommonUI layer stacks, gamepad focus, and MVVM ViewModels."
 requires: ["features:ui"]
 roles: [ui-engineer, blueprint-engineer]
 ---
@@ -34,14 +34,14 @@ Commands below use the POSIX launcher; cmd/PowerShell users run `{{ paths.uak_cm
 {% endif %}
 
 {% if features:commonui %}
-## 4. CommonUI layer stacks and gamepad navigation
+## {% if cpp %}4{% else %}3{% endif %}. CommonUI layer stacks and gamepad navigation
 - Organize root HUD, menus, modals, and prompts into `UCommonActivatableWidgetStack` layers (e.g. `UI.Layer.Game`, `UI.Layer.GameMenu`, `UI.Layer.Menu`, `UI.Layer.Modal`) inside a `PrimaryGameLayout` rather than ad-hoc `AddToViewport(ZOrder)`.
 - Push screens via `AddWidget` / `PushWidget` on the target layer stack; close via `DeactivateWidget()`.
 - **Gamepad focus:** override `NativeGetDesiredFocusTarget()` (BP: `BP_GetDesiredFocusTarget`) on every `UCommonActivatableWidget` to return the default focusable button/list, and override `GetDesiredInputConfig()` to control Game vs Menu input routing through `UCommonUIActionRouterBase`.
 {% endif %}
 
 {% if engine>=5.1 %}
-## {% if features:commonui %}5{% else %}4{% endif %}. MVVM ViewModels (`ModelViewViewModel` plugin)
+## {% if cpp, features:commonui %}5{% elif cpp %}4{% elif features:commonui %}4{% else %}3{% endif %}. MVVM ViewModels (`ModelViewViewModel` plugin)
 - Prefer `UMVVMViewModelBase` over per-frame property bindings when wiring complex state (health, inventory, settings) to UMG.
 {% if cpp %}
 - Mark observable fields `UPROPERTY(BlueprintReadWrite, FieldNotify, Setter, Getter)` and update them through `UE_MVVM_SET_PROPERTY_VALUE(Member, NewValue)` (or `UE_MVVM_BROADCAST_FIELD_VALUE_CHANGED(GetComputedValue)` for derived getters).

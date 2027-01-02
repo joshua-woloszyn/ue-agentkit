@@ -4638,18 +4638,32 @@ def start_folder_note(project, cwd):
             "and the rules are written from %s." % (here, ws, extra, ws))
 
 
+def _uak_cmd_path(project, cwd=None):
+    """Project-relative launcher path (`AgentKit/tools/uak`, or `<proj>/AgentKit/tools/uak` from a parent workspace)."""
+    base = os.path.join(project.agentkit_dir, "tools", "uak")
+    if cwd:
+        try:
+            rel = os.path.relpath(base, cwd).replace("\\", "/")
+            if rel and not rel.startswith(".."):
+                return rel
+        except ValueError:
+            pass
+    return "AgentKit/tools/uak"
+
+
 def _session_context(project, session=None, crashes=None, cwd=None):
     """Short context for the start of a session: what the hooks enforce, delegation, VCS login, editor state, new
     crashes since the last session, the task timer. Its first line is the sign that the hooks run at all: the
     instructions tell an agent that did not get it to stop and tell the human (hooks load only in some folders)."""
     session = load_session(project) if session is None else session
+    uak_bin = _uak_cmd_path(project, cwd)
     lines = ["UE AgentKit %s hooks are active for this project." % UAK_VERSION]
     note = start_folder_note(project, cwd)
     if note:
         lines.append(note)
     if shown_crashes(crashes):
-        lines.append("NEW CRASH not looked at yet: %s. Run `uak logs --crash` first (error and call stack; it marks "
-                     "them seen) and tell the human before anything else." % "; ".join(crash_lines(crashes)))
+        lines.append("NEW CRASH not looked at yet: %s. Run `%s logs --crash` first (error and call stack; it marks "
+                     "them seen) and tell the human before anything else." % ("; ".join(crash_lines(crashes)), uak_bin))
     delegation = str(cfg_get(project.config, "delegation") or "flexible")
     autonomy = str(cfg_get(project.config, "autonomy") or "balanced")
     spawn_agents = str(cfg_get(project.config, "spawn_agents") or "ask").strip().lower()
@@ -4674,14 +4688,14 @@ def _session_context(project, session=None, crashes=None, cwd=None):
     if not off:
         lines.append("Hooks deny edits to binary assets, build products, Saved/, engine files and AgentKit's generated "
                      "files, ask before a version control command that publishes or throws work away (and before one "
-                     "they do not know to be harmless), and log touched files (`uak touched`).")
+                     "they do not know to be harmless), and log touched files (`%s touched`)." % uak_bin)
     else:
-        lines.append("Hooks enforce the project's active rules and log touched files (`uak touched`); switched off "
-                     "for this project: %s (`uak rules` lists what is active)."
-                     % ", ".join(hook_rule_name(r) for r in off))
+        lines.append("Hooks enforce the project's active rules and log touched files (`%s touched`); switched off "
+                     "for this project: %s (`%s rules` lists what is active)."
+                     % (uak_bin, ", ".join(hook_rule_name(r) for r in off), uak_bin))
     if any(rules["lists"].get(k) for k in CUSTOM_RULE_LISTS):
-        lines.append("Owner project rules are active (`uak rules` lists never-touch/ask-first paths and commands; "
-                     "prompts from them are intentional, not kit bugs).")
+        lines.append("Owner project rules are active (`%s rules` lists never-touch/ask-first paths and commands; "
+                     "prompts from them are intentional, not kit bugs)." % uak_bin)
     if project.config_error:
         # 7.1: said at the start, not only when the first change is asked about
         lines.append("AgentKit/project.json cannot be read (%s): until the human re-runs AgentKit setup, the hooks "
@@ -4707,12 +4721,13 @@ def _session_context(project, session=None, crashes=None, cwd=None):
         pass
     if overlay_on(project):
         # 6.3: the status line is asked for here (and in the role files), not in the root guide, which has no room
-        lines.append("The owner watches the overlay window. At the start of each step of a task run `uak now "
+        lines.append("The owner watches the overlay window. At the start of each step of a task run `%s now "
                      "\"<what, 3 to 8 plain words>\" --why \"<why, up to 12 plain words>\"` (no file paths, no "
-                     "jargon; not for every file, not for a quick answer).")
-    lines.append("Task timer: %s. Start a new task with `uak start \"<task name>\"`; `uak touched --summary` "
-                 "gives the time and specialist runs for the report (the touched-files list)."
-                 % ("since %s" % session["task_started"] if session.get("task_started") else "starts now"))
+                     "jargon; not for every file, not for a quick answer)." % uak_bin)
+    lines.append("Task timer: %s. Start a new task with `%s start \"<task name>\"`; `%s touched --summary` "
+                 "gives the time and specialist runs for the report."
+                 % ("since %s" % session["task_started"] if session.get("task_started") else "starts now",
+                    uak_bin, uak_bin))
     try:
         last = handoff_line(project, session)
         if last:
@@ -4727,6 +4742,7 @@ def compaction_context(project, session, crashes):
     (AgentKit/tools/digest.md), then the current task, its changelist, crashes nobody has looked at, open items."""
     digest_path = os.path.join(project.agentkit_dir, "tools", "digest.md")
     guide = root_guide(project)[0]
+    uak_bin = _uak_cmd_path(project)
     try:
         digest = read_text(digest_path).strip()
     except (OSError, IOError):
@@ -4744,11 +4760,13 @@ def compaction_context(project, session, crashes):
         state += "; task changelist %s (`p4 edit -c %s FILE`)" % (cl["number"], cl["number"])
     lines.append(state + ".")
     if shown_crashes(crashes):
-        lines.append("NEW CRASH not looked at yet: %s. Run `uak logs --crash` first." % "; ".join(crash_lines(crashes)))
+        lines.append("NEW CRASH not looked at yet: %s. Run `%s logs --crash` first." % (
+            "; ".join(crash_lines(crashes)), uak_bin))
     items = _open_items(session)
     if items:
         lines.append("Open items: %s." % "; ".join("%d) %s" % (i, it["text"]) for i, it in enumerate(items, 1)))
-    lines.append("Full rules: %s. This reminder: AgentKit/tools/digest.md. Handoff note: `uak handoff`." % guide)
+    lines.append("Full rules: %s. This reminder: AgentKit/tools/digest.md. Handoff note: `%s handoff`." % (
+        guide, uak_bin))
     # the same sign as at session start: this text comes from the session-start hook, so the hooks run
     lines.append("UE AgentKit %s hooks are active for this project (this reminder came from them)." % UAK_VERSION)
     return "\n".join(lines)

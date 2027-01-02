@@ -1,6 +1,6 @@
 ---
 name: uak-animation
-description: "Use when building or debugging UE5 animation and character movement systems: UAnimInstance and multi-threaded NativeThreadSafeUpdateAnimation, FAnimInstanceProxy, Montages and preview-safe AnimNotifies, Root Motion, PoseSearch Motion Matching, Choosers, Control Rig, and UCharacterMovementComponent custom movement modes and network prediction."
+description: "Use when building UE5 animation/movement: UAnimInstance, Montages, Root Motion, PoseSearch, Control Rig."
 requires: ["features:animation"]
 roles: [gameplay-engineer, tech-artist]
 ---

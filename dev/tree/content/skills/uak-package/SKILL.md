@@ -1,6 +1,6 @@
 ---
 name: uak-package
-description: "Use when you need a cooked, packaged build of the game (BuildCookRun via uak package) - choosing the platform and the Development, Test or Shipping config, packaging a dedicated server or client, finding and smoke-testing the output, or diagnosing cook, stage and package failures such as missing assets, editor-only code in runtime modules, Blueprint compile errors or missing SDKs."
+description: "Use when cooking/packaging a game build via uak package (BuildCookRun), smoke-testing, or cook errors."
 ---
 # Package {{ project.name }} ({{ engine.label }})
 

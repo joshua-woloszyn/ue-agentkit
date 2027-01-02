@@ -1,6 +1,6 @@
 ---
 name: uak-graph-explain
-description: "Use when someone asks what a Blueprint graph does, when you review or onboard onto a Blueprint you did not write, or before changing a graph you do not understand: read the graph as the editor's exported node text (through the AgentKitGraph plugin, or pasted by the human), follow the execution wires, and write a plain-language explanation in a fixed shape - purpose, entry points, flow, data, timing and cost, risks, unknowns. Read-only: it never imports, edits, compiles or saves anything."
+description: "Use when reading exported Blueprint graph text to explain purpose, flow, data, timing, risks. Read-only."
 requires: [blueprints]
 roles: [blueprint-engineer, gameplay-engineer, ui-engineer, gas-engineer, ai-engineer, network-engineer, qa-engineer, world-builder, tech-artist, code-reviewer, director]
 ---

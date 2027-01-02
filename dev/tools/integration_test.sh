@@ -646,7 +646,7 @@ check "I impact: a damaged cache is rebuilt and says so" "cd '$I' && $UI impact 
 ( cd "$I" && rm -f AgentKit/.local/impact-cache.json.gz && $UI impact --fill > fill1.log 2> fill1.err ); rc=$?
 check "I impact --fill from scratch says complete" "[ $rc = 0 ] && grep -q '^impact map complete: 10 packages (10 read now, 0 from the cache)\. Cache: AgentKit/\.local/impact-cache\.json\.gz, ' '$I/fill1.log'"
 check "I after --fill a lookup reads nothing" "cd '$I' && $UI impact AMyCharacter::Health 2>/dev/null | grep -q '(10 from the cache, 0 read now)'"
-check "I uak-map skill in .claude/skills and .agents/skills, user-invocable, in the Director's playbook only" "test -f '$I/.claude/skills/uak-map/SKILL.md' && test -f '$I/.agents/skills/uak-map/SKILL.md' && grep -q '^name: uak-map' '$I/.claude/skills/uak-map/SKILL.md' && grep -q 'impact --fill' '$I/.claude/skills/uak-map/SKILL.md' && ! grep -qiE 'user-invocable|disable-model-invocation' '$I/.claude/skills/uak-map/SKILL.md' && grep -q 'uak-map' '$I/AgentKit/roles/director.md' && ! grep -q 'uak-map' '$I'/.claude/agents/uak-*.md"
+check "I uak-impact skill carries impact --fill in .claude/skills and .agents/skills, user-invocable, and uak-map is folded" "test -f '$I/.claude/skills/uak-impact/SKILL.md' && test -f '$I/.agents/skills/uak-impact/SKILL.md' && test ! -e '$I/.claude/skills/uak-map' && grep -q '^name: uak-impact' '$I/.claude/skills/uak-impact/SKILL.md' && grep -q 'impact --fill' '$I/.claude/skills/uak-impact/SKILL.md' && ! grep -qiE 'user-invocable|disable-model-invocation' '$I/.claude/skills/uak-impact/SKILL.md' && grep -q 'uak-impact' '$I/AgentKit/roles/director.md' && ! grep -q 'uak-map' '$I/AgentKit/roles/director.md'"
 hookI pre-tool '{"session_id":"i1","cwd":"'"$I"'","agent_id":"b1","agent_type":"uak-qa-engineer","tool_name":"Write","tool_input":{"file_path":"'"$I"'/AgentKit/.local/impact-cache.json.gz","content":"x"}}'
 check "I editing the impact cache directly is denied" "grep -q 'deny' '$I/hook.out'"
 # field reports
@@ -673,7 +673,7 @@ check "I after the report: no reminder until something new" "cd '$I' && $UI star
 hookI pre-tool '{"session_id":"i1","cwd":"'"$I"'","agent_id":"b1","agent_type":"uak-qa-engineer","tool_name":"Edit","tool_input":{"file_path":"'"$I"'/AgentKit/.local/kit-feedback.md"}}'
 check "I editing kit-feedback.md directly is denied" "grep -q 'deny' '$I/hook.out'"
 # 5.4 text
-check "I uak-impact skill installed and in every role" "test -f '$I/.claude/skills/uak-impact/SKILL.md' && test -f '$I/.agents/skills/uak-impact/SKILL.md' && for f in '$I'/.claude/agents/uak-*.md; do grep -q 'uak-impact' \"\$f\" || exit 1; done"
+check "I uak-impact skill installed and in every non-housekeeper role (housekeeper excluded)" "test -f '$I/.claude/skills/uak-impact/SKILL.md' && test -f '$I/.agents/skills/uak-impact/SKILL.md' && for f in '$I'/.claude/agents/uak-*.md; do case \"\$f\" in */uak-housekeeper.md) ! grep -q 'uak-impact' \"\$f\" || exit 1 ;; *) grep -q 'uak-impact' \"\$f\" || exit 1 ;; esac; done"
 check "I AGENTS.md carries the always-on impact line" "grep -q 'impact <name|file>' '$I/AGENTS.md'"
 check "I seeded area notes have a Linked to section" "grep -q '^## Linked to' '$I/AgentKit/custom/notes/gameplay-engineer.md'"
 check "I director: redirect check, compile limit, problems --add, reminder" "grep -q 'Redirect check' '$I/AgentKit/roles/director.md' && grep -q 'up to 25' '$I/AgentKit/roles/director.md' && grep -q 'problems --add' '$I/AgentKit/roles/director.md' && grep -q 'Kit problems recorded' '$I/AgentKit/roles/director.md'"
@@ -689,7 +689,7 @@ echo 'MY 5.4 NOTE' >> "$H3/AgentKit/custom/notes/gameplay-engineer.md"
 cp "$BUNDLE" "$H3/ue_agentkit_setup.cmd"
 ( cd "$H3" && python3 -I -X utf8 ue_agentkit_setup.cmd --engine "$FIX/UE_5.7" --yes > up.log 2>&1 ); rc=$?
 check "H3 upgrade from 5.4 exit 0, no conflicts" "[ $rc = 0 ] && ! find '$H3' -name '*.agentkit-new' | grep -q ."
-check "H3 upgrade installs uak-map and keeps the human's notes" "test -f '$H3/.claude/skills/uak-map/SKILL.md' && grep -q 'uak-map' '$H3/AgentKit/roles/director.md' && grep -q 'MY 5.4 NOTE' '$H3/AgentKit/custom/notes/gameplay-engineer.md' && python3 -I -X utf8 '$H3/AgentKit/tools/uak.py' --version | grep -qx 'uak $V'"
+check "H3 upgrade installs uak-impact (--fill) and keeps the human's notes" "test -f '$H3/.claude/skills/uak-impact/SKILL.md' && grep -q 'impact --fill' '$H3/.claude/skills/uak-impact/SKILL.md' && grep -q 'uak-impact' '$H3/AgentKit/roles/director.md' && grep -q 'MY 5.4 NOTE' '$H3/AgentKit/custom/notes/gameplay-engineer.md' && python3 -I -X utf8 '$H3/AgentKit/tools/uak.py' --version | grep -qx 'uak $V'"
 check "H3 the upgraded runtime fills the map and runs impact" "cd '$H3' && python3 -I -X utf8 AgentKit/tools/uak.py impact --fill > fill.log 2>&1 && grep -q '^impact map complete' fill.log && python3 -I -X utf8 AgentKit/tools/uak.py impact AMyCharacter::Health > im.log 2>&1 && grep -q 'declaration: Source/MyGame/Public/MyCharacter.h' im.log"
 ( cd "$H3" && python3 -I -X utf8 ue_agentkit_setup.cmd --engine "$FIX/UE_5.7" --yes > up2.log 2>&1 )
 check "H3 a second run changes nothing" "! grep -qE '[0-9]+ (create|update|delete)' '$H3/up2.log'"

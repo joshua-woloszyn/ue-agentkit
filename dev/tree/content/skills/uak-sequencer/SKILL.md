@@ -1,6 +1,6 @@
 ---
 name: uak-sequencer
-description: "Use when creating, wiring or rendering UE5 Level Sequences and cinematics: ULevelSequence/ALevelSequenceActor/ULevelSequencePlayer playback, Possessable vs Spawnable runtime bindings, Cine Cameras and Camera Cuts, Control Rig/audio/event tracks, Movie Render Graph (MRG) batch rendering, and avoiding Sequencer/UMG/PIE pitfalls."
+description: "Use when creating/rendering UE5 Level Sequences: playback, Possessable/Spawnable bindings, Cine Cameras."
 requires: ["features:sequencer"]
 roles: [tech-artist, world-builder, gameplay-engineer]
 ---

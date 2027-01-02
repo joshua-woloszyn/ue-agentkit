@@ -15,7 +15,7 @@ Rules reminder for {{ project.name }}, because the conversation was summarized: 
 - Delegation is strict: the Director never changes project files (`Content/`, `Config/`, `Source/`, `Plugins/` other than AgentKit's own, the `.uproject`){% if editor_link %}, by file edit or through the editor link{% endif %}; every change goes to a specialist named in the plan.
 {% endif %}
 {% if blueprints %}
-- Blueprint graphs you create or change: execution runs left to right, no avoidable wire crossings, and every group of more than about five nodes gets a comment box saying what it does and why.
+- Unreal node graphs you create or change (`ue-graph-layout`): left-to-right flow, zero overlaps or wires behind nodes, dedicated Return per exit, zero dead nodes, and color-coded what-and-why comment boxes on groups over ~5 nodes.
 {% endif %}
 {% if cpp %}
 - C++ is readable first: the project's conventions (else Epic's), short functions that do one thing, names that say what and why, a comment on every class and non-trivial function saying what it is for.
@@ -33,6 +33,6 @@ Rules reminder for {{ project.name }}, because the conversation was summarized: 
 {% if hooks %}
 - A call the hooks{{ hooks_scope }} deny is a stop sign: do not work around it with another tool or command.
 {% endif %}
-- A finished editing task gets its report attached to the task in the owner's overlay window (`report` skill, `uak report`), never in the chat; a specialist's hand-back ends with every file it touched.
+- A finished editing task gets its report attached via `{{ paths.uak }} report` (`report` skill), never in the chat unless `{{ paths.uak }} report` says no overlay window can open here; a specialist's hand-back ends with every file it touched.
 - Continuing the task: `{{ paths.uak }} handoff` shows where it stands and its open items. Do not run `{{ paths.uak }} start` again: it starts a new task.
 - Anything unclear: re-read `{{ root_guide }}` and the rule file in `{{ paths.agentkit }}rules/` before you act.

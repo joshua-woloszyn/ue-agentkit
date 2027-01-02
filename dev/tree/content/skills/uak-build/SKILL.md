@@ -1,6 +1,6 @@
 ---
 name: uak-build
-description: "Use when you must compile C++ after editing .h, .cpp, Build.cs or Target.cs files, decide between Live Coding and a full UBT build, run a long build in the background, or diagnose a failed build - UHT reflection errors, MSVC or clang compile errors, linker errors (LNK2019, undefined symbols), missing Build.cs module dependencies, generated.h include order, or DLLs locked by a running editor."
+description: "Use when compiling C++ via uak build (Live Coding vs UBT), background builds, or UHT/linker errors."
 ---
 # Build {{ project.name }} ({{ engine.label }})
 

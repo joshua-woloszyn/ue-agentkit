@@ -29,7 +29,8 @@ applies_to: ["Content/**", "Config/**", "Source/**"]
 - Read before write; wrap edits in `with unreal.ScopedEditorTransaction("AgentKit: ..."):` and save explicitly (`unreal.EditorAssetLibrary.save_asset`).
 {% endif %}
 - Calls block the editor's game thread: keep calls short, no sleeps or unbounded loops.
-- Editor lifecycle, crashes & popups: `{{ paths.uak }} editor [open|close|restart|cleanup|popups|popup]` and `{{ paths.uak }} save [ASSET...]` (per `agent-safety`). `close`/`restart` check unsaved work and PIE first; `cleanup` terminates only crashed/hung Unreal processes and CrashReportClient (never a healthy editor); `popups` / `popup` inspect and handle blocking Unreal dialogs. `uak save` snapshots dirty `.uasset`/`.umap` files before saving all (no ask needed). Never start a headless editor beside an open one (`Saved/Config/` overwrite; `{{ paths.uak }} test` runs through the link).
+- Editor lifecycle & saves: `{{ paths.uak }} editor [open|close|restart]` and `{{ paths.uak }} save [ASSET...]` (per `agent-safety`). `close`/`restart` check unsaved work and PIE first; `{{ paths.uak }} save` snapshots dirty `.uasset`/`.umap` files before saving all (no ask needed).
+- Crashes, popups & headless rule: `{{ paths.uak }} editor cleanup` terminates only crashed/hung Unreal processes and CrashReportClient (never a healthy editor); `popups`/`popup` handle blocking Unreal dialogs. Never start a headless editor beside an open one (`Saved/Config/` overwrite; `{{ paths.uak }} test` runs through the link).
 {% if native_mcp %}
 - Editor Python when no tool fits{% if engine>=5.9 %} and `execute_python` is not listed{% endif %}: close via `{{ paths.uak }} editor close` (ask human if unsaved), then `{{ paths.uak }} py FILE --headless`, or switch to bridge via setup.
 {% else %}

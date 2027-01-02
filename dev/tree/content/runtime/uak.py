@@ -13496,7 +13496,6 @@ class HookCall(object):
         self.actor_label = ""
         self.actor_ephemeral = False
         self.subagent_readonly = False
-        self.subagent_defined_write = False
         self.who = ""
         for key in spec["who_keys"]:
             if isinstance(self.payload.get(key), str) and self.payload[key]:
@@ -20058,18 +20057,32 @@ def start_folder_note(project, cwd):
             "and the rules are written from %s." % (here, ws, extra, ws))
 
 
+def _uak_cmd_path(project, cwd=None):
+    """Project-relative launcher path (`AgentKit/tools/uak`, or `<proj>/AgentKit/tools/uak` from a parent workspace)."""
+    base = os.path.join(project.agentkit_dir, "tools", "uak")
+    if cwd:
+        try:
+            rel = os.path.relpath(base, cwd).replace("\\", "/")
+            if rel and not rel.startswith(".."):
+                return rel
+        except ValueError:
+            pass
+    return "AgentKit/tools/uak"
+
+
 def _session_context(project, session=None, crashes=None, cwd=None):
     """Short context for the start of a session: what the hooks enforce, delegation, VCS login, editor state, new
     crashes since the last session, the task timer. Its first line is the sign that the hooks run at all: the
     instructions tell an agent that did not get it to stop and tell the human (hooks load only in some folders)."""
     session = load_session(project) if session is None else session
+    uak_bin = _uak_cmd_path(project, cwd)
     lines = ["UE AgentKit %s hooks are active for this project." % UAK_VERSION]
     note = start_folder_note(project, cwd)
     if note:
         lines.append(note)
     if shown_crashes(crashes):
-        lines.append("NEW CRASH not looked at yet: %s. Run `uak logs --crash` first (error and call stack; it marks "
-                     "them seen) and tell the human before anything else." % "; ".join(crash_lines(crashes)))
+        lines.append("NEW CRASH not looked at yet: %s. Run `%s logs --crash` first (error and call stack; it marks "
+                     "them seen) and tell the human before anything else." % ("; ".join(crash_lines(crashes)), uak_bin))
     delegation = str(cfg_get(project.config, "delegation") or "flexible")
     autonomy = str(cfg_get(project.config, "autonomy") or "balanced")
     spawn_agents = str(cfg_get(project.config, "spawn_agents") or "ask").strip().lower()
@@ -20094,14 +20107,14 @@ def _session_context(project, session=None, crashes=None, cwd=None):
     if not off:
         lines.append("Hooks deny edits to binary assets, build products, Saved/, engine files and AgentKit's generated "
                      "files, ask before a version control command that publishes or throws work away (and before one "
-                     "they do not know to be harmless), and log touched files (`uak touched`).")
+                     "they do not know to be harmless), and log touched files (`%s touched`)." % uak_bin)
     else:
-        lines.append("Hooks enforce the project's active rules and log touched files (`uak touched`); switched off "
-                     "for this project: %s (`uak rules` lists what is active)."
-                     % ", ".join(hook_rule_name(r) for r in off))
+        lines.append("Hooks enforce the project's active rules and log touched files (`%s touched`); switched off "
+                     "for this project: %s (`%s rules` lists what is active)."
+                     % (uak_bin, ", ".join(hook_rule_name(r) for r in off), uak_bin))
     if any(rules["lists"].get(k) for k in CUSTOM_RULE_LISTS):
-        lines.append("Owner project rules are active (`uak rules` lists never-touch/ask-first paths and commands; "
-                     "prompts from them are intentional, not kit bugs).")
+        lines.append("Owner project rules are active (`%s rules` lists never-touch/ask-first paths and commands; "
+                     "prompts from them are intentional, not kit bugs)." % uak_bin)
     if project.config_error:
         # 7.1: said at the start, not only when the first change is asked about
         lines.append("AgentKit/project.json cannot be read (%s): until the human re-runs AgentKit setup, the hooks "
@@ -20127,12 +20140,13 @@ def _session_context(project, session=None, crashes=None, cwd=None):
         pass
     if overlay_on(project):
         # 6.3: the status line is asked for here (and in the role files), not in the root guide, which has no room
-        lines.append("The owner watches the overlay window. At the start of each step of a task run `uak now "
+        lines.append("The owner watches the overlay window. At the start of each step of a task run `%s now "
                      "\"<what, 3 to 8 plain words>\" --why \"<why, up to 12 plain words>\"` (no file paths, no "
-                     "jargon; not for every file, not for a quick answer).")
-    lines.append("Task timer: %s. Start a new task with `uak start \"<task name>\"`; `uak touched --summary` "
-                 "gives the time and specialist runs for the report (the touched-files list)."
-                 % ("since %s" % session["task_started"] if session.get("task_started") else "starts now"))
+                     "jargon; not for every file, not for a quick answer)." % uak_bin)
+    lines.append("Task timer: %s. Start a new task with `%s start \"<task name>\"`; `%s touched --summary` "
+                 "gives the time and specialist runs for the report."
+                 % ("since %s" % session["task_started"] if session.get("task_started") else "starts now",
+                    uak_bin, uak_bin))
     try:
         last = handoff_line(project, session)
         if last:
@@ -20147,6 +20161,7 @@ def compaction_context(project, session, crashes):
     (AgentKit/tools/digest.md), then the current task, its changelist, crashes nobody has looked at, open items."""
     digest_path = os.path.join(project.agentkit_dir, "tools", "digest.md")
     guide = root_guide(project)[0]
+    uak_bin = _uak_cmd_path(project)
     try:
         digest = read_text(digest_path).strip()
     except (OSError, IOError):
@@ -20164,11 +20179,13 @@ def compaction_context(project, session, crashes):
         state += "; task changelist %s (`p4 edit -c %s FILE`)" % (cl["number"], cl["number"])
     lines.append(state + ".")
     if shown_crashes(crashes):
-        lines.append("NEW CRASH not looked at yet: %s. Run `uak logs --crash` first." % "; ".join(crash_lines(crashes)))
+        lines.append("NEW CRASH not looked at yet: %s. Run `%s logs --crash` first." % (
+            "; ".join(crash_lines(crashes)), uak_bin))
     items = _open_items(session)
     if items:
         lines.append("Open items: %s." % "; ".join("%d) %s" % (i, it["text"]) for i, it in enumerate(items, 1)))
-    lines.append("Full rules: %s. This reminder: AgentKit/tools/digest.md. Handoff note: `uak handoff`." % guide)
+    lines.append("Full rules: %s. This reminder: AgentKit/tools/digest.md. Handoff note: `%s handoff`." % (
+        guide, uak_bin))
     # the same sign as at session start: this text comes from the session-start hook, so the hooks run
     lines.append("UE AgentKit %s hooks are active for this project (this reminder came from them)." % UAK_VERSION)
     return "\n".join(lines)
@@ -23202,10 +23219,81 @@ def report_facts(ctx, project, as_json=False):
     return EXIT_OK
 
 
+def _is_wsl():
+    """True when running inside Windows Subsystem for Linux (where the Windows desktop app or WSLg can show windows)."""
+    if IS_WINDOWS or sys.platform == "darwin":
+        return False
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    try:
+        return "microsoft" in read_text("/proc/version").lower()
+    except (OSError, IOError):
+        return False
+
+
+def _can_show_overlay_window(project):
+    """(can_show, reason): whether the human has a way to see the overlay window (or desktop app / phone companion)
+    for this project. When False, `uak report` tells the agent it may show the report in chat."""
+    if not overlay_on(project):
+        return False, "overlay is switched off in this project"
+    if overlay_running(project) or app_running():
+        return True, "running"
+    if not IS_WINDOWS and sys.platform != "darwin" and not _is_wsl() and not has_screen():
+        return False, "no display is available in this session"
+    if app_command():
+        return True, "app available"
+    try:
+        import importlib.util
+        if importlib.util.find_spec("tkinter") is not None:
+            return True, "available"
+    except (ImportError, ValueError, AttributeError):
+        pass
+    if overlay_python(project):
+        return True, "available"
+    return False, "no Python with tkinter is available"
+
+
+def _autofill_report_header(project, body, planned=False):
+    """O10: if a finished report starts with a bare `Task: <title>` (no ` | ` metadata fields), auto-fill the standard
+    VCS branch/changelist, `finished`, elapsed time, and specialist runs from project state. Already-formatted headers
+    and planned reports stay byte-identical."""
+    if planned or not body:
+        return body
+    lines = body.split("\n", 1)
+    first = lines[0]
+    if " | " in first:
+        return body
+    session = load_session(project)
+    vcs = project_vcs_kind(project)
+    if vcs == "perforce":
+        cl = session.get("task_cl") if isinstance(session.get("task_cl"), dict) else None
+        vcs_part = ("changelist %s" % cl["number"]) if (cl and cl.get("number")) else "no changelist"
+    elif vcs == "git":
+        rc, out = capture(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=project.dir, timeout=5)
+        br = (out or "").strip().splitlines()[0] if rc == 0 and (out or "").strip() else ""
+        vcs_part = ("branch %s" % br) if (br and br != "HEAD") else "no branch"
+    elif vcs == "plastic":
+        vcs_part = "no branch"
+    else:
+        vcs_part = "no version control"
+    parts = [first.rstrip(), vcs_part, "finished"]
+    since = session.get("task_started")
+    if since:
+        entries = [e for e in read_touched(project) if str(e.get("t", "")) >= since and e.get("event") != "trimmed"]
+        summary = touched_summary(project, entries, since=since)
+        if summary.get("elapsed"):
+            parts.append(summary["elapsed"])
+        runs = summary.get("runs") or {}
+        if runs:
+            parts.append("runs: " + ", ".join("%s %d" % (k, v) for k, v in sorted(runs.items())))
+    new_first = " | ".join(parts)
+    return new_first + ("\n" + lines[1] if len(lines) > 1 else "")
+
+
 def cmd_report(ctx, a):
-    """7.8: the report of the task (the `report` skill), attached to the task in the overlay window, never written into
-    the chat: `uak report` reads it from stdin or --file (`--plan`: the planned report, `--option`: one plan option);
-    `--facts` prints what it is built from; `--show` prints the last one."""
+    """7.8 / 10.55 (M15, O10): the report of the task (the `report` skill), attached to the task in the overlay window
+    (or allowed in chat when no overlay window can open): `uak report` reads it from stdin or --file (`--plan`: the
+    planned report, `--option`: one plan option); `--facts` prints what it is built from; `--show` prints the last."""
     p = ctx.project()
     opt = _plain(getattr(a, "option", None) or "", 24)
     if opt and not a.plan:
@@ -23261,6 +23349,7 @@ def cmd_report(ctx, a):
     if not _REPORT_HEAD_RX.match(body.split("\n", 1)[0]):
         raise UakError("this is not a %s: its first line is the \"Task: ...\" line of the `report` skill's template; "
                        "nothing was attached" % what, EXIT_USAGE)
+    body = _autofill_report_header(p, body, planned=bool(a.plan))
     if OUT.dry_run:
         if a.json:
             OUT.result({"ok": True, "dry_run": True, "plan": bool(a.plan), "option": opt or None,
@@ -23269,14 +23358,18 @@ def cmd_report(ctx, a):
             OUT.text("would attach the %s (%d lines) to the task in the overlay window" % (what, body.count("\n") + 1))
         return EXIT_OK
     attach_report(p, body, planned=a.plan, session=os.environ.get(SESSION_ENV, ""), option=opt or None)
+    win_ok, win_why = _can_show_overlay_window(p)
     if a.json:
         OUT.result({"ok": True, "plan": bool(a.plan), "option": opt or None, "attached": True,
-                    "lines": body.count("\n") + 1, "overlay_on": bool(overlay_on(p))})
+                    "lines": body.count("\n") + 1, "overlay_on": bool(overlay_on(p)),
+                    "window_available": win_ok, "show_in_chat": not win_ok, "window_reason": win_why})
         return EXIT_OK
-    OUT.text("The %s is attached to the task in the overlay window. Do not repeat it in the chat." % what)
-    if not overlay_on(p):
-        OUT.text("(The overlay is switched off in this project: `uak report --show%s` prints it.)" % (
-            " --plan" if a.plan else ""))
+    if win_ok:
+        OUT.text("The %s is attached to the task in the overlay window. Do not repeat it in the chat." % what)
+    else:
+        OUT.text("The %s was saved, but no overlay window can open here (%s). Show the %s in the chat so the human "
+                 "can see it." % (what, win_why, what))
+        OUT.text("(Run `AgentKit/tools/uak report --show%s` to print it later.)" % (" --plan" if a.plan else ""))
     return EXIT_OK
 
 
@@ -24894,7 +24987,6 @@ def name_subagent(project, call):
                 call.actor_label = str(rec.get("label") or "").strip()
                 call.actor_ephemeral = bool(rec.get("ephemeral"))
                 call.subagent_readonly = bool(rec.get("readonly"))
-                call.subagent_defined_write = bool(rec.get("defined_write"))
                 call.parent_id = str(rec.get("parent") or call.root_conversation_id or "")
                 now_ts = time.time()
                 if call.event in ("pre-tool", "post-tool") and (

@@ -1,13 +1,13 @@
 ---
 name: uak-impact
-description: "Use before you rename, remove, retype or change the default of a C++ class, function, property, enum, asset, gameplay tag, DataTable row or ini key, and when you plan or review such a change: what else it touches (Blueprints, levels, data, config), how to run and read `uak impact`, and what it cannot see."
+description: "Use before renaming/changing names or defaults to check asset/BP references, or when filling the impact map."
 all_roles: true
 ---
-# What else does this touch: `uak impact`
+# What else does this touch: `{{ paths.uak }} impact`
 
 Commands below use the POSIX launcher; cmd/PowerShell users run `{{ paths.uak_cmd }}` with the same arguments.
 
-Unreal links many things by name, and the file you change does not show those links. `uak impact` searches code, config, data and notes as text, and the names in every `.uasset` and `.umap` header.
+Unreal links many things by name, and the file you change does not show those links. `{{ paths.uak }} impact` searches code, config, data and notes as text, and the names in every `.uasset` and `.umap` header.
 
 ## Links it looks for
 Blueprint calls to C++ by name; renamed reflected names and the values saved under them; DataTable rows; gameplay tags; ini values; level instances that override a default; input actions; anim notifies; UMG `BindWidget` names; interfaces; replicated variables; soft paths in strings; Blueprint children of a C++ parent.
@@ -19,7 +19,12 @@ Blueprint calls to C++ by name; renamed reflected names and the values saved und
 - It stops itself after 45 seconds (`--max-seconds N`): give the command a timeout of N seconds plus 2 minutes (3 minutes by default).
 - `--under /Game/Folder`: one folder per run (a map folder includes its external actors); Blueprint children outside it count only when the cache holds them, else the answer says `incomplete:`. `--all`: full lists. `--json`: JSON; read its `incomplete` first, and without `--all` its lists stop at 200 entries (`not_listed` counts the rest).
 - It starts no editor and changes no project file, so read-only roles may run it. It writes only its cache, `{{ paths.agentkit }}.local/impact-cache.json.gz`: never edit or delete it.
-- `{{ paths.uak }} impact --fill` fills that cache (the impact map) ahead of time, so lookups need not read the packages (`uak-map` skill).
+
+## Fill or rebuild the impact map (`--fill`)
+On a large project, lookups say `incomplete:` until `{{ paths.agentkit }}.local/impact-cache.json.gz` (the impact map) is filled ahead of time:
+1. Run `{{ paths.uak }} impact --fill` with the longest command timeout your tool allows{% if agents:claude %} (Claude Code: 600000 ms){% endif %}, or in the background. It stops itself after 8 minutes and saves progress every minute.
+2. Read the line starting with `impact map` (`uak impact --fill:` lines are progress). While it ends with `Run the same command again to continue.`, run it again to resume.
+3. Options: `--rebuild` re-reads every package (only when asked to start over; resume without `--rebuild`), `--under /Game/Folder` fills one folder. Safe while the editor is open; report total packages cached and any skipped/cloud-only warnings to the human.
 
 ## Read the answer
 - A first line that starts with `incomplete:` means a partial answer, and so does any `--under` answer (it covers only its folder): its "none found by name" never means "no asset hit". For the time budget, do what the text answer's `not reached` or `not searched` line says; give targets it did not check in separate calls. Otherwise do what the line says, or report what was not read.

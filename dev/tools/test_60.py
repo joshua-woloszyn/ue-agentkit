@@ -3527,7 +3527,7 @@ def t_epic_skills():
           "This holds whatever another tool's skill says" in build and
           "raw unbacked-up Save All" in rule and
           "`AgentKit/tools/uak save` for Save All" in rule and
-          "`uak save` snapshots dirty `.uasset`/`.umap` files before saving all" in rule and
+          "`AgentKit/tools/uak save` snapshots dirty `.uasset`/`.umap` files before saving all" in rule and
           "### When another tool's instructions disagree with these rules" in safety and
           "these rules win" in safety, [l[:200] for l in (build + rule + safety).splitlines() if "another" in l])
     # ---- E-10: the Python stub
@@ -13225,6 +13225,7 @@ def t_78_report_and_bar():
     os.makedirs(home, exist_ok=True)
     henv = {"HOME": home, "USERPROFILE": home, "DISPLAY": "", "WAYLAND_DISPLAY": ""}
     uenv = dict(os.environ, **henv)
+    uenv_disp = dict(uenv, DISPLAY=":99")
     local = os.path.join(proj, "AgentKit", ".local")
 
     def kept(name):
@@ -13234,19 +13235,21 @@ def t_78_report_and_bar():
             return None
     report = ov.DEMO_REPORT
     before = len(activity_lines(proj))
-    r1, o1, e1 = uak_run(proj, ["report"], stdin=report.encode("utf-8"), env=uenv)
+    r1, o1, e1 = uak_run(proj, ["report"], stdin=report.encode("utf-8"), env=uenv_disp)
     lines1 = activity_lines(proj)[before:]
     doc1 = kept("report.json") or {}
-    r2, o2, e2 = uak_run(proj, ["report", "--plan"], stdin=ov.DEMO_PLANNED_REPORT.encode("utf-8"), env=uenv)
+    r2, o2, e2 = uak_run(proj, ["report", "--plan"], stdin=ov.DEMO_PLANNED_REPORT.encode("utf-8"), env=uenv_disp)
     doc2 = kept("planned-report.json") or {}
+    r1h, o1h, e1h = uak_run(proj, ["report"], stdin=report.encode("utf-8"), env=uenv)
     check("D78-1 `uak report` attaches the report it reads (stdin) to the task in the overlay window: report.json "
           "keeps it, a `report` line carries it, and it answers that the report is attached and must not go into "
-          "the chat; `--plan` does the same for the planned report",
-          rc == 0 and r1 == 0 and "attached to the task in the overlay window" in o1 and "chat" in o1 and
+          "the chat when a window can open (or allows chat when headless); `--plan` does the same for the planned report",
+          rc == 0 and r1 == 0 and "attached to the task in the overlay window" in o1 and "Do not repeat it in the chat" in o1 and
+          r1h == 0 and "no overlay window can open here" in o1h and "Show the report in the chat" in o1h and
           (doc1.get("format"), doc1.get("body"), doc1.get("planned")) == ("report", report.strip(), False) and
           [(x.get("kind"), x.get("report") == report.strip(), bool(x.get("planned"))) for x in lines1] ==
           [("report", True, False)] and r2 == 0 and doc2.get("planned") is True and
-          doc2.get("body") == ov.DEMO_PLANNED_REPORT.strip(), (rc, r1, o1, e1[-300:], doc1.get("format"), lines1))
+          doc2.get("body") == ov.DEMO_PLANNED_REPORT.strip(), (rc, r1, o1, o1h, e1[-300:], doc1.get("format"), lines1))
     before = len(activity_lines(proj))
     bad = [uak_run(proj, ["report"], stdin=b"", env=uenv)[0],
            uak_run(proj, ["report"], stdin=b"All done, see the files.", env=uenv)[0],
@@ -23926,6 +23929,114 @@ def t_1055_wave3_setup_and_formats():
            cl_fails, agy_warns, lazy_ok))
 
 
+def t_1055_wave4_skills_and_reports():
+    """10.55 Wave 4: on-demand Claude specialist skills (no skills: preload), <=110-char skill descriptions, uak-map
+    folded into uak-impact, housekeeper excluded from uak-impact, headless/no-overlay report fallback + header
+    auto-fill, BP-only reviewer text for Antigravity/Junie/Factory/Qwen, and skill/role accuracy fixes."""
+    print("\n== 10.55 Wave 4: context savings, skills, reports & content fixes")
+    if os.path.join(SRC, "src") not in sys.path:
+        sys.path.insert(0, os.path.join(SRC, "src"))
+    from agentkit import roster as rmod
+
+    # W4-1: Claude agents omit `skills:` preload, list skills on demand in body, housekeeper omits uak-impact,
+    # and all built-in skill descriptions stay <= 110 chars with total listing well under 8,000 chars.
+    proj, env = new_project("w4_skills")
+    rc, out = setup(proj, env, ["--yes", "--agents", "claude,antigravity,junie,factory,qwen", "--editor-link", "bridge",
+                                "--allow-editor-config"], engine=E57)
+    gp = read(os.path.join(proj, ".claude", "agents", "uak-gameplay-engineer.md"))
+    gp_fm = frontmatter(os.path.join(proj, ".claude", "agents", "uak-gameplay-engineer.md"))
+    hk = read(os.path.join(proj, ".claude", "agents", "uak-housekeeper.md"))
+    builtin_skills = rmod.load_builtin("skill")
+    too_long = [(sid, len(sk.meta.get("description", ""))) for sid, sk in builtin_skills.items()
+                if len(sk.meta.get("description", "")) > 110]
+    total_listing = sum(len(sid) + len(sk.meta.get("description", "")) + 10 for sid, sk in builtin_skills.items())
+    check("W4-1 Claude agents have no `skills:` preload, list on-demand skills in body, housekeeper omits uak-impact, "
+          "and all skill descriptions stay <= 110 chars (under 8,000 total)",
+          rc == 0 and "skills" not in gp_fm and "- Skills (load on demand when relevant):" in gp and
+          "`uak-build`" in gp and "uak-impact" not in hk and not too_long and total_listing < 7000,
+          (gp_fm, too_long, total_listing))
+
+    # W4-2: uak-map folded into uak-impact + rename alias works + lint_agent_files --strict has 0 warnings
+    imp_skill = read(os.path.join(proj, ".claude", "skills", "uak-impact", "SKILL.md"))
+    map_exists = os.path.exists(os.path.join(proj, ".claude", "skills", "uak-map"))
+    alias_ok = rmod._list_for("skills", ["uak-map"]) == ["uak-impact"]
+    lint_p = subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(__file__), "lint_agent_files.py"),
+                             SRC, "--strict"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    check("W4-2 uak-map is folded into uak-impact with rename alias and lint_agent_files --strict passes with 0 warnings",
+          not map_exists and "impact --fill" in imp_skill and alias_ok and lint_p.returncode == 0,
+          (map_exists, alias_ok, lint_p.returncode, lint_p.stdout[-400:], lint_p.stderr[-200:]))
+
+    # W4-3: headless / --no-overlay report fallback + bare Task: header auto-fill
+    home = os.path.join(WORK, "home_w4")
+    os.makedirs(home, exist_ok=True)
+    uenv_hl = dict(os.environ, HOME=home, USERPROFILE=home, DISPLAY="", WAYLAND_DISPLAY="")
+    uenv_gui = dict(uenv_hl, DISPLAY=":99")
+    uak_run(proj, ["start", "Wave4 Report Test"], env=uenv_hl)
+    bare_body = "Task: Wave4 Report Test\n\nWhat I did and why\n1. Director: verified auto-fill.\n\nProject files\nnone\n"
+    r_hl, o_hl, _ = uak_run(proj, ["report", "--json"], stdin=bare_body.encode("utf-8"), env=uenv_hl)
+    j_hl = json.loads(o_hl) if o_hl.strip().startswith("{") else {}
+    saved_doc = json.loads(read(os.path.join(proj, "AgentKit", ".local", "report.json")))
+    first_line = (saved_doc.get("body") or "").splitlines()[0]
+    r_gui, o_gui, _ = uak_run(proj, ["report", "--json"], stdin=bare_body.encode("utf-8"), env=uenv_gui)
+    j_gui = json.loads(o_gui) if o_gui.strip().startswith("{") else {}
+    proj_noov, env_noov = new_project("w4_noov")
+    rc_noov, _ = setup(proj_noov, env_noov, ["--yes", "--agents", "claude", "--no-overlay"])
+    r_noov, o_noov, _ = uak_run(proj_noov, ["report"], stdin=bare_body.encode("utf-8"), env=uenv_gui)
+    check("W4-3 headless and --no-overlay report set show_in_chat=True and allow chat; bare Task: header auto-fills",
+          r_hl == 0 and j_hl.get("window_available") is False and j_hl.get("show_in_chat") is True and
+          " | finished | " in first_line and r_gui == 0 and j_gui.get("window_available") is True and
+          j_gui.get("show_in_chat") is False and rc_noov == 0 and r_noov == 0 and
+          "Show the report in the chat" in o_noov,
+          (j_hl, first_line, j_gui, o_noov))
+
+    # W4-4: BP-only code-reviewer text for Antigravity, Junie, Factory, Qwen
+    bp_proj, bp_env = new_project("w4_bp_rev")
+    shutil.rmtree(os.path.join(bp_proj, "Source"), ignore_errors=True)
+    up_p = os.path.join(bp_proj, "MyGame.uproject")
+    up_d = json.loads(read(up_p))
+    up_d.pop("Modules", None)
+    write(up_p, json.dumps(up_d, indent="\t"))
+    rc_bp, _ = setup(bp_proj, bp_env, ["--yes", "--agents", "claude,antigravity,junie,factory,qwen",
+                                       "--editor-link", "native", "--allow-editor-config"], engine=E58)
+    agy_rev = read(os.path.join(bp_proj, ".agents", "agents", "uak-code-reviewer.md"))
+    jun_rev = read(os.path.join(bp_proj, ".junie", "agents", "uak-code-reviewer.md"))
+    fac_rev = read(os.path.join(bp_proj, ".factory", "droids", "uak-code-reviewer.md"))
+    qwn_rev = read(os.path.join(bp_proj, ".qwen", "agents", "uak-code-reviewer.md"))
+    check("W4-4 BP-only code-reviewer: Antigravity acknowledges its read-only shell (no 'nor a shell'), and "
+          "Junie/Factory/Qwen do not contradict agent_footer with 'neither the editor link nor a shell'",
+          rc_bp == 0 and "no editor link tool (your shell is limited to read-only commands)" in agy_rev and
+          "neither the editor link nor a shell" not in agy_rev and
+          "neither the editor link nor a shell" not in jun_rev and
+          "neither the editor link nor a shell" not in fac_rev and
+          "neither the editor link nor a shell" not in qwn_rev,
+          (rc_bp, "nor a shell" in agy_rev, "nor a shell" in jun_rev, "nor a shell" in fac_rev, "nor a shell" in qwn_rev))
+
+    # W4-5: content accuracy fixes (visual-check UE 5.9, cleanup <=4 options, cpp-audit read-only, housekeeper cleanup,
+    # checklist backticks, and AgentKit/tools/uak in session context)
+    p59, e59 = new_project("w4_59")
+    rc59, _ = setup(p59, e59, ["--yes", "--agents", "claude", "--editor-link", "native", "--allow-editor-config"],
+                    engine=fake_engine(9))
+    vc59 = read(os.path.join(p59, ".claude", "skills", "uak-visual-check", "SKILL.md"))
+    cln = read(os.path.join(proj, ".claude", "skills", "uak-cleanup", "SKILL.md"))
+    cpp_ref = read(os.path.join(proj, ".claude", "skills", "uak-cpp-audit", "references", "cpp-audit-checks.md"))
+    hk_role = read(os.path.join(proj, "AgentKit", "roles", "housekeeper.md"))
+    kd_chk = read(os.path.join(proj, "AgentKit", "roles", "kit-doctor", "checklist.md"))
+    _rsc, sc_out, _ = uak_run(proj, ["hook", "session-start", "--agent", "claude"],
+                              stdin=json.dumps({"session_id": "s_w4", "cwd": proj,
+                                                "hook_event_name": "SessionStart"}).encode("utf-8"), env=uenv_hl)
+    sess_ctx = json.loads(sc_out) if sc_out.strip().startswith("{") else {}
+    ctx_text = (sess_ctx.get("hookSpecificOutput") or {}).get("additionalContext", "")
+    check("W4-5 skill/role/context accuracy fixes hold (UE 5.9 visual-check Python block, project_dir, cleanup <=4 "
+          "options, read-only cpp-audit ref, housekeeper editor cleanup, checklist backticks, AgentKit/tools/uak)",
+          rc59 == 0 and "unreal.Paths.project_dir()" in vc59 and "take_high_res_screenshot" in vc59 and
+          "os.path.abspath" not in vc59 and "at most 4 options" in cln and
+          "Read-only roles (`code-reviewer`) write no files" in cpp_ref and
+          "sessions --clean" not in hk_role and "editor cleanup" in hk_role and
+          "- `Editor link" not in kd_chk and "`AgentKit/tools/uak touched`" in ctx_text and
+          "`uak touched`" not in ctx_text,
+          (rc59, "project_dir" in vc59, "sessions --clean" in hk_role, ctx_text[:300]))
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -23971,7 +24082,7 @@ def main():
                t_wave2_runtime_and_backup, t_wave3_setup_json_hooks, t_wave4_rules_and_overlay,
                t_wave5_readonly_editor_mcp, t_plan_options, t_editor_close_restart, t_uak_save,
                t_cleanup_sessions_director_spawn, t_1055_wave1_safety, t_1055_wave2_claude_and_hooks,
-               t_1055_wave3_setup_and_formats):
+               t_1055_wave3_setup_and_formats, t_1055_wave4_skills_and_reports):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

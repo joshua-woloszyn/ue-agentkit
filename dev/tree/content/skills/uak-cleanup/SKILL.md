@@ -1,11 +1,11 @@
 ---
 name: uak-cleanup
-description: "Use when the human asks to clean up, tidy or shorten project notes, agent memory, scratch files, or setup's .agentkit-new copies (or types /uak-cleanup): surveys with uak tidy (including active custom rules and skills), asks the human what to clean or review for contradictions, briefs the Housekeeper, then tells the human what changed."
+description: "Use when surveying or tidying project notes, agent memory, scratch files, .agentkit-new, and custom rules."
 roles: [director]
 ---
 # Clean up notes, memory and scratch files
 
-The Director runs this, in the main session. Only the main session can ask the human questions, so you ask, and the Housekeeper (`housekeeper`) does the cleaning. Nothing is cleaned that the human did not choose.
+The Director runs this, in the main session. Only the main session can ask the human questions, so you ask, and the Housekeeper (`housekeeper`) does the cleaning. Nothing is cleaned that the human did not choose (never auto-clean even if the user passed `--yes` elsewhere).
 
 Commands below use the POSIX launcher; cmd/PowerShell users run `{{ paths.uak_cmd }}` with the same arguments.
 
@@ -20,8 +20,8 @@ If every group is empty and has no findings, tell the human there is nothing to 
 Offer only the groups that have something in them. Say in one short line per group how big it is and what was found (for example "Project notes: 3 files, 22 KB, 4 lines said twice").
 - **Custom rules and skills:** whenever `custom_rules` or `custom_skills` has files or switched-off hook checks, always list them briefly (noting any that override a built-in kit rule/skill) and offer a read-only contradiction check so the human can decide whether to amend or remove any.
 {% if agents:claude %}
-In Claude Code, ask with the AskUserQuestion tool, all questions in one call (at most 4 questions, 2 to 4 options each; it adds an "Other" answer by itself):
-1. "What should be cleaned up or reviewed?" (`multiSelect: true`): the non-empty groups among `notes`, `memory`, `scratch`, `agentkit_new`, plus "Review custom rules & skills for contradictions (read-only)" when `custom_rules` or `custom_skills` is non-empty.
+In Claude Code, ask with the AskUserQuestion tool, all questions in one call (at most 4 questions, **strictly 2 to 4 options each**; it adds an "Other" answer by itself):
+1. "What should be cleaned up or reviewed?" (`multiSelect: true`, at most 4 options): pick from the non-empty groups — combine `scratch` + `.agentkit-new` into one option ("Old scratch & .agentkit-new copies") whenever all 5 would otherwise be non-empty, alongside `notes`, `memory`, and "Review custom rules & skills for contradictions (read-only)".
 2. "How should the notes and memory be cleaned?" (only when notes or memory are offered): "Merge repeated lines only (Recommended)", "Merge repeats and list lines that may be out of date", "Merge repeats, then remove out-of-date lines after I see them", "Only report, change nothing".
 3. "Which scratch files?" (only when there are scratch files): "Older than 14 days (Recommended)", "All of them", "Keep them".
 4. "Also clear one of the kit's own records?" (`multiSelect: true`, only when one has something): "Overlay history older than 30 days", "The touched-files log", "Open items in the hand-off note that are done", "None (Recommended)".

@@ -267,7 +267,7 @@ BUILTIN = [
         # A read-only role also loses the editor link's writer tools (MCP tool names, code.claude.com/docs/en/
         # sub-agents "Restrict which tools a subagent can use"); it keeps its shell, which the hooks keep read-only.
         "agents": {"dir": ".claude/agents", "ext": ".md", "format": "md",
-                   "fields": {"name": "uak-{id}", "description": "{description}", "skills": "{skills}",
+                   "fields": {"name": "uak-{id}", "description": "{description}",
                               "disallowedTools": _CLAUDE_NO_DELEGATION},
                    "readonly_fields": {"disallowedTools": _CLAUDE_READONLY_DENY, "tools": _CLAUDE_READONLY_TOOLS},
                    "readonly_editor": {"field": "disallowedTools", "deny": True, "tool": "mcp__{server}__{tool}",
@@ -1242,7 +1242,17 @@ def readonly_editor_access(adapter, facts):
     tools = _readonly_editor_tools(facts)
     if isinstance(grant, dict) and grant.get("field") and tools:
         return "meta" if (facts.get("editor") or {}).get("link") == "native" else "readonly"
-    return "none" if facts.get("bp_only") else ""
+    return "none" if (facts.get("bp_only") and readonly_mcp_wall(adapter) in ("list", "full")) else ""
+
+
+def _readonly_has_shell(agents):
+    """True when a read-only role keeps a shell tool (Claude deny-grant, or Antigravity's `run_command`)."""
+    if _is_deny_grant(agents.get("readonly_editor")):
+        return True
+    tools = (agents.get("readonly_fields") or {}).get("tools")
+    if isinstance(tools, (list, tuple)):
+        return any(str(t).lower() in ("bash", "powershell", "shell", "run_command") for t in tools)
+    return False
 
 
 def readonly_live_editor(agents, access, facts, server=SERVER_KEY):
@@ -1523,7 +1533,7 @@ def adapter_outputs(adapter, ctx):
                 body = role.body.rstrip("\n") + "\n\n" + section + "\n" if section else role.body
             elif access:
                 body = _readonly_body(role, ctx, access, footer_ctx,
-                                      shell=_is_deny_grant(agents.get("readonly_editor")))
+                                      shell=_readonly_has_shell(agents))
             else:
                 footer = templating.render(footer_template, [footer_ctx, ctx.footer_extra or {}, ctx.facts],
                                            source=_content.where("instructions/agent_footer.md"))

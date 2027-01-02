@@ -7,7 +7,7 @@
 {% endif %}
 ## Claude Code specifics
 - Specialists are subagents in `.claude/agents/` (`uak-*`). As the Director, delegate with the Agent/Task tool, using the brief format in `{{ paths.agentkit }}roles/director.md`.
-- Skills (`uak-*`) live in `.claude/skills/` and load automatically.
+- Skills (`uak-*`) live in `.claude/skills/` and load on demand when relevant.
 - Folder rules for {% if cpp %}`Source/` and {% endif %}`Config/` live in `.claude/rules/` and load when you touch matching files.
 {% if editor_link %}
 {% if mcp_proxy %}

@@ -1,6 +1,6 @@
 ---
 name: uak-replication-audit
-description: "Use when reviewing C++ networking code for replication bugs or cheat vectors - before merging network changes, after adding Replicated properties or RPCs, or when clients desync. A step-by-step ripgrep audit for Replicated properties missing from GetLifetimeReplicatedProps, Server RPCs without validation or with trusting parameters, NetMulticast misuse, missing HasAuthority guards and push-model MARK_PROPERTY_DIRTY gaps, ending in a findings table."
+description: "Use when auditing UE C++ for replication bugs, RPC validation, HasAuthority, Multicast, push. Read-only."
 requires: [multiplayer, cpp]
 ---
 # Replication audit (static, read-only)

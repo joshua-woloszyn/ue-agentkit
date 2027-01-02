@@ -1,6 +1,6 @@
 ---
 name: uak-enhanced-input
-description: "Use when implementing or debugging Unreal Enhanced Input: UInputAction, UInputMappingContext, Triggers and Modifiers, UEnhancedInputLocalPlayerSubsystem priority stacks, UE 5.3+ runtime key rebinding via UEnhancedInputUserSettings (avoiding deprecated UPlayerMappableInputConfig and UInputSettings), game-vs-UI input handoff, and local co-op device mapping."
+description: "Use when implementing Enhanced Input: InputActions, mapping contexts, triggers, modifiers, key rebinding."
 requires: ["features:enhanced_input"]
 roles: [gameplay-engineer, ui-engineer, blueprint-engineer]
 ---

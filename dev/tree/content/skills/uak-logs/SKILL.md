@@ -1,6 +1,6 @@
 ---
 name: uak-logs
-description: "Use when you need to know what the editor, game, server, cook or a test run actually did - reading Saved/Logs, finding crash folders and callstacks, filtering errors and warnings, interpreting ensure, check, assertion and access-violation output or Blueprint Accessed None warnings, or tagging your own log lines (a log category instead of LogTemp, or Print String from Blueprint) and changing verbosity."
+description: "Use when inspecting Saved/Logs, crashes, ensures, Accessed None, Visual Logger, or Gameplay Debugger."
 ---
 # Logs, crashes, ensures
 

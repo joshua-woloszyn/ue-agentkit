@@ -1,6 +1,6 @@
 ---
 name: uak-materials
-description: "Use when building or optimizing Unreal materials and UE5 rendering features: Material Instances and Dynamic Material Instances (MID caching), Material Parameter Collections, Render Targets, Nanite/Lumen/Substrate/MegaLights constraints, shader permutation budgets, and shader complexity verification."
+description: "Use when building/optimizing UE materials: MIDs, MPCs, Render Targets, Nanite, Lumen, Substrate, shaders."
 requires: ["features:tech_art"]
 roles: [tech-artist]
 ---
