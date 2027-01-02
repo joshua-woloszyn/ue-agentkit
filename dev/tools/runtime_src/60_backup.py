@@ -432,7 +432,7 @@ def _backup_snapshot_files(p, files, note="", keep=None):
     proj_root_real = os.path.realpath(p.dir)
     in_wt = _backup_is_worktree(p)
     done = []
-    lock_path = os.path.join(root, "backup.lock")
+    lock_path = os.path.join(os.path.dirname(root), "backups.lock")
     for _f, rel, full in resolved_files:
         try:
             size = _backup_io_retry(lambda f_src=full: os.path.getsize(f_src))
@@ -473,7 +473,7 @@ def _backup_snapshot_files(p, files, note="", keep=None):
                     rec["note"] = note
                 line = json.dumps(rec, sort_keys=True) + "\n"
                 def _append_idx(ln=line):
-                    with _LocalLock(lock_path, timeout=10.0, best_effort=True):
+                    with _LocalLock(lock_path, timeout=10.0, best_effort=True, cleanup=True):
                         with open(_backup_index(p), "a", encoding="utf-8") as idx:
                             idx.write(ln)
                 _backup_io_retry(_append_idx)
@@ -490,7 +490,7 @@ def _backup_snapshot_files(p, files, note="", keep=None):
                                     "permissions, then retry.")
         done.append({"file": rel, "snapshot": dest, "size": size})
     if not OUT.dry_run:
-        with _LocalLock(lock_path, timeout=10.0, best_effort=True):
+        with _LocalLock(lock_path, timeout=10.0, best_effort=True, cleanup=True):
             _prune_backups(p, keep_n, keep_stamp=stamp)
     return stamp, done, keep_n
 
@@ -652,7 +652,7 @@ def _backup_restore_task(ctx, a, p):
     if plan and not OUT.dry_run:
         root = backups_root(p)
         safety = _new_stamp(root, make=True, suffix="-before-undo")
-        lock_path = os.path.join(root, "backup.lock")
+        lock_path = os.path.join(os.path.dirname(root), "backups.lock")
         wt_prefix = _backup_worktree_prefix(p)
         proj_root_real = os.path.realpath(p.dir)
         in_wt = _backup_is_worktree(p)
@@ -683,7 +683,7 @@ def _backup_restore_task(ctx, a, p):
                     rec["mode"] = fmode
                 line = json.dumps(rec, sort_keys=True) + "\n"
                 def _append_safety(ln=line):
-                    with _LocalLock(lock_path, timeout=10.0, best_effort=True):
+                    with _LocalLock(lock_path, timeout=10.0, best_effort=True, cleanup=True):
                         with open(_backup_index(p), "a", encoding="utf-8") as idx:
                             idx.write(ln)
                 _backup_io_retry(_append_safety)

@@ -196,12 +196,15 @@ def size_text(count):
 def rmtree_force(path):
     """shutil.rmtree that also removes read-only files (synced Perforce workspaces, Windows)."""
     def onerror(func, p, _exc):
+        if os.path.islink(p):
+            return
         try:
-            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+            mode = stat.S_IWRITE | stat.S_IREAD | (stat.S_IXUSR if os.path.isdir(p) else 0)
+            os.chmod(p, mode)
             func(p)
         except OSError:
             pass
-    if os.path.isdir(path):
+    if os.path.isdir(path) and not os.path.islink(path):
         shutil.rmtree(path, onerror=onerror)
 
 
