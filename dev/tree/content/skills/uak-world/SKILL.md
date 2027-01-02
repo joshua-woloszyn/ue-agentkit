@@ -1,6 +1,6 @@
 ---
 name: uak-world
-description: "Use when building, optimizing or auditing UE5 World Partition levels: runtime grid/cell streaming budgets, One File Per Actor (OFPA) VCS safety, UDataLayerManager (UE 5.3+), Level Instances and Packed Level Actors, HLOD building/validation, and Landscape with Runtime Virtual Textures (RVT)."
+description: "Use when building/auditing UE5 World Partition levels: streaming grids, OFPA VCS, Data Layers, HLOD."
 requires: ["features:world"]
 roles: [world-builder]
 ---

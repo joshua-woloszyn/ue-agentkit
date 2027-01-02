@@ -1,6 +1,6 @@
 ---
 name: uak-new-class
-description: "Use when adding a new C++ type or header/cpp pair - UCLASS (Actor, Component, UObject, Subsystem), USTRUCT, UENUM or UINTERFACE - to pick the module and folder, apply the right <MODULE>_API macro, order includes with generated.h last, add Build.cs dependencies, regenerate project files and build; also when renaming or moving a reflected type (CoreRedirects)."
+description: "Use when adding C++ UCLASS/USTRUCT/UENUM/UINTERFACE files with module API, includes, Build.cs, redirects."
 requires: [cpp]
 ---
 # Scaffold a reflected C++ type

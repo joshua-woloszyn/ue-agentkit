@@ -1,6 +1,6 @@
 ---
 name: uak-visual-check
-description: "Use after editing levels, UMG widgets, materials, lighting, meshes, cameras or Niagara VFX to visually verify the rendered result in the live editor or PIE: captures viewport or scene-capture screenshots, starts and stops PIE cleanly, inspects for UI overlap, missing materials, exposure or bounds issues, reports what was observed vs. what still needs human eyes, and cleans up temporary capture files."
+description: "Use when visually verifying UE levels, UMG, materials, lighting, or VFX in the live editor or PIE."
 requires: [editor_link]
 roles: [qa-engineer, ui-engineer, tech-artist, world-builder, blueprint-engineer]
 ---
@@ -20,30 +20,62 @@ Headless `-nullrhi` runs cannot render viewports or screenshots. Visual verifica
 1. Discover live visual/capture and PIE tools first: call `list_toolsets`, then `{{ mcp_describe }}` on any scene-capture, viewport, screenshot, or PIE/play toolset listed (for example scene-capture toolsets on UE 5.9, or `SceneTools` / `EditorAppToolset` on UE 5.8). Never guess tool names or argument schemas.
 2. Position the editor camera or spawn a temporary `SceneCapture2D` / camera view only if the toolset supports it, or capture the active viewport / PIE frame directly to `{{ paths.agentkit }}.local/scratch/visual/<name>.png`.
 {% if engine>=5.9 %}
-3. If `PythonScriptingTools` (`execute_python`) is listed and no dedicated capture tool fits, you can use the editor Python capture path below (keep calls short and never leave PIE running).
+3. If `PythonScriptingTools` (`execute_python`) is listed and no dedicated capture tool fits, use the editor Python capture path below (keep calls short and never leave PIE running).
 {% else %}
 3. If stock 5.8 native toolsets expose no screenshot or PIE tool, do not fake a capture: tell the human which map, camera position or widget to open and what to check, or ask whether they want the AgentKitBridge link enabled.
 {% endif %}
-{% else %}
+{% endif %}
+{% if !native_mcp %}
 1. Save a short capture script to `{{ paths.agentkit }}.local/scratch/capture_view.py` and run it via `{{ paths.uak }} py {{ paths.agentkit }}.local/scratch/capture_view.py --live` (or `ue_run_python`):
+{% elif engine>=5.9 %}
+### Editor Python capture fallback (UE 5.9 `execute_python`)
+Run a short script via `execute_python` (or `{{ paths.uak }} py {{ paths.agentkit }}.local/scratch/capture_view.py --live`):
+{% endif %}
+{% if !native_mcp %}
 ```python
 import os
 import unreal
 
-out_dir = os.path.abspath("{{ paths.agentkit }}.local/scratch/visual")
+proj_dir = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_dir())
+out_dir = os.path.join(proj_dir, "{{ paths.agentkit }}.local", "scratch", "visual")
 os.makedirs(out_dir, exist_ok=True)
 out_file = os.path.join(out_dir, "check_viewport.png")
 
+{% if ue5 %}
 # Position viewport camera if desired:
+ues = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem)
+# ues.set_level_viewport_camera_info(unreal.Vector(0, -400, 150), unreal.Rotator(-10, 90, 0))
+{% else %}
+# Position viewport camera if desired (UE4):
+# unreal.EditorLevelLibrary.set_level_viewport_camera_info(unreal.Vector(0, -400, 150), unreal.Rotator(-10, 90, 0))
+{% endif %}
+task = unreal.AutomationLibrary.take_high_res_screenshot(1280, 720, out_file)
+print("capture requested:", out_file, "valid:", task is not None)
+```
+2. For PIE checks (UI layout, runtime spawns, VFX playback):
+{% if ue5 %}
+   - Start PIE with `les = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem); les.editor_play_simulate()` (or ask the human to press Play for player-controller input PIE if needed).
+   - Take the capture in a separate short call once PIE has rendered a frame (never sleep in a game-thread Python call).
+   - Always stop PIE cleanly before any further asset edit: `les.editor_request_end_play()` and verify `not les.is_in_play_in_editor()`.
+{% else %}
+   - On UE4, ask the human to start/stop PIE (or use `unreal.EditorLevelLibrary.editor_play_simulate()` where available; never sleep in a game-thread Python call) and confirm PIE has stopped before any further asset edit.
+{% endif %}
+{% elif engine>=5.9 %}
+```python
+import os
+import unreal
+
+proj_dir = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_dir())
+out_dir = os.path.join(proj_dir, "{{ paths.agentkit }}.local", "scratch", "visual")
+os.makedirs(out_dir, exist_ok=True)
+out_file = os.path.join(out_dir, "check_viewport.png")
+
 ues = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem)
 # ues.set_level_viewport_camera_info(unreal.Vector(0, -400, 150), unreal.Rotator(-10, 90, 0))
 task = unreal.AutomationLibrary.take_high_res_screenshot(1280, 720, out_file)
 print("capture requested:", out_file, "valid:", task is not None)
 ```
-2. For PIE checks (UI layout, runtime spawns, VFX playback):
-   - Start PIE with `les = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem); les.editor_play_simulate()` (or ask the human to press Play for player-controller input PIE if needed).
-   - Take the capture in a separate short call once PIE has rendered a frame (never sleep in a game-thread Python call).
-   - Always stop PIE cleanly before any further asset edit: `les.editor_request_end_play()` and verify `not les.is_in_play_in_editor()`.
+- For PIE checks, start via `les = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem); les.editor_play_simulate()`, capture in a separate short call once a frame renders (never sleep on the game thread), and stop with `les.editor_request_end_play()` (`not les.is_in_play_in_editor()`) before any asset edit.
 {% endif %}
 
 ## 3. Inspect the rendered image
@@ -57,5 +89,5 @@ Open the saved PNG directly (if your agent host supports image viewing) and chec
 1. Confirm PIE is stopped (`not is_in_play_in_editor()`) and remove any temporary capture actors you placed (if not undone via `ScopedEditorTransaction`).
 2. Delete temporary PNGs under `{{ paths.agentkit }}.local/scratch/visual/` once inspected unless the human asked to keep them.
 3. In your hand-back, separate:
-   - **Observed directly:** exact map/camera/widget captured, what the image confirmed, and log status (`uak logs --errors`).
+   - **Observed directly:** exact map/camera/widget captured, what the image confirmed, and log status (`{{ paths.uak }} logs --errors`).
    - **Still needs human eyes:** motion smoothness, feel/responsiveness, audio mix, interactive gamepad/mouse flow, or anything a still frame cannot prove.

@@ -1,6 +1,6 @@
 ---
 name: uak-bp-interop
-description: "Use when designing clean C++/Blueprint boundaries or migrating heavy Blueprint logic into C++: choosing BlueprintNativeEvent vs BlueprintImplementableEvent, safe UInterface Execute_* calls, UBlueprintAsyncActionBase latent nodes, UFUNCTION/UPROPERTY metadata, and step-by-step Blueprint-to-C++ reparenting with CoreRedirects and compile verification."
+description: "Use when designing C++/BP boundaries or migrating BP to C++: events, interfaces, async nodes, reparent."
 requires: [cpp, blueprints]
 roles: [gameplay-engineer, blueprint-engineer, systems-engineer]
 ---

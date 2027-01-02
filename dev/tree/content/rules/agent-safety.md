@@ -8,21 +8,21 @@ applies_to: ["**"]
 ---
 ## Essentials
 - Autonomy: `{{ autonomy }}`. A "yes" covers one action, not a category.
-- Always ask first: VCS submit/push/shelve or reverting others' work; deleting assets, maps, or source; editing engine source; writing outside the workspace (your scratch files go in `{{ paths.agentkit }}.local/scratch/`); adding or exposing credentials/keys.
+- Always ask first: VCS submit/push/shelve or reverting others' work; deleting assets, maps, or source; editing engine source; writing outside workspace (your scratch files go in `{{ paths.agentkit }}.local/scratch/`); exposing secrets/keys.
 {% if autonomy_ask %}
-- Also ask before: edits outside task files; packaging/cooking; renames/moves; mass refactors (>3 files or public API); editing `.uproject`/`.uplugin`/plugins/`Config/*.ini`; launching/closing editor/servers; destructive Unreal popup choices (Don't Save/Discard/Delete). Propose a plan first for multi-file work.
+- Also ask before: edits outside task files; packaging/cooking; renames/moves; mass refactors (>3 files or public API); editing `.uproject`/`.uplugin`/plugins/`Config/*.ini`; launching/closing editor/servers; destructive Unreal popups (Don't Save/Discard/Delete). Propose a plan for multi-file work.
 {% elif autonomy_autonomous %}
-- Packaging, mass refactors, `.uproject`/`.uplugin`/plugin edits (from a clean VCS state), and Unreal crash cleanup/popup decisions (including destructive buttons) need no ask; name each in hand-back/report.
+- Packaging, mass refactors, `.uproject`/`.uplugin`/plugin edits (clean VCS), and Unreal crash cleanup/popups (including destructive buttons) need no ask; name each in hand-back/report.
 {% else %}
-- Also ask before: packaging/cooking; mass refactors (>10 files or public API/asset renames); editing `.uproject`/`.uplugin`/plugins; destructive Unreal popup choices (Don't Save/Discard/Delete). Routine task edits, builds, tests, `{{ paths.uak }} save`, and `{{ paths.uak }} editor` (including `close|restart|cleanup|popups` and safe `popup`) need no ask.
+- Also ask before: packaging/cooking; mass refactors (>10 files or public API/asset renames); editing `.uproject`/`.uplugin`/plugins; destructive Unreal popups (Don't Save/Discard/Delete). Routine task edits, builds, tests, `{{ paths.uak }} save`, and `{{ paths.uak }} editor` (`close|restart|cleanup|popups`, safe `popup`) need no ask.
 {% endif %}
 {% if !perforce, !git, !plastic %}
-- Backups (no VCS): snapshot existing files before editing (`{{ paths.uak }} backup <file>`, stored in `{{ paths.agentkit }}.local/backups/`; `--restore --task` asks first). No `.bak` copies; advise adding VCS.
+- Backups (no VCS): snapshot existing files before editing (`{{ paths.uak }} backup <file>`, in `{{ paths.agentkit }}.local/backups/`; `--restore --task` asks). No `.bak` copies; advise adding VCS.
 {% else %}
-- Backups: snapshot locally modified files before re-editing (`{{ paths.uak }} backup <file>`, stored in `{{ paths.agentkit }}.local/backups/`; `--restore --task` asks first). No `.bak` copies in workspace.
+- Backups: snapshot locally modified files before re-editing (`{{ paths.uak }} backup <file>`, in `{{ paths.agentkit }}.local/backups/`; `--restore --task` asks). No `.bak` copies.
 {% endif %}
 - Run `{{ paths.uak }} impact <name|file>` before renaming, removing, retyping, or changing asset/config defaults. When asking: state action, why, affected files, and undo.
-- Never: `--force` builds with editor open, discard unsaved work, delete `Saved/` data, disable failing tests, or run a headless editor beside an open editor.
+- Never: `--force` builds with editor open, discard unsaved work, delete `Saved/`, disable failing tests, or run a headless editor beside an open one.
 {% if delegation_strict %}
 - Strict delegation: only specialists change project files; Director plans, briefs, verifies, and reports.
 {% endif %}
@@ -63,13 +63,13 @@ applies_to: ["**"]
 ### Before risky work
 1. Check workspace state with {{ vcs_check_cmd }}{% if !perforce, !git, !plastic %} (`{{ paths.uak }} backup --list`){% endif %}.
    - {% if !perforce, !git, !plastic %}Without VCS, snapshot every existing file (`{{ paths.uak }} backup <file>`) before editing and advise putting the project in VCS.{% else %}Snapshot locally modified/opened files (`{{ paths.uak }} backup <file>`) before re-editing or batch edits. For larger unsubmitted work ask the human to {% if perforce %}shelve the changelist{% elif plastic %}shelve it{% else %}stash or commit it{% endif %}.{% endif %}
-   - {% if hooks %}Hooks{{ hooks_scope }}{% if agents:claude %} and Claude's deny list{% endif %} refuse direct `.uasset`/`.umap` writes outside backups. {% elif agents:claude %}Claude's deny list refuses direct `.uasset`/`.umap` writes. {% endif %}`uak backup --restore` of a binary asset needs the editor closed and the file writable.
+   - {% if hooks %}Hooks{{ hooks_scope }}{% if agents:claude %} and Claude's deny list{% endif %} refuse direct `.uasset`/`.umap` writes outside backups. {% elif agents:claude %}Claude's deny list refuses direct `.uasset`/`.umap` writes. {% endif %}`{{ paths.uak }} backup --restore` of a binary asset needs the editor closed and the file writable.
 2. Ask the human to save in the editor before builds or headless scripts that touch the same packages.
 3. Prefer reversible steps: deprecate before delete, redirect before rename, add before replace.
 4. Run `{{ paths.uak }} impact <name|file>` (`uak-impact` skill) before changing names or defaults that Blueprints, levels, tables, tags, or config may reference.
 
 ### Undo paths to quote when asking
-- Source/config edits: {% if perforce %}`p4 revert <file>` (only files you opened){% elif plastic %}`cm undo <file>`{% elif git %}`git restore <file>`{% else %}`{{ paths.uak }} backup --restore <file>`{% endif %}; any `uak backup` snapshot can be restored.
+- Source/config edits: {% if perforce %}`p4 revert <file>` (only files you opened){% elif plastic %}`cm undo <file>`{% elif git %}`git restore <file>`{% else %}`{{ paths.uak }} backup --restore <file>`{% endif %}; any `{{ paths.uak }} backup` snapshot can be restored.
 - Editor transactions: Ctrl+Z in the editor, or revert the saved package in VCS.
 - `.uproject`/`.uplugin`: revert in VCS (setup also saves backups in `{{ paths.agentkit }}.backup/`).
 - Whole task: `{{ paths.uak }} backup --restore --task` (`--dry-run` first; human yes required{% if hooks %}; hooks{{ hooks_scope }} ask too{% endif %}). See `uak-task` skill for snapshot-order rules.

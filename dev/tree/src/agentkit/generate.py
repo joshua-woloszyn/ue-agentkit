@@ -225,9 +225,9 @@ def _fit(template_path, facts, extra, rules, budget, shorter=(), demotable=(), n
 
 
 # Root rules in the order their essentials are inlined: the always-on rules first (ue-core, agent-safety, reporting
-# and ue-blueprint-format are `always: true`), then the game-type rules (project-wide, Blueprints included), version
+# and ue-graph-layout are `always: true`), then the game-type rules (project-wide, Blueprints included), version
 # control, then the rest; whatever does not fit the budget is linked instead.
-ROOT_PRIORITY = ["ue-core", "agent-safety", "reporting", "ue-blueprint-format", "ue-networking", "ue-singleplayer",
+ROOT_PRIORITY = ["ue-core", "agent-safety", "reporting", "ue-graph-layout", "ue-networking", "ue-singleplayer",
                  "ue-local-coop", "ue-sp-online", "vcs-perforce", "vcs-git", "vcs-plastic", "ue-gas",
                  "ue-online-services", "ue-editor-link", "ue-build", "ue-plugin-dev", "ue-content", "ue-blueprint",
                  "ue-testing", "ue-version-notes"]
@@ -235,7 +235,7 @@ ROOT_PRIORITY = ["ue-core", "agent-safety", "reporting", "ue-blueprint-format", 
 # files list them all.
 DIRECTOR_NOTES_SHOWN = 3
 # Always-on rules whose essentials the root AGENTS.md inlines in every case. The other always-on rules (for example
-# ue-blueprint-format) are linked, lowest priority first, only as the last step that keeps the block within budget.
+# ue-graph-layout) are linked, lowest priority first, only as the last step that keeps the block within budget.
 NEVER_LINKED = ("ue-core", "agent-safety", "reporting")
 
 
@@ -552,18 +552,9 @@ def build(det, answers, facts, enabled, custom_dir, setup_source=None, strict=Fa
     if facts.get("vcs_local"):
         outs.extend(_local_ignore_outputs(det, answers, facts, outs, skill_out_dirs, ctx.notes))
     personal = [a for a in enabled if (answers.get("agent_scope") or {}).get(a) == "personal"]
-    if personal and det.vcs == "git" and not facts.get("vcs_local"):
-        owned = sorted(set(o.path for o in outs if isinstance(o, FileOut) and o.owner in personal))
-        if owned:
-            git_exclude = _git_exclude_rel(det, answers)
-            patterns = _git_exclude_patterns(det, answers, owned) if git_exclude else None
-            if patterns:
-                outs.append(BlockOut(git_exclude, "agentkit-personal", "\n".join(patterns) + "\n", "core",
-                                     style="hash"))
-            elif patterns is None:
-                ctx.notes.append("Could not find this repository's git directory (for .git/info/exclude), so the "
-                                 "files of personal-scope agents are not ignored automatically. Add these paths to "
-                                 "your own ignore rules: %s" % ", ".join("/" + p for p in owned))
+    if personal and not facts.get("vcs_local"):
+        ctx.notes.append("Note: `agent_scope: personal` (%s) has been retired; use local files mode (`--vcs-files "
+                         "local`) to keep AgentKit's files out of version control." % ", ".join(personal))
     hook_hosts = [a.name for a in enabled.values() if a.get("hooks")]
     hook_files = []
     if facts.get("hooks_write") and hook_hosts:
@@ -913,8 +904,8 @@ def _local_claude_outputs(outs, facts, root_text):
         if o.owner == "claude" and o.path in (CLAUDE_SETTINGS, prefix + CLAUDE_SETTINGS):
             o.path = o.path[:-len(CLAUDE_SETTINGS)] + CLAUDE_LOCAL_SETTINGS
             if isinstance(o, JsonListOut) and list(o.json_key) == ["permissions", "deny"]:
-                o.items = list(o.items) + [i for i in ("Edit(%s)" % CLAUDE_LOCAL_SETTINGS,
-                                                       "Write(%s)" % CLAUDE_LOCAL_SETTINGS) if i not in o.items]
+                item = "Edit(/%s)" % CLAUDE_LOCAL_SETTINGS
+                o.items = list(o.items) + ([item] if item not in o.items else [])
         if facts.get("claude_rule") and o.path == "CLAUDE.md" and o.owner == "claude" and isinstance(o, BlockOut):
             # the CLAUDE.md block rendered without its import line (claude_rule), after AgentKit's root guide unless
             # the team's CLAUDE.md already imports the AGENTS.md that holds it (claude_rule_guide)
@@ -1035,6 +1026,76 @@ def _goose_plugin_disabled(writer):
     return "", "", False
 
 
+def _codex_flags_from_toml(text):
+    """Parse allow_managed_hooks_only and [features] hooks/codex_hooks from a Codex config.toml."""
+    file_managed, hooks_key, file_hooks = None, "hooks", None
+    try:
+        import tomllib
+        data = tomllib.loads(text)
+        if isinstance(data, dict):
+            if isinstance(data.get("allow_managed_hooks_only"), bool):
+                file_managed = data["allow_managed_hooks_only"]
+            feats = data.get("features")
+            if isinstance(feats, dict):
+                if isinstance(feats.get("hooks"), bool):
+                    file_hooks, hooks_key = feats["hooks"], "hooks"
+                elif isinstance(feats.get("codex_hooks"), bool):
+                    file_hooks, hooks_key = feats["codex_hooks"], "codex_hooks"
+        return file_managed, hooks_key, file_hooks
+    except Exception:
+        pass
+    sec = ""
+    for raw in text.splitlines():
+        line = re.sub(r"#.*$", "", raw).strip()
+        if not line:
+            continue
+        m_sec = re.match(r"^\[([^\[\]]+)\]$", line)
+        if m_sec:
+            sec = m_sec.group(1).strip().lower()
+            continue
+        if sec == "":
+            m_m = re.match(r"^allow_managed_hooks_only\s*=\s*(true|false)\b", line, re.I)
+            if m_m:
+                file_managed = (m_m.group(1).lower() == "true")
+        elif sec == "features":
+            m_h = re.match(r"^hooks\s*=\s*(true|false)\b", line, re.I)
+            if m_h:
+                file_hooks, hooks_key = (m_h.group(1).lower() == "true"), "hooks"
+            elif file_hooks is None:
+                m_c = re.match(r"^codex_hooks\s*=\s*(true|false)\b", line, re.I)
+                if m_c:
+                    file_hooks, hooks_key = (m_c.group(1).lower() == "true"), "codex_hooks"
+    return file_managed, hooks_key, file_hooks
+
+
+def _codex_hooks_disabled(writer, prefix=""):
+    """10.55 (M36c): check $CODEX_HOME/config.toml (~/.codex/config.toml), workspace .codex/config.toml,
+    and project .codex/config.toml for allow_managed_hooks_only = true or [features] hooks = false."""
+    home = (os.environ.get("CODEX_HOME") or "").strip() or os.path.join(util.home(), ".codex")
+    user_path = os.path.join(home, "config.toml")
+    sources = [(user_path, _file_bytes(user_path), True),
+               (".codex/config.toml", writer._read_bytes(".codex/config.toml"), False)]
+    if prefix:
+        p_rel = prefix + ".codex/config.toml"
+        sources.append((p_rel, writer._read_bytes(p_rel), False))
+    hooks_val, hooks_key, hooks_src, hooks_user = None, "hooks", "", False
+    managed_val, managed_src, managed_user = None, "", False
+    for path, raw, is_user in sources:
+        if raw is None:
+            continue
+        text = util.decode(raw)[0]
+        file_managed, f_key, file_hooks = _codex_flags_from_toml(text)
+        if file_managed is True and managed_val is not True:
+            managed_val, managed_src, managed_user = True, path, is_user
+        if file_hooks is not None:
+            hooks_val, hooks_key, hooks_src, hooks_user = file_hooks, f_key, path, is_user
+    if managed_val is True:
+        return '"allow_managed_hooks_only = true"', managed_src, managed_user
+    if hooks_val is False:
+        return '"[features] %s = false"' % hooks_key, hooks_src, hooks_user
+    return "", "", False
+
+
 def unready_hooks(writer, outputs, old, hook_files, prefix="", skip=()):
     """The agents whose hook lines this run will NOT leave working in their settings file, although setup writes
     hook lines for them: [OrderedDict(id, name, path, kind, why, copy, switch)]. Decided from what the file will
@@ -1079,18 +1140,43 @@ def unready_hooks(writer, outputs, old, hook_files, prefix="", skip=()):
         present = True
         for o in mine:
             if isinstance(o, FileOut):
-                # AgentKit's own file (Copilot's): the lines that check a call before it runs must be in it
-                present = present and "uak" in text and " hook pre-tool" in text
+                # AgentKit's own file (Copilot / Goose): must be valid JSON and contain pre-tool hook lines
+                present = present and (doc is not None) and "uak" in text and " hook pre-tool" in text
             else:
                 node = doc
                 for part in o.json_key:
                     node = node.get(part) if isinstance(node, dict) else None
-                # 7.1: an entry the owner edited that still runs the same hook calls counts (the writer keeps it
-                # and adds no second copy: writer.Writer._match_edited_hooks)
-                present = present and isinstance(node, list) and all(
-                    item in node or any(writer_mod.hook_calls(x) and
-                                        writer_mod.hook_calls(x) == writer_mod.hook_calls(item) for x in node)
-                    for item in o.items)
+                # 7.1 / 10.55 (M29): verify every required hook entry has its own matching slot (1-to-1, exact
+                # matcher first, then edited-matcher hook_calls match) so a missing PreToolUse matcher is caught.
+                if not isinstance(node, list):
+                    present = False
+                else:
+                    avail = list(range(len(node)))
+                    ok_all = True
+                    # Pass 1: exact item or exact (hook_calls, matcher) match
+                    rem = []
+                    for item in o.items:
+                        icalls = writer_mod.hook_calls(item)
+                        imatch = item.get("matcher") if isinstance(item, dict) else None
+                        hit = next((idx for idx in avail if node[idx] == item), None)
+                        if hit is None and icalls:
+                            hit = next((idx for idx in avail
+                                        if writer_mod.hook_calls(node[idx]) == icalls and
+                                        (node[idx].get("matcher") if isinstance(node[idx], dict) else None) == imatch),
+                                       None)
+                        if hit is not None:
+                            avail.remove(hit)
+                        else:
+                            rem.append((item, icalls))
+                    # Pass 2: owner-edited matcher still running the same hook calls
+                    for _item, icalls in rem:
+                        hit = next((idx for idx in avail if icalls and writer_mod.hook_calls(node[idx]) == icalls), None)
+                        if hit is not None:
+                            avail.remove(hit)
+                        else:
+                            ok_all = False
+                            break
+                    present = present and ok_all
         kind = why = ""
         switch = path
         user = False
@@ -1103,7 +1189,8 @@ def unready_hooks(writer, outputs, old, hook_files, prefix="", skip=()):
                 next((n for n in plan.notes if path in n and "left it alone" in n), "")
             if "comments" in detail:
                 why = "comments"
-            elif "cannot parse" in detail:
+            elif "cannot parse" in detail or (any(isinstance(o, FileOut) for o in mine) and raw is not None and
+                                              doc is None):
                 why = "broken"
             elif any(isinstance(o, FileOut) for o in mine):
                 new_p = path + writer_mod.NEW_SUFFIX
@@ -1124,6 +1211,12 @@ def unready_hooks(writer, outputs, old, hook_files, prefix="", skip=()):
                 both = [claude_user_settings(), folder + "/settings.json", folder + "/settings.local.json"]
                 docs = [claude_reads(_file_bytes(both[0]))] + \
                     [claude_reads(raw if b == path else writer._read_bytes(b)) for b in both[1:]]
+            elif aid == "qwen":
+                qpath = os.path.join(util.home(), ".qwen", "settings.json")
+                qraw = _file_bytes(qpath)
+                if qraw is not None:
+                    both = [qpath, path]
+                    docs = [_json_dict(qraw), doc]
             elif aid == "antigravity":
                 gpath = os.path.join(util.home(), ".gemini", "config", "hooks.json")
                 graw = _file_bytes(gpath)
@@ -1135,11 +1228,16 @@ def unready_hooks(writer, outputs, old, hook_files, prefix="", skip=()):
                 kind, why = "off", off
                 at = hooks_switch_at(aid, docs)
                 switch = both[at] if at >= 0 else path
-                user = (aid == "claude" and at == 0) or (aid == "antigravity" and len(both) > 1 and at == 0)
+                user = ((aid == "claude" and at == 0) or
+                        (aid in ("antigravity", "qwen") and len(both) > 1 and at == 0))
             elif aid == "goose":
                 goff, gwhere, guser = _goose_plugin_disabled(writer)
                 if goff:
                     kind, why, switch, user = "off", goff, gwhere, guser
+            elif aid == "codex":
+                coff, cwhere, cuser = _codex_hooks_disabled(writer, prefix=prefix)
+                if coff:
+                    kind, why, switch, user = "off", coff, cwhere, cuser
         if kind and user:
             if aid in user_said:
                 continue                # said once: it holds for the workspace's file and for the copy
@@ -1409,6 +1507,14 @@ def hooks_notes(hook_files, written, facts, vcs_name, guessed=False):
                      "only.%s" % (version, uak_doctor,
                                  " On Windows the line needs agy 1.5.8 or newer when the path to AgentKit has a "
                                  "space." if adapters_mod.own_windows_file(facts) else ""))
+    if util.IS_WINDOWS and not util.which("sh"):
+        sh_names = [n for i, n in (("cursor", "Cursor"), ("qwen", "Qwen Code"),
+                                   ("factory", "Factory Droid"), ("goose", "Goose"))
+                    if i in ids and not (i == "qwen" and adapters_mod.own_windows_python(facts))]
+        if sh_names:
+            notes.append("Warning: the hook lines of %s are `sh` lines, and no `sh` is on PATH on this computer: "
+                         "install Git for Windows (git-scm.com) so hooks can run, then check `%s`."
+                         % (join_names(sh_names), uak_doctor.strip("`")))
     missed_ids = set(i for i, _n, _p in missed)
     notes.extend(unready_notes([r for r in list(facts.get("hooks_unready") or []) + user_off
                                 if r["id"] not in missed_ids]))

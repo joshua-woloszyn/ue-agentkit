@@ -1,6 +1,6 @@
 ---
 name: uak-api-check
-description: "Use before calling any Unreal C++, Blueprint or editor Python API you are not certain exists in this engine version, or after an engine or plugin update: reads the project descriptor, greps local Engine/Source and Engine/Plugins headers for exact signatures and UE_DEPRECATED notices, queries the editor Python stub via uak pystub, checks plugin maturity, and flags setup drift with uak doctor. Read-only."
+description: "Use before calling uncertain UE C++/BP/Python APIs: checks Engine headers, uak pystub, deprecations."
 roles: [director, gameplay-engineer, systems-engineer, code-reviewer]
 ---
 # Engine-version API and project-context check (read-only)

@@ -180,6 +180,33 @@ def vcs_kind(project_dir):
     return str(vcs.get("kind") or "").lower() if isinstance(vcs, dict) else ""
 
 
+def _is_local_mode(project_dir):
+    """True when AgentKit/project.json says AgentKit's files are kept local (never touch VCS)."""
+    doc, _why = _read(os.path.join(project_dir, "AgentKit", "project.json"))
+    if not isinstance(doc, dict):
+        return False
+    vcs = doc.get("vcs") if isinstance(doc.get("vcs"), dict) else {}
+    mode = str(vcs.get("files") or "").strip().lower()
+    if mode:
+        return mode == "local"
+    answers = doc.get("answers") if isinstance(doc.get("answers"), dict) else {}
+    return str(answers.get("vcs_files") or "").strip().lower() == "local"
+
+
+def _p4_revert(path, project_dir, run=None):
+    """Best-effort `p4 revert` used when rolling back a failed multi-switch write after `p4 edit`."""
+    try:
+        env = dict(os.environ)
+        env["PWD"] = os.path.abspath(project_dir)
+        kw = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "stdin": subprocess.DEVNULL,
+              "cwd": project_dir, "env": env, "timeout": 30}
+        if os.name == "nt":
+            kw["creationflags"] = NO_WINDOW
+        (run or subprocess.run)(["p4", "revert", path], **kw)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def read_only(path):
     """True for an existing file that is marked read-only: Windows' attribute, or no write bit for its owner (what
     Perforce gives the files it syncs; `os.access` alone says "writable" to an administrator)."""
@@ -189,14 +216,13 @@ def read_only(path):
         return False
 
 
-def make_writable(path, project_dir=None, run=None):
-    """10.3: an existing read-only rule file before it is written. In a Perforce project (the files are read-only
-    until they are checked out): `p4 edit`, so the change is in a changelist and reaches the team; when that does
-    not check it out, an OSError that says what to do (the read-only bit is NOT cleared by hand there: Perforce
-    would not know of the change). Anywhere else the read-only bit is cleared."""
+def make_writable(path, project_dir=None, run=None, checked_out=None):
+    """10.3 / 10.55 (M16): an existing read-only rule file before it is written. In a shared Perforce project (the
+    files are read-only until checked out): `p4 edit`, so the change reaches the team; never run `p4 edit` when the
+    project is in local files mode. Anywhere else (including local mode) the read-only bit is cleared directly."""
     if not os.path.exists(path) or not read_only(path):
         return
-    if project_dir and vcs_kind(project_dir) == "perforce":
+    if project_dir and vcs_kind(project_dir) == "perforce" and not _is_local_mode(project_dir):
         said = ""
         try:
             env = dict(os.environ)
@@ -211,13 +237,15 @@ def make_writable(path, project_dir=None, run=None):
         except (OSError, subprocess.SubprocessError) as exc:
             said = "p4 could not be run: %s" % str(exc)[:120]
         if not read_only(path):
+            if checked_out is not None:
+                checked_out.append(path)
             return
         raise OSError("%s is read-only because it is in Perforce, and `p4 edit` did not check it out (%s). Check "
                       "it out in Perforce (p4 edit), then click again" % (_shown(path), said or "no answer"))
     os.chmod(path, os.stat(path).st_mode | stat.S_IWRITE)
 
 
-def _write(path, doc, project_dir=None):
+def _write(path, doc, project_dir=None, checked_out=None):
     """Write a rule file: beside it first, then in its place. 10.3: a read-only file is checked out or made
     writable (make_writable); Windows saying "in use" (a hook reading it, a virus scanner) is tried again a few
     times; whatever fails, the half-written file beside it is taken away and the error names the rule file."""
@@ -229,7 +257,7 @@ def _write(path, doc, project_dir=None):
         os.makedirs(folder)
     if os.path.isdir(path):
         raise OSError("%s is a folder, not a file" % _shown(path))
-    make_writable(path, project_dir)
+    make_writable(path, project_dir, checked_out=checked_out)
     tmp = "%s.tmp%d" % (path, os.getpid())
     try:
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
@@ -358,7 +386,7 @@ def _resolve_switch_path(folder, rule_id):
     return os.path.join(folder, matches[0] if len(matches) == 1 else (rule_id + ".json"))
 
 
-def set_switch(project_dir, rule_id, on):
+def set_switch(project_dir, rule_id, on, _checked_out=None):
     """Write "on" into the rule's file, keeping what else it holds (a new file gets the rule's own words)."""
     path = _resolve_switch_path(rules_dir(project_dir), rule_id)
     doc, _why = _read(path) if os.path.isfile(path) else (None, "")
@@ -366,7 +394,7 @@ def set_switch(project_dir, rule_id, on):
         doc = json.loads(rule_file_text(rule_id, on), object_pairs_hook=OrderedDict) if rule_id in RULE_IDS \
             else OrderedDict()
     doc["on"] = bool(on)
-    _write(path, doc, project_dir)
+    _write(path, doc, project_dir, checked_out=_checked_out)
 
 
 def set_switches(project_dir, changes):
@@ -376,13 +404,14 @@ def set_switches(project_dir, changes):
     # Resolve all paths first so an ambiguity aborts before any file is touched
     targets = [(rule_id, _resolve_switch_path(folder, rule_id)) for rule_id in sorted(changes)]
     done = []
+    checked_out = []
     try:
         for rule_id, path in targets:
             old = None
             if os.path.isfile(path):
                 with open(path, "rb") as f:
                     old = f.read()
-            set_switch(project_dir, rule_id, changes[rule_id])
+            set_switch(project_dir, rule_id, changes[rule_id], _checked_out=checked_out)
             done.append((path, old))
     except (OSError, ValueError) as exc:
         for path, old in reversed(done):
@@ -394,6 +423,8 @@ def set_switches(project_dir, changes):
                         f.write(old)
             except OSError:
                 pass
+        for path in reversed(checked_out):
+            _p4_revert(path, project_dir)
         raise OSError("%s. Nothing was changed" % str(exc).rstrip("."))
 
 
@@ -588,9 +619,10 @@ def hooks_state(project_dir):
     doc, _why = _read(os.path.join(project_dir, "AgentKit", "project.json"))
     answers = doc.get("answers") if isinstance(doc, dict) and isinstance(doc.get("answers"), dict) else {}
     ids = [str(a) for a in answers.get("agents") or [] if isinstance(a, str)]
-    specs = dict((a["id"], a) for a in adapters.BUILTIN)
-    hooked = [specs[i]["name"] for i in ids if i in specs and specs[i].get("hooks")]
-    unhooked = [specs[i]["name"] if i in specs else i for i in ids if i not in specs or not specs[i].get("hooks")]
+    custom_dir = os.path.join(project_dir, "AgentKit", "custom")
+    reg = adapters.load_registry(custom_dir if os.path.isdir(custom_dir) else None)
+    hooked = [reg[i].name for i in ids if i in reg and reg[i].get("hooks")]
+    unhooked = [reg[i].name if i in reg else i for i in ids if i not in reg or not reg[i].get("hooks")]
     return {"wanted": answers.get("hooks") is not False, "hooked": hooked, "unhooked": unhooked,
             "known": isinstance(doc, dict)}
 
@@ -633,12 +665,88 @@ def set_spawn_agents(project_dir, mode):
 
 
 # ---- 10.3: the accepted copy of a project's rules, in the app's folder ---------------------------------------------------
-def seal_path(project_dir, home):
-    """The accepted copy's file for a project folder (uak.py seal_path works out the same name)."""
+def _git_worktree_main(path):
+    """If `path` sits inside a linked git worktree, return `(worktree_root, main_repo_root)` else `(None, None)`."""
+    try:
+        cur = os.path.realpath(os.path.abspath(path))
+    except OSError:
+        return None, None
+    if not os.path.isdir(cur):
+        cur = os.path.dirname(cur)
+    for _ in range(40):
+        dotgit = os.path.join(cur, ".git")
+        if os.path.isdir(dotgit):
+            return None, None
+        if os.path.isfile(dotgit):
+            try:
+                with open(dotgit, "r", encoding="utf-8", errors="replace") as f:
+                    line = (f.readline() or "").strip()
+            except (OSError, IOError):
+                return None, None
+            if not line.lower().startswith("gitdir:"):
+                return None, None
+            gd = line.split(":", 1)[1].strip()
+            if not os.path.isabs(gd):
+                gd = os.path.join(cur, gd)
+            gd = os.path.realpath(os.path.normpath(gd))
+            common = os.path.join(gd, "commondir")
+            main_git = ""
+            if os.path.isfile(common):
+                try:
+                    with open(common, "r", encoding="utf-8", errors="replace") as f:
+                        c = f.read().strip()
+                    main_git = os.path.realpath(os.path.normpath(c if os.path.isabs(c) else os.path.join(gd, c)))
+                except (OSError, IOError):
+                    main_git = ""
+            if not main_git and os.path.basename(os.path.dirname(gd)).lower() == "worktrees":
+                main_git = os.path.dirname(os.path.dirname(gd))
+            if main_git and os.path.isdir(main_git):
+                main_root = os.path.dirname(main_git)
+                if os.path.isdir(main_root) and os.path.normcase(main_root) != os.path.normcase(cur):
+                    return cur, main_root
+            return None, None
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None, None
+        cur = parent
+    return None, None
+
+
+def worktree_main_dir(project_dir):
+    """Map a linked git worktree project folder back to its main-repo project folder, or return project_dir."""
+    pdir = os.path.abspath(project_dir)
+    wt_root, main_root = _git_worktree_main(pdir)
+    if wt_root and main_root:
+        try:
+            rel_wt = os.path.relpath(os.path.realpath(pdir), wt_root)
+            cand = os.path.normpath(os.path.join(main_root, rel_wt))
+            if os.path.isdir(cand):
+                return os.path.abspath(cand)
+        except (OSError, ValueError):
+            pass
+    return pdir
+
+
+def local_dir_for(project_dir):
+    """Unified AgentKit/.local path for a project (linked git worktrees share the main repo's AgentKit/.local)."""
+    pdir = os.path.abspath(project_dir)
+    main_dir = worktree_main_dir(pdir)
+    if main_dir != pdir and os.path.isdir(os.path.join(main_dir, "AgentKit")):
+        return os.path.join(main_dir, "AgentKit", ".local")
+    return os.path.join(pdir, "AgentKit", ".local")
+
+
+def _raw_seal_path(project_dir, home):
     full = os.path.normcase(os.path.realpath(project_dir))
     name = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(full))[:40] or "project"
     tag = hashlib.sha256(full.encode("utf-8", "surrogateescape")).hexdigest()[:16]
     return os.path.join(home, SEAL_DIR, "%s-%s.json" % (name, tag))
+
+
+def seal_path(project_dir, home):
+    """The accepted copy's file for a project folder (uak.py seal_path works out the same name, mapping linked
+    git worktrees back to the main repo so seal lookups agree with hooks)."""
+    return _raw_seal_path(worktree_main_dir(project_dir), home)
 
 
 def files_state(project_dir):
@@ -656,6 +764,10 @@ def read_seal(project_dir, home):
     everything on and no list of its own (as the hook takes it)."""
     path = seal_path(project_dir, home)
     if not os.path.isfile(path):
+        alt = _raw_seal_path(project_dir, home)
+        if alt != path and os.path.isfile(alt):
+            path = alt
+    if not os.path.isfile(path):
         return None
     doc, _why = _read(path)
     if not isinstance(doc, dict):
@@ -665,10 +777,11 @@ def read_seal(project_dir, home):
 
 
 def write_seal(project_dir, home, off, lists):
-    doc = OrderedDict([("v", 1), ("project", project_dir), ("t", time.strftime("%Y-%m-%dT%H:%M:%S")),
+    base = worktree_main_dir(project_dir)
+    doc = OrderedDict([("v", 1), ("project", base), ("t", time.strftime("%Y-%m-%dT%H:%M:%S")),
                        ("off", sorted(r for r in off if r in RULE_IDS)),
                        ("lists", OrderedDict((key, list(lists.get(key) or [])) for key in LIST_KEYS))])
-    _write(seal_path(project_dir, home), doc)
+    _write(_raw_seal_path(base, home), doc)
 
 
 def accept(project_dir, home):

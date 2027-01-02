@@ -296,11 +296,13 @@ def _check_last(p, a):
 
 
 def project_modules(project):
-    """Names of the C++ modules of the project and of its plugins (their *.Build.cs files)."""
+    """Names of the C++ modules of the project and of its plugins (their *.Build.cs files, including nested plugins)."""
     out = []
-    for build_cs in (glob_in(os.path.join(project.dir, "Source"), "*", "*.Build.cs") +
-                     glob_in(os.path.join(project.dir, "Plugins"), "*", "Source", "*", "*.Build.cs")):
+    for build_cs in glob_in(os.path.join(project.dir, "Source"), "*", "*.Build.cs"):
         name = os.path.basename(build_cs)[:-len(".Build.cs")]
+        if name and name not in out:
+            out.append(name)
+    for _plugin, name, _build_cs in _iter_plugin_build_cs(project):
         if name and name not in out:
             out.append(name)
     return out
@@ -1597,12 +1599,15 @@ def _editor_close(ctx, a, p, quiet_if_closed=False):
     # 1. If a live editor Python tool is reachable (Bridge or UE 5.9 PythonScriptingTools), atomically check PIE and
     #    dirty packages on the game thread before closing.
     py_spec_found = False
+    close_invoked = False
+    before_fatal = log_fatal_line(p, include_headless=False)
     if p.editor_link in ("bridge", "native"):
         client = McpClient(p.editor_url, timeout=15, handshake_timeout=5.0)
         try:
             spec = resolve_editor_tool(client, "python")
             if spec is not None:
                 py_spec_found = True
+                close_invoked = True
                 res = invoke_editor_tool(client, spec, editor_tool_args(spec, "python", _EDITOR_SAFE_CLOSE_PY),
                                          timeout=15)
                 text = unwrap_return_value(tool_result_text(res))
@@ -1658,8 +1663,25 @@ def _editor_close(ctx, a, p, quiet_if_closed=False):
                            "may be blocking it)", EXIT_USAGE,
                            hint="Inspect open popups with `uak editor popups` (or clean up a crashed/hung editor with "
                                 "`uak editor cleanup`), or ask the human to finish the dialog and save.")
-        except McpUnreachable:
+        except McpUnreachable as exc:
             if py_spec_found:
+                # quit_editor() can close the Bridge HTTP server before the response flushes (McpDropped).
+                # If the editor PID exits promptly with no new crash, treat it as a clean python_quit.
+                if close_invoked and isinstance(exc, McpDropped) and st.pids:
+                    drop_wait = min(a.timeout or 30, 15)
+                    outcome = _wait_editor_exit(st.pids, drop_wait)
+                    if outcome == "closed":
+                        after_fatal = log_fatal_line(p, include_headless=False)
+                        new_fatal = bool(after_fatal and (before_fatal is None or after_fatal[1] != before_fatal[1]))
+                        has_crash = any(pr.get("role") in ("crash_reporter", "werfault")
+                                        for pr in list_project_unreal_processes(p))
+                        if not new_fatal and not has_crash:
+                            OUT.info("Editor closed cleanly.")
+                            res_doc = {"ok": True, "action": "close", "already_closed": False, "closed": True,
+                                       "method": "python_quit", "pids": list(st.pids), "map": "", "exit_code": EXIT_OK}
+                            if save_info is not None:
+                                res_doc["save"] = save_info
+                            return EXIT_OK, res_doc
                 raise UakError("editor MCP disconnected while checking for unsaved changes", EXIT_ENV,
                                hint="Check the editor state (`uak info`) or run `uak editor cleanup` if it crashed.")
             # MCP server is not listening: fall through to polite Windows WM_CLOSE fallback below
@@ -1709,12 +1731,40 @@ def _editor_close(ctx, a, p, quiet_if_closed=False):
                    hint="Inspect with `uak editor popups` or run `uak editor cleanup` if the editor is hung/crashed.")
 
 
-def _editor_launch(ctx, a, p, map_override=None, action="open", close_info=None):
+def _editor_focus_running(p, pids):
+    """Best-effort focus of an already-running Unreal Editor main window for project `p` (Windows Win32)."""
+    if not IS_WINDOWS or not pids:
+        return False
+    procs = [{"pid": int(pid), "name": "UnrealEditor.exe", "role": "editor"} for pid in pids]
+    try:
+        wins = _inspect_project_windows(procs, project_name=p.name)
+    except Exception:  # noqa: BLE001
+        return False
+    main_windows = wins.get("main_windows") or {}
+    for pid in pids:
+        info = main_windows.get(int(pid))
+        hwnd = info.get("hwnd") if isinstance(info, dict) else 0
+        if hwnd:
+            try:
+                if _win_focus_hwnd(hwnd):
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+    return False
+
+
+def _editor_launch(ctx, a, p, map_override=None, action="open", close_info=None, extra_json=None):
     e = ctx.engine()
     if action == "open":
         st = editor_state(p)
         if st.running and st.certain and not OUT.dry_run:
-            OUT.info("The editor is already running for this project (pid %s)." % ", ".join(str(x) for x in st.pids))
+            want_focus = bool(getattr(a, "focus", False))
+            focused = _editor_focus_running(p, st.pids) if want_focus else False
+            if focused:
+                OUT.info("Brought the running Unreal Editor window to the front (pid %s)."
+                         % ", ".join(str(x) for x in st.pids))
+            else:
+                OUT.info("The editor is already running for this project (pid %s)." % ", ".join(str(x) for x in st.pids))
             if p.editor_link != "none":
                 OUT.info("Editor MCP: %s" % p.editor_url)
             if p.editor_link == "native":
@@ -1723,8 +1773,11 @@ def _editor_launch(ctx, a, p, map_override=None, action="open", close_info=None)
                          "Server on, Server Port Number %d) and restart the editor."
                          % (p.editor_port, mcp_settings_place(project_engine_version(p)), p.editor_port))
             if a.json:
-                OUT.result({"ok": True, "already_running": True, "pids": list(st.pids),
-                            "editor_link": p.editor_link, "editor_url": p.editor_url, "exit_code": EXIT_OK})
+                doc = {"ok": True, "already_running": True, "pids": list(st.pids),
+                       "editor_link": p.editor_link, "editor_url": p.editor_url, "exit_code": EXIT_OK}
+                if want_focus:
+                    doc["focused"] = focused
+                OUT.result(doc)
             return EXIT_OK
     editor = e.require(e.editor(), "Editor binary")
     cmd = [editor, p.uproject]
@@ -1749,6 +1802,9 @@ def _editor_launch(ctx, a, p, map_override=None, action="open", close_info=None)
             doc["map"] = m or ""
             if (close_info or {}).get("save") is not None:
                 doc["save"] = close_info["save"]
+        if extra_json:
+            for k, v in extra_json.items():
+                doc.setdefault(k, v)
         OUT.result(doc)
     return EXIT_OK
 
@@ -1973,6 +2029,111 @@ def _win_uia_invoke(hwnd, button_label):
     return rc == 0 and "INVOKED" in out
 
 
+_POPUP_TITLE_RX = _rx(
+    r"\b(?:missing\s+.*modules?|restore\s+packages?|package\s+recovery|save\s+content|"
+    r"confirm\s+delete|warning|error|message|alert|confirm|assertion\s+failed|crash\s+reporter|"
+    r"failed\s+to\s+(?:load|open|compile)|recompile|rebuild\s+.*now|plugin.*missing|"
+    r"convert\s+project|open\s+project|unreal\s+project\s+browser|check\s+out\s+files?|"
+    r"source\s+control|unsaved\s+changes?)\b", re.I)
+_WS_THICKFRAME = 0x00040000
+
+
+def _window_size(w):
+    rc = w.get("rect") or [0, 0, 0, 0]
+    return max(0, int(rc[2]) - int(rc[0])), max(0, int(rc[3]) - int(rc[1]))
+
+
+def _is_dialog_title(title):
+    t = str(title or "")
+    return bool(_POPUP_TITLE_RX.search(t) or _SAVE_DIALOG_RX.search(t) or _DELETE_DIALOG_RX.search(t))
+
+
+def _is_floating_asset_editor(w, main):
+    """True for large, resizable, unowned, responsive non-dialog top-level windows (e.g. Blueprint, Material,
+    Animation, or docked-out Output Log / Content Browser windows) open alongside an enabled main editor."""
+    if main is None or not main.get("enabled"):
+        return False
+    if w.get("owner_hwnd") or w.get("hung") or w.get("class_name") == "#32770":
+        return False
+    if _is_dialog_title(w.get("title")):
+        return False
+    width, height = _window_size(w)
+    style = w.get("style")
+    if style is not None:
+        return bool(style & _WS_THICKFRAME) and width >= 500 and height >= 350
+    return width >= 640 and height >= 420
+
+
+def _classify_project_windows(raw_wins, proc_by_pid, project_name="", inspect_children=None):
+    """Pure window classifier for `_win_list_project_windows`: elects main Unreal Editor windows (never mistaking
+    a lone startup dialog for the main editor), excludes floating non-modal Blueprint/Material/Asset editors while
+    keeping modal/owned/startup/dialog-titled Slate popups, and tags Win32/CrashReportClient/hung windows."""
+    proj_low = (project_name or "").lower()
+    main_windows = {}
+    by_pid = {}
+    for w in raw_wins:
+        by_pid.setdefault(w["pid"], []).append(w)
+
+    for pid, wins in by_pid.items():
+        pr = proc_by_pid.get(pid)
+        if not pr or pr.get("role") != "editor":
+            continue
+        top = []
+        for w in wins:
+            if w.get("owner_hwnd") or w.get("class_name") == "#32770":
+                continue
+            if _is_dialog_title(w.get("title")):
+                continue
+            width, height = _window_size(w)
+            low = (w.get("title") or "").lower()
+            if (width >= 640 and height >= 400) or ("unreal editor" in low and width >= 400 and height >= 300):
+                top.append(w)
+        if not top:
+            continue
+
+        def _score(w):
+            low = (w.get("title") or "").lower()
+            width, height = _window_size(w)
+            area = width * height
+            hit = 2 if ("unreal editor" in low or (proj_low and proj_low in low)) else (1 if low else 0)
+            return (hit, area, len(w.get("title") or ""))
+
+        main_windows[pid] = max(top, key=_score)
+
+    popups = []
+    popups_by_pid = {}
+    for w in raw_wins:
+        pid = w["pid"]
+        main = main_windows.get(pid)
+        is_main = main is not None and main["hwnd"] == w["hwnd"]
+        if w["role"] in ("crash_reporter", "werfault") or "crash reporter" in (w.get("title") or "").lower():
+            kind = "crash_reporter"
+        elif w["class_name"] == "#32770":
+            kind = "win32_dialog"
+        elif is_main:
+            if w["hung"]:
+                kind = "hung_editor"
+            else:
+                continue
+        elif _is_floating_asset_editor(w, main):
+            continue
+        else:
+            kind = "slate_popup"
+        if inspect_children is not None:
+            texts, btns = inspect_children(w, kind)
+        else:
+            texts, btns = [], []
+        item = dict(w, kind=kind, text=texts, buttons=btns)
+        popups.append(item)
+        popups_by_pid.setdefault(pid, []).append(item)
+
+    for pid, main in main_windows.items():
+        if not main["enabled"] and not main["hung"] and not popups_by_pid.get(pid):
+            popups.append(dict(main, kind="modal_blocked", text=[], buttons=[]))
+
+    return {"popups": popups, "main_windows": main_windows}
+
+
 def _win_list_project_windows(procs, project_name=""):
     """Windows only: inspect visible top-level windows & popups for `procs`.
     Returns {"popups": [...], "main_windows": {pid: {...}}}."""
@@ -2080,6 +2241,7 @@ def _win_list_project_windows(procs, project_name=""):
             "owner_hwnd": int(owner) if owner else 0,
             "enabled": bool(u32.IsWindowEnabled(hwnd)),
             "hung": bool(u32.IsHungAppWindow(hwnd)),
+            "style": int(u32.GetWindowLongW(hwnd, -16)) & 0xFFFFFFFF,
             "rect": rect,
         })
         return 1
@@ -2087,45 +2249,7 @@ def _win_list_project_windows(procs, project_name=""):
     cb = enum_cb_t(_cb)
     u32.EnumWindows(cb, 0)
 
-    proj_low = (project_name or "").lower()
-    main_windows = {}
-    by_pid = {}
-    for w in raw_wins:
-        by_pid.setdefault(w["pid"], []).append(w)
-
-    for pid, wins in by_pid.items():
-        pr = proc_by_pid[pid]
-        if pr["role"] != "editor":
-            continue
-        top = [w for w in wins if not w["owner_hwnd"] and w["class_name"] != "#32770"]
-        if not top:
-            continue
-
-        def _score(w):
-            low = w["title"].lower()
-            area = max(0, w["rect"][2] - w["rect"][0]) * max(0, w["rect"][3] - w["rect"][1])
-            hit = 2 if ("unreal editor" in low or (proj_low and proj_low in low)) else (1 if low else 0)
-            return (hit, area, len(w["title"]))
-
-        main_windows[pid] = max(top, key=_score)
-
-    popups = []
-    popups_by_pid = {}
-    for w in raw_wins:
-        pid = w["pid"]
-        main = main_windows.get(pid)
-        is_main = main is not None and main["hwnd"] == w["hwnd"]
-        if w["role"] in ("crash_reporter", "werfault") or "crash reporter" in w["title"].lower():
-            kind = "crash_reporter"
-        elif w["class_name"] == "#32770":
-            kind = "win32_dialog"
-        elif is_main:
-            if w["hung"]:
-                kind = "hung_editor"
-            else:
-                continue
-        else:
-            kind = "slate_popup"
+    def _inspect_children(w, kind):
         texts, btns = _child_info(w["hwnd"])
         if not btns and w["class_name"] != "#32770" and kind in ("slate_popup", "crash_reporter"):
             utexts, ubtns = _win_uia_inspect(w["hwnd"])
@@ -2133,15 +2257,10 @@ def _win_list_project_windows(procs, project_name=""):
                 if t not in texts:
                     texts.append(t)
             btns.extend(ubtns)
-        item = dict(w, kind=kind, text=texts, buttons=btns)
-        popups.append(item)
-        popups_by_pid.setdefault(pid, []).append(item)
+        return texts, btns
 
-    for pid, main in main_windows.items():
-        if not main["enabled"] and not main["hung"] and not popups_by_pid.get(pid):
-            popups.append(dict(main, kind="modal_blocked", text=[], buttons=[]))
-
-    return {"popups": popups, "main_windows": main_windows}
+    return _classify_project_windows(raw_wins, proc_by_pid, project_name=project_name,
+                                     inspect_children=_inspect_children)
 
 
 def _inspect_project_windows(procs, project_name=""):
@@ -2236,6 +2355,7 @@ def _win_hwnd_alive(hwnd):
 
 
 def _win_focus_hwnd(hwnd):
+    """Bring `hwnd` to the foreground and return True only when Windows confirms it is the foreground window."""
     import ctypes
     u32 = ctypes.WinDLL("user32", use_last_error=True)
     u32.IsIconic.argtypes = [ctypes.c_void_p]
@@ -2246,11 +2366,15 @@ def _win_focus_hwnd(hwnd):
     u32.BringWindowToTop.restype = ctypes.c_int
     u32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
     u32.SetForegroundWindow.restype = ctypes.c_int
+    u32.GetForegroundWindow.argtypes = []
+    u32.GetForegroundWindow.restype = ctypes.c_void_p
     if u32.IsIconic(hwnd):
         u32.ShowWindow(hwnd, 9)  # SW_RESTORE
     u32.BringWindowToTop(hwnd)
-    u32.SetForegroundWindow(hwnd)
+    ok = bool(u32.SetForegroundWindow(hwnd))
     time.sleep(0.08)
+    fg = u32.GetForegroundWindow()
+    return bool(ok and fg and int(fg) == int(hwnd))
 
 
 def _win_popup_perform(hwnd, action, value, button_info=None, valid_pids=()):
@@ -2296,7 +2420,8 @@ def _win_popup_perform(hwnd, action, value, button_info=None, valid_pids=()):
         vk = _POPUP_VKEYS.get(str(value or "").lower())
         if not vk:
             return False, "bad_key", False, "unsupported key '%s'" % value
-        _win_focus_hwnd(hwnd)
+        if not _win_focus_hwnd(hwnd):
+            return False, "focus_failed", False, "could not focus popup window %s; refused to send key input" % hwnd
         if not _win_verify_hwnd_in_pids(hwnd, set(valid_pids)):
             return False, "stale_hwnd", False, "popup closed before key was sent"
         u32.keybd_event(vk, 0, 0, 0)
@@ -2311,7 +2436,8 @@ def _win_popup_perform(hwnd, action, value, button_info=None, valid_pids=()):
         w, h = int(rc.right - rc.left), int(rc.bottom - rc.top)
         if x < 0 or y < 0 or x >= w or y >= h:
             return False, "click_at", False, "coordinates (%d,%d) are outside popup size %dx%d" % (x, y, w, h)
-        _win_focus_hwnd(hwnd)
+        if not _win_focus_hwnd(hwnd):
+            return False, "focus_failed", False, "could not focus popup window %s; refused to send click input" % hwnd
         if not _win_verify_hwnd_in_pids(hwnd, set(valid_pids)):
             return False, "stale_hwnd", False, "popup closed before click was sent"
         u32.SetCursorPos(int(rc.left) + x, int(rc.top) + y)
@@ -2351,7 +2477,7 @@ def _terminate_pid(pid, polite_hwnd=None, grace=3.0):
             pass
     if IS_WINDOWS:
         subprocess.call(["taskkill", "/PID", str(pid), "/T", "/F"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
         time.sleep(0.3)
         return (not pid_alive(pid)), "taskkill"
     try:
@@ -2611,25 +2737,36 @@ def _editor_popup_act(ctx, a, p):
 
 
 def _active_job_pids(project):
-    """PIDs of currently running background `uak` jobs tracked in AgentKit/.local/jobs/*.json."""
+    """PIDs of currently running `uak` background jobs (jobs/*.json) and foreground runs (active-runs/*.json)."""
     out = set()
-    jdir = jobs_dir(project)
-    if not os.path.isdir(jdir):
-        return out
-    try:
-        names = os.listdir(jdir)
-    except OSError:
-        return out
-    for name in names:
-        if not name.endswith(".json"):
+    for folder in (jobs_dir(project), os.path.join(project.local_dir, "active-runs")):
+        if not os.path.isdir(folder):
             continue
-        job = load_json_or(os.path.join(jdir, name), None)
-        if not isinstance(job, dict) or job.get("status") != "running":
+        is_fg = os.path.basename(folder) == "active-runs"
+        try:
+            names = os.listdir(folder)
+        except OSError:
             continue
-        for key in ("pid", "runner_pid"):
-            val = job.get(key)
-            if isinstance(val, int) and val > 0 and pid_alive(val):
-                out.add(val)
+        for name in names:
+            if not name.endswith(".json"):
+                continue
+            path = os.path.join(folder, name)
+            rec = load_json_or(path, None)
+            if not isinstance(rec, dict):
+                continue
+            if not is_fg and rec.get("status") != "running":
+                continue
+            any_alive = False
+            for key in ("pid", "runner_pid"):
+                val = rec.get(key)
+                if isinstance(val, int) and val > 0 and pid_alive(val):
+                    out.add(val)
+                    any_alive = True
+            if is_fg and not any_alive:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
     return out
 
 
@@ -2647,12 +2784,13 @@ def _editor_cleanup(ctx, a, p):
             crash_attached_pids.add(int(pr["target_pid"]))
     has_crash_reporter = any(pr["role"] in ("crash_reporter", "werfault") for pr in procs)
 
+    # Check only the project's main Saved/Logs/ (never isolated headless logs) so a headless crash never kills
+    # a live GUI editor that is still starting up.
     fatal = None
     try:
-        fatal = log_fatal_line(p)
+        fatal = log_fatal_line(p, include_headless=False)
     except Exception:  # noqa: BLE001
         fatal = None
-    recent_fatal = bool(fatal and (time.time() - float(fatal[0])) < 1800.0)
 
     crashes_info = []
     try:
@@ -2704,8 +2842,16 @@ def _editor_cleanup(ctx, a, p):
                     reason = "hung_window"
             else:
                 reason = "hung_window"
-        elif main is None and IS_WINDOWS and (has_crash_reporter or recent_fatal):
-            reason = "crashed_no_window"
+        elif main is None and IS_WINDOWS and fatal:
+            # Only treat a windowless editor as crashed when a fatal main-editor log line was written AFTER
+            # this editor process started (never from an older crash or an unattached stale crash reporter).
+            started = pr.get("started")
+            fatal_ts = float(fatal[0])
+            if started is not None:
+                if fatal_ts >= float(started) - 1.0:
+                    reason = "crashed_no_window"
+            elif (time.time() - fatal_ts) < 120.0:
+                reason = "crashed_no_window"
 
         if not reason:
             pid_popups = [{"hwnd": w["hwnd"], "title": w["title"], "kind": w["kind"]}
@@ -2731,10 +2877,12 @@ def _editor_cleanup(ctx, a, p):
         pid = int(pr["pid"])
         if pid in self_pids:
             continue
+        ppid = int(pr.get("ppid") or 0)
+        is_tracked = (pid in active_jobs) or (ppid in active_jobs)
         pid_wins = [w for w in popups if w.get("pid") == pid]
         is_hung_or_crashed = (pid in crash_attached_pids or
                               any(w.get("hung") or w.get("kind") == "win32_dialog" for w in pid_wins))
-        if is_hung_or_crashed or (include_headless and pid not in active_jobs):
+        if is_hung_or_crashed or (include_headless and not is_tracked):
             reason = "crashed_or_hung_headless" if is_hung_or_crashed else "orphan_headless"
             if OUT.dry_run:
                 killed.append({"pid": pid, "name": pr["name"], "role": "headless", "reason": reason, "method": "dry_run"})
@@ -2743,7 +2891,7 @@ def _editor_cleanup(ctx, a, p):
             rec = {"pid": pid, "name": pr["name"], "role": "headless", "reason": reason, "method": meth}
             (killed if ok else failed_kill).append(rec)
         else:
-            kept_headless.append({"pid": pid, "name": pr["name"], "tracked_job": pid in active_jobs})
+            kept_headless.append({"pid": pid, "name": pr["name"], "tracked_job": is_tracked})
 
     pruned_shots = 0 if OUT.dry_run else _prune_old_popup_shots(p)
     reopen_asked = bool(getattr(a, "reopen", False))
@@ -2765,16 +2913,28 @@ def _editor_cleanup(ctx, a, p):
         "pruned_screenshots": pruned_shots,
         "recent_crashes": crashes_info[:3],
         "reopen": reopened,
-        "exit_code": EXIT_OK if not failed_kill else EXIT_FAILED,
+        "exit_code": EXIT_OK if not failed_kill else EXIT_FAIL,
     }
     if reopened:
         if not a.json and killed:
             OUT.info("Cleaned up %d crashed/hung Unreal process(es); reopening editor..." % len(killed))
-        return _editor_launch(ctx, a, p, action="cleanup", close_info={"closed": bool(killed), "method": "cleanup"})
+        return _editor_launch(
+            ctx, a, p, action="cleanup",
+            close_info={"closed": bool(killed), "method": "cleanup"},
+            extra_json={
+                "killed": killed,
+                "failed": failed_kill,
+                "kept_healthy": kept_healthy,
+                "kept_headless": kept_headless,
+                "pruned_screenshots": pruned_shots,
+                "recent_crashes": crashes_info[:3],
+                "reopen": True,
+            },
+        )
 
     if a.json:
         OUT.result(doc)
-        return EXIT_OK if not failed_kill else EXIT_FAILED
+        return EXIT_OK if not failed_kill else EXIT_FAIL
 
     prefix = "Would clean up: " if OUT.dry_run else "Cleaned up: "
     if killed:
@@ -2797,7 +2957,7 @@ def _editor_cleanup(ctx, a, p):
         top = crashes_info[0]
         OUT.info("Latest crash: %s (%s) — %s (run `uak logs --crash` for full report)"
                  % (top["time"], os.path.basename(top["path"]), top["line"][:140]))
-    return EXIT_OK if not failed_kill else EXIT_FAILED
+    return EXIT_OK if not failed_kill else EXIT_FAIL
 
 
 def cmd_editor(ctx, a):
@@ -3726,8 +3886,8 @@ def _log_dirs(p):
     return [os.path.join(p.dir, "Saved", "Logs"), os.path.join(_isolated_userdir(p), "Saved", "Logs")]
 
 
-def _pick_log(p, name):
-    dirs = _log_dirs(p)
+def _pick_log(p, name, include_headless=True):
+    dirs = _log_dirs(p) if include_headless else [os.path.join(p.dir, "Saved", "Logs")]
     if name:
         for logs in dirs:
             for cand in (name, os.path.join(logs, name), os.path.join(logs, name + ".log")):
@@ -3782,7 +3942,8 @@ def _show_crash(p, a):
     found = new_crashes(p)
     shown = shown_crashes(found)
     dirs = crash_dirs(p)
-    mark_crashes_seen(p, found)
+    if found and not OUT.dry_run and not getattr(a, "no_mark", False):
+        mark_crashes_seen(p, found)
     if not shown and not dirs:
         if a.json:
             OUT.result({"crash": None, "count": 0, "new": []})

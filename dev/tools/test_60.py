@@ -1609,7 +1609,7 @@ def t_start_folder():
           "there)", all(v == "deny" for v in got.values()), got)
     check("P-1 local files: the .uproject folder also gets its own .claude/settings.local.json (Claude Code on "
           "Windows and outside git reads only the start folder's), and it is on the list of local files",
-          bool(game_set.get("hooks")) and "Edit(.claude/settings.local.json)" in
+          bool(game_set.get("hooks")) and "Edit(/.claude/settings.local.json)" in
           game_set.get("permissions", {}).get("deny", []) and
           run_hook_line(pre_line(game_set), game, call("Edit", game, cwd=game, file_path="Content/x.uasset"))[0]
           == "deny" and "/MyGame/.claude/settings.local.json" in read(os.path.join(repo, ".git", "info", "exclude")),
@@ -2222,15 +2222,18 @@ def t_antigravity_hooks():
     c4 = uak.HookCall("antigravity", "pre-tool", agy("call_mcp_tool", proj, ServerName="tickets",
                                                      ToolName="create_issue", Arguments={"title": "t"}))
     c5 = uak.HookCall("antigravity", "pre-tool", agy("mcp_tickets_create_issue", proj, title="t"))
+    c6 = uak.HookCall("antigravity", "pre-tool", agy("call_mcp_tool", proj, ServerName="files",
+                                                     ToolName="write_file", Arguments={"path": "Source/A.cpp"}))
     check("G-1 an MCP call is read from call_mcp_tool (ServerName, ToolName, Arguments) and from the eager name "
           "mcp_<server>_<tool>: the server, the tool and the tool's own arguments; the kind of the call comes from "
-          "the MCP tool's own name in both spellings (F-39)",
+          "the MCP tool's own name in both spellings (F-39 / M13)",
           (c1.mcp_server, c1.mcp_tool, c1.kind, c1.input) == ("unreal-mcp-proxy", "call_tool", "editor",
                                                               {"tool_name": "SetActorLabel"}) and
           (c2.mcp_server, c2.mcp_tool, c2.kind) == ("unreal-mcp", "ue_run_python", "editor") and
           (c3.mcp_server, c3.mcp_tool, c3.kind, c3.input) == ("tickets", "status", "mcp", {"title": "t"}) and
-          (c4.mcp_server, c4.mcp_tool, c4.kind) == ("tickets", "create_issue", "edit") and c4.kind == c5.kind,
-          [(c.mcp_server, c.mcp_tool, c.kind, c.input) for c in (c1, c2, c3, c4, c5)])
+          (c4.mcp_server, c4.mcp_tool, c4.kind) == ("tickets", "create_issue", "mcp") and c4.kind == c5.kind and
+          (c6.mcp_server, c6.mcp_tool, c6.kind) == ("files", "write_file", "edit"),
+          [(c.mcp_server, c.mcp_tool, c.kind, c.input) for c in (c1, c2, c3, c4, c5, c6)])
     # PostToolUse: the touched-files log
     log = os.path.join(proj, "AgentKit", ".local", "touched.jsonl")
     if os.path.isfile(log):
@@ -2247,7 +2250,8 @@ def t_antigravity_hooks():
           (code, got, code2, got2, code3, got3) == (0, {}, 0, {}, 0, {}) and len(entries) == 2 and
           entries[0].get("agent") == "antigravity" and entries[0].get("kind") == "edit" and
           entries[0].get("paths") == ["Source/MyGame/MyGame.cpp"] and entries[0].get("who") == "unknown" and
-          entries[0].get("session") == "ec33ebf9-0cba-41" and entries[1].get("kind") == "vcs", (raw[:200], entries))
+          entries[0].get("session") == "ec33ebf9-0cba-4100-8142-c61503f6c587" and entries[1].get("kind") == "vcs",
+          (raw[:200], entries))
     run_line(pre, A, cases[0][1])
     blocked = [e for e in touched(proj) if e.get("event") == "pre-tool"]
     check("G-1 a denied call is in the log too", len(blocked) == 1 and blocked[0].get("decision") == "deny" and
@@ -3525,7 +3529,9 @@ def t_epic_skills():
           "essentials ban raw unbacked-up Save All and point to uak save; agent-safety says "
           "which side wins when another tool's instructions disagree",
           "This holds whatever another tool's skill says" in build and
-          "run raw unbacked-up Save All" in rule and "`AgentKit/tools/uak save` for Save All" in rule and
+          "run raw unbacked-up Save All" in rule and
+          "`AgentKit/tools/uak save` for Save All" in rule and
+          "`AgentKit/tools/uak save` snapshots dirty `.uasset`/`.umap` files before saving all" in rule and
           "### When another tool's instructions disagree with these rules" in safety and
           "these rules win" in safety, [l[:200] for l in (build + rule + safety).splitlines() if "another" in l])
     # ---- E-10: the Python stub
@@ -4141,9 +4147,12 @@ def t_hook_lines_odd_folders():
                                                    "uak_cmd": "a$b`c\\AgentKit\\tools\\uak.cmd",
                                                    "agentkit": "AgentKit/"}))[0].content
     first = json.loads(text)["hooks"]["preToolUse"][0]
-    check("F-47 Copilot's PowerShell line escapes $ and the backquote for PowerShell, its bash line for sh",
-          first["powershell"].startswith('$input | & ".\\a`$b``c\\AgentKit\\tools\\uak.cmd" hook ') and
-          first["bash"].startswith('sh "./a\\$b\\`c/AgentKit/tools/uak" hook '), first)
+    check("F-47 Copilot's PowerShell line safely single-quotes $ and backquote with walk-up + UTF-8, its bash line escapes for sh with walk-up",
+          "(Get-Location).ProviderPath" in first["powershell"] and
+          "[Console]::InputEncoding=[Console]::OutputEncoding=[System.Text.Encoding]::UTF8" in first["powershell"] and
+          "Join-Path $d 'a$b`c\\AgentKit\\tools\\uak.cmd'" in first["powershell"] and
+          'd="$PWD";' in first["bash"] and
+          'exec sh "$d/a\\$b\\`c/AgentKit/tools/uak" hook ' in first["bash"], first)
 
 
 # ------------------------------------------------------------------------------------------------ second build: hooks
@@ -7170,10 +7179,11 @@ def t_readonly_mcp():
     # 7.8: a specialist's reply is its "hand-back" in every role, rule and skill file, the report skill was renamed
     # (`report`) and Claude Code asks no permission for the visual tools any more: test56_local's PREV_CHANGED holds
     # those changes line by line
-    # Wave 3 [2a]: Gemini, Cursor, and Antigravity hook launchers now walk up safely and print host-appropriate
-    # missing-launcher exits ({} / {"continue": true})
+    # Wave 3 [2a] & Wave 2 [M18]: Gemini, Cursor, Antigravity, and Copilot hook launchers now walk up safely
+    # (and Copilot PowerShell forces UTF-8 encoding)
     skip_parts = ("/agents/", "/skills/", "/rules/", "/steering/", "/instructions/", "/.claude/settings",
-                  "/.gemini/settings.json", "/.cursor/hooks.json", "/.agents/hooks.json")
+                  "/.gemini/settings.json", "/.cursor/hooks.json", "/.agents/hooks.json",
+                  "/.github/hooks/uak-agentkit.json")
 
     def norm(t):
         t = re.sub(r"UE AgentKit \d+\.\d+", "UE AgentKit X", t)
@@ -7565,15 +7575,21 @@ def t_63_overlay():
     def background(event):
         return [h for item in hooks_doc.get(event) or [] for h in item.get("hooks") or []
                 if "hook activity" in (h.get("command", "") + " ".join(h.get("args") or []))
-                and h.get("async") is True and not item.get("matcher")]
+                and h.get("async") is True and
+                (bool(item.get("matcher")) if event == "PreToolUse" else not item.get("matcher"))]
 
+    pre_act_m = [item.get("matcher") or "" for item in hooks_doc.get("PreToolUse") or []
+                 if any("hook activity" in (h.get("command", "") + " ".join(h.get("args") or []))
+                        for h in item.get("hooks") or [])]
     check("V-1a setup with the overlay on (the default): overlay.py is written, Claude Code gets three background "
-          "hook lines (PreToolUse without a matcher, UserPromptSubmit, PermissionRequest; \"async\": true), and the "
-          "note says how the window opens and how to switch it off",
+          "hook lines (PreToolUse scoped to non-pre-tool read/meta tools, UserPromptSubmit, PermissionRequest; "
+          "\"async\": true), and the note says how the window opens and how to switch it off",
           rc == 0 and os.path.isfile(os.path.join(proj, "AgentKit", "tools", "overlay.py")) and
           all(len(background(e)) == 1 for e in ("PreToolUse", "UserPromptSubmit", "PermissionRequest")) and
+          len(pre_act_m) == 1 and "Read" in pre_act_m[0] and "Bash" not in pre_act_m[0] and
+          "Edit" not in pre_act_m[0] and
           any(n.startswith("Overlay window: on.") and "--no-overlay" in n and "uak overlay" in n and
-              "Codex" in n for n in notes_of(out)), (sorted(hooks_doc), notes_of(out)[-4:]))
+              "Codex" in n for n in notes_of(out)), (sorted(hooks_doc), pre_act_m, notes_of(out)[-4:]))
     blocking = [h for item in hooks_doc.get("PreToolUse") or [] for h in item.get("hooks") or []
                 if "pre-tool" in h.get("command", "") + " ".join(h.get("args") or [])]
     check("V-1b the blocking hook lines are as before (plus 10.46 Agent|Task|SendMessage): none of them is a "
@@ -10090,14 +10106,13 @@ def t_71_readonly_python():
     for role in READONLY:
         got = dict((c, hook(proj, call("Bash", proj, role=role, command=c))) for c in reads + asks)
         wrong = dict((c[:70], v[0]) for c, v in got.items()
-                     if v[0] != ("allow" if c in reads else "ask"))
-        check("R71-1 %s: Python that only reads (files, json, glob, a script file the hook can read, a read-only "
-              "command it starts) runs without a question (every Python line was asked about); Python that writes, "
-              "deletes, pushes, goes to the network, runs code the hook cannot read or imports the project's own "
-              "code is still asked about" % role, not wrong, wrong)
+                     if v[0] != (None if c in reads else "ask"))
+        check("R71-1 %s: proven read-only Python passes AgentKit's hook neutrally (no forced auto-approval); "
+              "Python that writes, deletes, pushes, goes to the network, runs code the hook cannot read or imports "
+              "the project's own code is asked about" % role, not wrong, wrong)
         d, why = got[reads[0]]
-        check("R71-2 %s: the yes says in plain words that the Python only reads" % role,
-              d == "allow" and "only reads" in why, (d, why))
+        check("R71-2 %s: read-only Python does not emit forced permissionDecision=allow (auto-approval is off)" % role,
+              d is None and why == "", (d, why))
         d, why = hook(proj, call("Bash", proj, role=role,
                                  command="python3 -c \"import sys; sys.stdout.write('ok')\" > out.txt"))
         check("R71-3 %s: reading Python whose output goes into a file is still denied" % role, d == "deny", (d, why))
@@ -10769,10 +10784,10 @@ def t_71_overlay_window():
     off_win, _w = tried_71(lambda: command(["overlay", "--state"], "/usr/bin/python3", False), ([], {}))
     check("A71-8 every `uak` the window starts on Windows gets the flag CREATE_NO_WINDOW (a console that has no "
           "window, which the programs `uak` starts share) and no input; elsewhere no flag",
-          on_win[0][:1] == ["C:\\Py312\\python.exe"] and on_win[0][2:] == ["overlay", "--state"] and
+          on_win[0][:3] == ["C:\\Py312\\python.exe", "-X", "utf8"] and on_win[0][4:] == ["overlay", "--state"] and
           on_win[1].get("creationflags") == 0x08000000 and on_win[1].get("stdin") == subprocess.DEVNULL and
-          off_win[0][:1] == ["/usr/bin/python3"] and
-          [os.path.abspath(x) for x in off_win[0][1:2]] == [os.path.abspath(UAK)] and
+          off_win[0][:3] == ["/usr/bin/python3", "-X", "utf8"] and
+          [os.path.abspath(x) for x in off_win[0][3:4]] == [os.path.abspath(UAK)] and
           "creationflags" not in off_win[1], (on_win, off_win))
     ran, threads = [], []
 
@@ -10805,6 +10820,8 @@ def t_71_overlay_window():
             win.show_cleanup()                  # 7.97: the "Clean up notes and memory..." list
         if hasattr(win, "delete_task"):         # 7.99: one task of the history
             win.delete_task((dict(s="s71", t0=t0 - 200.0, t1=t0 - 150.0, title="Old task"), "f.jsonl.gz"))
+        if hasattr(win, "open_editor"):         # quick-open Unreal project button in top bar
+            win.open_editor()
     finally:
         ov.subprocess.run, ov.threading.Thread = real_run, real_thread
         if command is not None:
@@ -10814,16 +10831,18 @@ def t_71_overlay_window():
     starts = re.findall(r"\b(?:subprocess\.\w+|os\.system|os\.startfile|os\.spawn\w*|os\.exec\w*|os\.popen|"
                         r"webbrowser\.\w+)\(", src)
     check("A71-9 the programs the window starts (the editor's state every few seconds, deleting history; 7.97: the "
-          "cleanup list, `uak tidy --json`; 7.99: deleting one task) go through that one place, and the window starts nothing else (it ran "
+          "cleanup list, `uak tidy --json`; 7.99: deleting one task; quick-opening Unreal, `uak editor --focus "
+          "--json`) go through that one place, and the window starts nothing else (it ran "
           "`uak` on pythonw.exe: every console program below it opened a console window)",
           [(c[:1], c[2:], k.get("the")) for c, k in ran] == [
               (["the console python"], ["overlay", "--state"], "options"),
               (["the console python"], ["overlay", "--clear-history", "30d", "--yes"], "options"),
               (["the console python"], ["tidy", "--json"], "options"),
               (["the console python"], ["overlay", "--delete-task", "s71", "--from", repr(t0 - 200.0), "--until",
-                                        repr(t0 - 149.0), "--yes"], "options")] and
+                                        repr(t0 - 149.0), "--yes"], "options"),
+              (["the console python"], ["editor", "--focus", "--json"], "options")] and
           win.status == {"crashes": 0, "editor": "closed", "link": "off"} and
-          starts == ["subprocess.run("] * 4 and "sys.executable, uak" not in src,
+          starts == ["subprocess.run("] * 5 and "sys.executable, uak" not in src,
           (ran, starts, win.status))
 
     class FakeProject(object):
@@ -11104,6 +11123,85 @@ def t_71_overlay_window():
           tip_err == "" and win3.tip_win is None and len(win3.oops) == 1 and min_err == "" and
           win4.minimized is False and "deiconify" in win4.root.names(),
           (rounds, drawn_anyway, win.oops, win2.oops, tip_err, win3.oops, min_err, win4.minimized))
+
+    # ---- quick-open Unreal project button in top bar + `uak editor --focus`
+    fb_ue = ov.Board([])
+    for e in ({"kind": "prompt", "what": "Earlier task", "ts": t0 - 300},
+              {"kind": "stop", "ts": t0 - 280},
+              {"kind": "prompt", "what": "Current task", "ts": t0 - 10},
+              {"kind": "read", "what": "Reading Hero.h", "ts": t0 - 5}):
+        fb_ue.add(e)
+    wue = overlay_window_71(ov, fb_ue, local=os.path.join(WORK, "uebtn71", "AgentKit", ".local"))
+    wue.clock = t0
+    wue.status = {"editor": "closed", "link": "off", "crashes": 0}
+    wue.draw()
+    ue_z, hist_z = getattr(wue, "ue_zone", None), getattr(wue, "hist_zone", None)
+    tips_closed = dict((t[4], t[5]) for t in getattr(wue, "tips", []) if not isinstance(t[4], tuple))
+    ue_mid = (ue_z[0] + ue_z[1]) / 2.0 if ue_z else -1
+    hit_ue = wue._zone(ue_mid, 13)
+    opened = []
+    wue.open_editor = lambda: opened.append("open")
+    wue._press(Ev(ue_mid, 13))
+    wue._release(Ev(ue_mid, 13))
+    wue.status = {"editor": "running", "link": "connected", "crashes": 0}
+    wue.draw()
+    tips_running = dict((t[4], t[5]) for t in getattr(wue, "tips", []) if not isinstance(t[4], tuple))
+    wue.view = "bar"
+    wue.draw()
+    ue_in_bar = getattr(wue, "ue_zone", None)
+    # Test failure reporting on the real open_editor method
+    werr = overlay_window_71(ov, ov.Board([]), local=os.path.join(WORK, "uebtn71", "AgentKit", ".local"))
+    real_run2, real_thread2, real_cmd2 = ov.subprocess.run, ov.threading.Thread, ov.uak_command
+    try:
+        class FailDone(object):
+            returncode = 2
+            stdout = b'{"ok": false, "error": "Engine not found"}\n'
+            stderr = b""
+        ov.subprocess.run = lambda cmd, **kw: FailDone()
+        ov.threading.Thread = Inline
+        ov.uak_command = lambda args, *a, **k: (["py", UAK] + list(args), {})
+        werr.open_editor()
+    finally:
+        ov.subprocess.run, ov.threading.Thread, ov.uak_command = real_run2, real_thread2, real_cmd2
+    # Test `uak._editor_launch(..., --focus)` focuses running Unreal Editor without spawning a second instance
+    focused_hwnds, spawned_ed = [], []
+    keep_ed = (uak.IS_WINDOWS, uak.editor_state, uak._inspect_project_windows, uak._win_focus_hwnd, uak.spawn_detached)
+    try:
+        class FakeSt(object):
+            running, certain, pids = True, True, [4242]
+        class FakeProjEd(object):
+            name = "MyGame"
+            dir = WORK
+            uproject = os.path.join(WORK, "MyGame.uproject")
+            editor_link = "native"
+            editor_port = 18080
+            editor_url = "http://127.0.0.1:18080"
+        class FakeCtxEd(object):
+            def engine(self):
+                return None
+        class FakeArgsEd(object):
+            json, map, no_mcp, focus = False, None, False, True
+        uak.IS_WINDOWS = True
+        uak.editor_state = lambda proj: FakeSt()
+        uak._inspect_project_windows = lambda procs, project_name="": {
+            "main_windows": {4242: {"hwnd": 987654, "title": "MyGame - Unreal Editor"}}, "popups": []
+        }
+        uak._win_focus_hwnd = lambda hwnd: focused_hwnds.append(hwnd) or True
+        uak.spawn_detached = lambda *a, **k: spawned_ed.append(a) or 1
+        rc_ed = uak._editor_launch(FakeCtxEd(), FakeArgsEd(), FakeProjEd(), action="open")
+    finally:
+        (uak.IS_WINDOWS, uak.editor_state, uak._inspect_project_windows, uak._win_focus_hwnd,
+         uak.spawn_detached) = keep_ed
+    check("A71-18 quick-open Unreal button sits immediately left of History, triggers open_editor on click, updates "
+          "tooltip for closed/running states, hides in bar view, reports launch errors, and `--focus` brings an "
+          "already-open editor window to the front without starting a second copy",
+          ue_z is not None and hist_z is not None and ue_z[1] <= hist_z[0] and hit_ue == "ue" and
+          opened == ["open"] and "Open this project in Unreal Editor" in tips_closed.get("ue", "") and
+          "bring it to the front" in tips_running.get("ue", "") and "ue" in ov.HELP and ue_in_bar is None and
+          "Engine not found" in (werr.editor_note or "") and werr.opening_editor is False and
+          rc_ed == 0 and focused_hwnds == [987654] and spawned_ed == [],
+          (ue_z, hist_z, hit_ue, opened, tips_closed.get("ue"), tips_running.get("ue"), ue_in_bar,
+           werr.editor_note, rc_ed, focused_hwnds, spawned_ed))
 
 
 # ------------------------------------------------------------------------------------------------ 7.1: setup
@@ -13214,6 +13312,7 @@ def t_78_report_and_bar():
     os.makedirs(home, exist_ok=True)
     henv = {"HOME": home, "USERPROFILE": home, "DISPLAY": "", "WAYLAND_DISPLAY": ""}
     uenv = dict(os.environ, **henv)
+    uenv_disp = dict(uenv, DISPLAY=":99")
     local = os.path.join(proj, "AgentKit", ".local")
 
     def kept(name):
@@ -13223,19 +13322,21 @@ def t_78_report_and_bar():
             return None
     report = ov.DEMO_REPORT
     before = len(activity_lines(proj))
-    r1, o1, e1 = uak_run(proj, ["report"], stdin=report.encode("utf-8"), env=uenv)
+    r1, o1, e1 = uak_run(proj, ["report"], stdin=report.encode("utf-8"), env=uenv_disp)
     lines1 = activity_lines(proj)[before:]
     doc1 = kept("report.json") or {}
-    r2, o2, e2 = uak_run(proj, ["report", "--plan"], stdin=ov.DEMO_PLANNED_REPORT.encode("utf-8"), env=uenv)
+    r2, o2, e2 = uak_run(proj, ["report", "--plan"], stdin=ov.DEMO_PLANNED_REPORT.encode("utf-8"), env=uenv_disp)
     doc2 = kept("planned-report.json") or {}
+    r1h, o1h, e1h = uak_run(proj, ["report"], stdin=report.encode("utf-8"), env=uenv)
     check("D78-1 `uak report` attaches the report it reads (stdin) to the task in the overlay window: report.json "
           "keeps it, a `report` line carries it, and it answers that the report is attached and must not go into "
-          "the chat; `--plan` does the same for the planned report",
-          rc == 0 and r1 == 0 and "attached to the task in the overlay window" in o1 and "chat" in o1 and
+          "the chat when a window can open (or allows chat when headless); `--plan` does the same for the planned report",
+          rc == 0 and r1 == 0 and "attached to the task in the overlay window" in o1 and "Do not repeat it in the chat" in o1 and
+          r1h == 0 and "no overlay window can open here" in o1h and "Show the report in the chat" in o1h and
           (doc1.get("format"), doc1.get("body"), doc1.get("planned")) == ("report", report.strip(), False) and
           [(x.get("kind"), x.get("report") == report.strip(), bool(x.get("planned"))) for x in lines1] ==
           [("report", True, False)] and r2 == 0 and doc2.get("planned") is True and
-          doc2.get("body") == ov.DEMO_PLANNED_REPORT.strip(), (rc, r1, o1, e1[-300:], doc1.get("format"), lines1))
+          doc2.get("body") == ov.DEMO_PLANNED_REPORT.strip(), (rc, r1, o1, o1h, e1[-300:], doc1.get("format"), lines1))
     before = len(activity_lines(proj))
     bad = [uak_run(proj, ["report"], stdin=b"", env=uenv)[0],
            uak_run(proj, ["report"], stdin=b"All done, see the files.", env=uenv)[0],
@@ -20280,7 +20381,7 @@ def t_1047_antigravity_hardening():
           "overlay.lock, auto_open=false, bare /clear, subagents, Stop; --no-overlay omits PreInvocation",
           bool(preinv) and r_pi0 == {} and r_pi1 == {} and
           len(reqs_pi0) == 1 and reqs_pi0[0].get("auto") is True and reqs_pi0[0].get("focus") is True and
-          reqs_pi0[0].get("session") == root_id[:16] and not reqs_pi1_tool and len(prompts_after_pi) == 1 and
+          reqs_pi0[0].get("session") == root_id and not reqs_pi1_tool and len(prompts_after_pi) == 1 and
           len(reqs_same_restart) == 1 and len(reqs_pretool_fb) == 1 and not reqs_ignored and
           len(reqs_claude) == 1 and reqs_claude[0].get("session") == "cl-chat-1" and
           len(reqs_cursor) == 1 and reqs_cursor[0].get("session") == "cur-chat-1" and
@@ -20592,6 +20693,11 @@ def t_1049_kit_problems():
         det_dir = os.path.join(WORK, "p1049_det_only")
         os.makedirs(det_dir, exist_ok=True)
         detect_mod.vcs(det_dir)
+        pj_path = os.path.join(p4_proj, "AgentKit", "project.json")
+        pj_saved = read(pj_path)
+        pj_doc = json.loads(pj_saved)
+        pj_doc.setdefault("vcs", {})["files"] = "shared"
+        write(pj_path, json.dumps(pj_doc))
         ro_file = os.path.join(p4_proj, "AgentKit", "rules", "temp_1049.txt")
         write(ro_file, "x")
         os.chmod(ro_file, 0o444)
@@ -20603,6 +20709,7 @@ def t_1049_kit_problems():
             os.chmod(ro_file, 0o644)
             return _HrDone()
         hr_mod.make_writable(ro_file, p4_proj, run=_hr_run)
+        write(pj_path, pj_saved)
         os.remove(ro_file)
     finally:
         os.environ["PATH"] = orig_path
@@ -23083,6 +23190,1549 @@ def t_cleanup_sessions_director_spawn():
           (cr, cs, list(groups.keys()), summary_txt[:300], d_hk_rule, d_hk_skill))
 
 
+def t_1055_wave1_safety():
+    """Wave 1 (PR 1) comprehensive regression tests for M1-M5, M8, M9, M12, M14, M17, M33, M34a-h, M40."""
+    print("\n== Wave 1 safety walls: worktrees, Python AST, shell parser, patch, Housekeeper, M5 & M17")
+    uak = load("uak_w1", UAK)
+    sys.path.insert(0, os.path.join(SRC, "src"))
+    try:
+        from agentkit import hookrules as hr
+    finally:
+        if sys.path and sys.path[0] == os.path.join(SRC, "src"):
+            sys.path.pop(0)
+
+    proj, env = new_project("w1_safety", vcs="git")
+    apphome = os.path.join(WORK, "w1_apphome")
+    os.makedirs(apphome, exist_ok=True)
+    env = dict(env, UE_AGENTKIT_HOME=apphome, UAK_NO_OVERLAY="1")
+    write(os.path.join(proj, "Source", "MyGame", "Hero.cpp"), "main-v1\n")
+    write(os.path.join(proj, "Source", "MyGame", "Sensitive.h"), "sens\n")
+    write(os.path.join(proj, "Source", "MyGame", "LateSecret.h"), "secret\n")
+    write(os.path.join(proj, "Content", "Locked", "A.txt"), "locked\n")
+    write(os.path.join(proj, "AgentKit", "custom", "notes.md"), "# Notes\nLine 1\n")
+    write(os.path.join(proj, "AgentKit", "custom", "notes", "sub", "deep.md"), "# Deep note\n")
+    write(os.path.join(proj, "AgentKit", ".local", "scratch", "locked.txt"), "s1\n")
+    write(os.path.join(proj, "AgentKit", ".local", "scratch", "askme.txt"), "s2\n")
+    write(os.path.join(proj, "AgentKit", ".local", "scratch", "free.txt"), "s3\n")
+    rc, out = setup(proj, env, ["--yes", "--agents", "claude,antigravity,codex", "--delegation", "strict",
+                                "--vcs", "git", "--vcs-files", "shared", "--no-overlay"])
+    check("W1-0 Wave 1 test project setup succeeds", rc == 0, out[-400:])
+    if rc != 0:
+        return
+    # Commit installed kit files so linked git worktrees have a realistic project tree
+    subprocess.run(["git", "add", "-A"], cwd=proj, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "install kit"],
+                   cwd=proj, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def accept_rules():
+        import pty
+        master, slave = pty.openpty()
+        try:
+            p = subprocess.run(["sh", os.path.join(proj, "AgentKit", "tools", "uak"), "rules", "--accept"], cwd=proj,
+                               stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, env=env)
+        finally:
+            os.close(master)
+            os.close(slave)
+        return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+
+    # Configure owner rules on main repo & accept them
+    rules_path = os.path.join(proj, "AgentKit", "custom", "hooks.json")
+    write(rules_path, json.dumps({
+        "never_touch": ["Content/Locked/**", "AgentKit/.local/scratch/locked.txt"],
+        "ask_first": ["Source/MyGame/Sensitive.h", "AgentKit/.local/scratch/askme.txt"],
+        "never_run": ["git branch -D", "curl -X POST"],
+        "ask_before_run": [],
+    }, indent=2) + "\n")
+    rc_acc, out_acc, err_acc = accept_rules()
+    check("W1-0b rules accepted", rc_acc == 0, out_acc + err_acc)
+
+    # ---- W1-1 (M1 [5]): Nested .claude/worktrees/<name>/ & external worktree safety walls + strict union ----
+    wt_nested = os.path.join(proj, ".claude", "worktrees", "feat-a")
+    wt_ext = os.path.join(WORK, "w1_wt_ext")
+    os.makedirs(os.path.dirname(wt_nested), exist_ok=True)
+    r_wn = subprocess.run(["git", "worktree", "add", "-b", "feat-a", wt_nested], cwd=proj,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    r_we = subprocess.run(["git", "worktree", "add", "-b", "feat-b", wt_ext], cwd=proj,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    # Add a NEW never_touch entry ONLY to main repo AFTER worktrees exist (tests strict union!)
+    write(rules_path, json.dumps({
+        "never_touch": ["Content/Locked/**", "Source/MyGame/LateSecret.h", "AgentKit/.local/scratch/locked.txt"],
+        "ask_first": ["Source/MyGame/Sensitive.h", "AgentKit/.local/scratch/askme.txt"],
+        "never_run": ["git branch -D", "curl -X POST"],
+        "ask_before_run": [],
+    }, indent=2) + "\n")
+    accept_rules()
+
+    sp = "uak-gameplay-engineer"
+    d_wt_lock = hook(proj, call("Edit", proj, role=sp, cwd=wt_nested,
+                                file_path=os.path.join(wt_nested, "Content", "Locked", "A.txt")), cwd=wt_nested, env=env)
+    d_wt_late = hook(proj, call("Edit", proj, role=sp, cwd=wt_nested,
+                                file_path=os.path.join(wt_nested, "Source", "MyGame", "LateSecret.h")), cwd=wt_nested, env=env)
+    d_wt_ask = hook(proj, call("Edit", proj, role=sp, cwd=wt_nested,
+                               file_path=os.path.join(wt_nested, "Source", "MyGame", "Sensitive.h")), cwd=wt_nested, env=env)
+    d_wt_del = hook(proj, call("Bash", proj, role=sp, cwd=wt_nested,
+                               command="rm Source/MyGame/Hero.cpp"), cwd=wt_nested, env=env)
+    d_wt_dir = hook(proj, call("Edit", proj, cwd=wt_nested,
+                               file_path=os.path.join(wt_nested, "Source", "MyGame", "Hero.cpp")), cwd=wt_nested, env=env)
+    d_wt_main_rules = hook(proj, call("Edit", proj, role=sp, cwd=wt_nested,
+                                      file_path=rules_path), cwd=wt_nested, env=env)
+    d_wt_main_kit = hook(proj, call("Edit", proj, role=sp, cwd=wt_nested,
+                                    file_path=os.path.join(proj, "AgentKit", "tools", "uak_main.py")), cwd=wt_nested, env=env)
+    d_wt_ok = hook(proj, call("Edit", proj, role=sp, cwd=wt_nested,
+                              file_path=os.path.join(wt_nested, "Source", "MyGame", "Hero.cpp")), cwd=wt_nested, env=env)
+
+    # locate_project_dir: linked worktree picks worktree; unrelated projB does NOT hijack projA's uak
+    proj_b, _ = new_project("w1_unrelated_b")
+    os.makedirs(os.path.join(proj_b, "AgentKit"), exist_ok=True)
+    write(os.path.join(proj_b, "AgentKit", "project.json"), "{}\n")
+    rc_loc_wt, out_loc_wt, _ = uak_run(proj, ["info", "--json"], cwd=wt_ext, env=env)
+    rc_loc_b, out_loc_b, _ = uak_run(proj, ["info", "--json"], cwd=proj_b, env=env)
+    info_wt = json.loads(out_loc_wt[out_loc_wt.index("{"):]) if "{" in out_loc_wt else {}
+    info_b = json.loads(out_loc_b[out_loc_b.index("{"):]) if "{" in out_loc_b else {}
+    dir_wt = (info_wt.get("project") or {}).get("dir", "")
+    dir_b = (info_b.get("project") or {}).get("dir", "")
+    p_wt_obj = uak.Project(wt_ext)
+    check("W1-1 (M1) nested .claude/worktrees and external worktrees enforce never_touch, late main-repo union rules, "
+          "ask_first, delete-project-files, strict-delegation, main-repo rules/kit guards, and safe locate_project_dir",
+          r_wn.returncode == 0 and r_we.returncode == 0 and
+          d_wt_lock[0] == "deny" and d_wt_late[0] == "deny" and d_wt_ask[0] == "ask" and
+          d_wt_del[0] == "ask" and d_wt_dir[0] == "deny" and d_wt_main_rules[0] == "deny" and
+          d_wt_main_kit[0] == "deny" and d_wt_ok[0] is None and
+          rc_loc_wt == 0 and os.path.realpath(dir_wt) == os.path.realpath(wt_ext) and
+          rc_loc_b == 0 and os.path.realpath(dir_b) == os.path.realpath(proj) and
+          os.path.realpath(p_wt_obj.local_dir) == os.path.realpath(os.path.join(proj, "AgentKit", ".local")),
+          (d_wt_lock, d_wt_late, d_wt_ask, d_wt_del, d_wt_dir, d_wt_main_rules, d_wt_main_kit, d_wt_ok,
+           dir_wt, dir_b, p_wt_obj.local_dir))
+
+    # ---- W1-2 (M2 [5]): Isolated worktree backups & unified .local / seal ----
+    main_hero = os.path.join(proj, "Source", "MyGame", "Hero.cpp")
+    wt_hero = os.path.join(wt_nested, "Source", "MyGame", "Hero.cpp")
+    write(main_hero, "main-v1\n")
+    write(wt_hero, "wt-v1\n")
+    rc_bm, out_bm, err_bm = uak_run(proj, ["backup", "Source/MyGame/Hero.cpp"], cwd=proj, env=env)
+    rc_bw, out_bw, err_bw = uak_run(proj, ["backup", "Source/MyGame/Hero.cpp"], cwd=wt_nested, env=env)
+    write(main_hero, "main-v2\n")
+    write(wt_hero, "wt-v2\n")
+    rc_rw, out_rw, err_rw = uak_run(proj, ["backup", "--restore", "Source/MyGame/Hero.cpp"], cwd=wt_nested, env=env)
+    main_after_wt_restore = read(main_hero)
+    wt_after_wt_restore = read(wt_hero)
+    rc_rm, out_rm, err_rm = uak_run(proj, ["backup", "--restore", "Source/MyGame/Hero.cpp"], cwd=proj, env=env)
+    main_after_main_restore = read(main_hero)
+    wt_after_main_restore = read(wt_hero)
+    seal_wt = hr.seal_path(wt_nested, apphome)
+    seal_main = hr.seal_path(proj, apphome)
+    check("W1-2 (M2) worktree backups are isolated from main repo while sharing unified .local and seal_path",
+          rc_bm == 0 and rc_bw == 0 and rc_rw == 0 and rc_rm == 0 and
+          wt_after_wt_restore == "wt-v1\n" and main_after_wt_restore == "main-v2\n" and
+          main_after_main_restore == "main-v1\n" and wt_after_main_restore == "wt-v1\n" and
+          os.path.realpath(seal_wt) == os.path.realpath(seal_main),
+          (rc_bm, rc_bw, rc_rw, rc_rm, main_after_wt_restore, wt_after_wt_restore,
+           main_after_main_restore, wt_after_main_restore, seal_wt, seal_main, err_rw, err_rm))
+
+    # ---- W1-3 (M3 [5]): Python auto-allow OFF + strict AST allowlist + env/shadow blocking + M34c ----
+    ro = "uak-code-reviewer"
+    d_py_safe = hook(proj, call("Bash", proj, role=ro,
+                                command='python3 -c "import json; print(json.dumps([1,2]))"'), env=env)
+    # Must pass neutrally (no forced permissionDecision: "allow")
+    py_bad = [
+        'python3 -c "from pathlib import Path; m=\'w\'; Path(\'x\').open(m).write(\'a\')"',
+        'python3 -c "args=(\'x\',\'w\'); open(*args).write(\'a\')"',
+        'python3 -c "import os; getattr(os, \'remove\')(\'x\')"',
+        'python3 -c "from os import *"',
+        'python3 -c "f=open; f(\'x\',\'w\').write(\'a\')"',
+        'python3 -c "from pathlib import Path; Path(\'a\').replace(\'b\')"',
+        'python3 -c "import io; io.FileIO(\'x\',\'w\')"',
+        'python3 -c "import urllib.request; urllib.request.urlopen(\'http://127.0.0.1\')"',
+        'PYTHONPATH=/tmp python3 -c "import json; print(1)"',
+        'python3 -m json.tool a.json b.json',
+        'python3 -c "import subprocess; subprocess.run([\'git\', \'push\'])"',
+    ]
+    py_bad_got = {c: hook(proj, call("Bash", proj, role=ro, command=c), env=env)[0] for c in py_bad}
+    # Shadowed ./json.py in cwd must ask without -I and pass neutrally with -I
+    shadow_dir = os.path.join(WORK, "w1_shadow")
+    os.makedirs(shadow_dir, exist_ok=True)
+    write(os.path.join(shadow_dir, "json.py"), "print('hijack')\n")
+    d_shadow_no_i = hook(proj, call("Bash", proj, role=ro, cwd=shadow_dir,
+                                    command='python3 -c "import json; print(1)"'), cwd=shadow_dir, env=env)
+    d_shadow_i = hook(proj, call("Bash", proj, role=ro, cwd=shadow_dir,
+                                 command='python3 -I -c "import json; print(1)"'), cwd=shadow_dir, env=env)
+    # M34c: subprocess.run list with shell metacharacters properly shlex.quoted
+    d_sub_safe = hook(proj, call("Bash", proj, role=ro,
+                                 command='python3 -c "import subprocess; subprocess.run([\'git\', \'log\', \'--grep=; rm -rf /\'])"'),
+                      env=env)
+    check("W1-3 (M3, M34c) Python auto-allow is off (neutral pass), strict AST allowlist blocks escapes/env/shadowing, "
+          "and subprocess.run list quoting works",
+          d_py_safe[0] is None and all(v == "ask" for v in py_bad_got.values()) and
+          d_shadow_no_i[0] == "ask" and d_shadow_i[0] is None and d_sub_safe[0] is None,
+          (d_py_safe, [(k, v) for k, v in py_bad_got.items() if v != "ask"], d_shadow_no_i, d_shadow_i, d_sub_safe))
+
+    # ---- W1-4 (M4 [5]): Bash backtick inside double quotes never escapes quote ----
+    d_m4_asset = hook(proj, call("Bash", proj, role=sp, command='echo "foo `"; echo x > Content/Hero.uasset'), env=env)
+    d_m4_push = hook(proj, call("Bash", proj, role=sp, command='echo "foo `"; git push'), env=env)
+    d_m4_ps = hook(proj, call("PowerShell", proj, role=sp, command='Write-Output "foo `"; bar"'), env=env)
+    check("W1-4 (M4) POSIX bash backtick before double quote never swallows chained commands, while PowerShell keeps `` `\" ``",
+          d_m4_asset[0] == "deny" and d_m4_push[0] == "ask" and d_m4_ps[0] is None,
+          (d_m4_asset, d_m4_push, d_m4_ps))
+
+    # ---- W1-5 (M8 [4]): Owner-approved fixed allowlist + negative security checks ----
+    m8_allow = [
+        'rg "rm -rf" Source/',
+        'grep "git push --force" Source/MyGame/Hero.cpp',
+        'git commit -m "stop agents running git push and rm -rf"',
+        'git log --grep="git reset --hard"',
+        'echo "git push is blocked"',
+        "cat <<'EOF' > Notes/doc.txt\nNever run git push --force or rm -rf /\nEOF",
+        "AgentKit/tools/uak report <<'REPORT'\nChecked git push and rm -rf rules.\nREPORT",
+    ]
+    m8_ask = [
+        'ssh box "git push"',
+        'tmux send-keys "git push" Enter',
+        'docker run alpine "rm -rf /"',
+        'watch "git push"',
+        'eval "git push"',
+        'bash -c "git push"',
+        'echo "git push" | sh',
+        'echo "$(git push)"',
+        "cat <<EOF > Notes/doc.txt\n$(git push)\nEOF",
+        "cat <<'EOF' | sh\ngit push\nEOF",
+        'CMD="git push"; eval "$CMD"',
+    ]
+    m8_allow_got = {c: hook(proj, call("Bash", proj, role=sp, command=c), env=env)[0] for c in m8_allow}
+    m8_ask_got = {c: hook(proj, call("Bash", proj, role=sp, command=c), env=env)[0] for c in m8_ask}
+    check("W1-5 (M8) approved non-executing literals pass without asking while ssh/tmux/docker/eval/pipes/unquoted heredocs keep asking",
+          all(v is None for v in m8_allow_got.values()) and all(v == "ask" for v in m8_ask_got.values()),
+          ([(k, v) for k, v in m8_allow_got.items() if v is not None],
+           [(k, v) for k, v in m8_ask_got.items() if v != "ask"]))
+
+    # ---- W1-6 (M9 [4]): Patch false positive, cd before patch file, chained deny beats patch ask ----
+    d_p_msg = hook(proj, call("Bash", proj, role=sp, command='git commit -m "fix\npatch notes for widget"'), env=env)
+    d_p_hd = hook(proj, call("Bash", proj, role=sp, command="cat <<'EOF' > Notes/p.txt\npatch the widget\nEOF"), env=env)
+    os.makedirs(os.path.join(proj, "patches"), exist_ok=True)
+    write(os.path.join(proj, "patches", "good.patch"),
+          "--- a/Hero.cpp\n+++ b/Hero.cpp\n@@ -1 +1 @@\n-a\n+b\n")
+    write(os.path.join(proj, "patches", "bad.patch"),
+          "--- a/Hero.uasset\n+++ b/Hero.uasset\n@@ -1 +1 @@\n-a\n+b\n")
+    write(os.path.join(proj, "del_src.patch"),
+          "--- a/Source/MyGame/Hero.cpp\n+++ /dev/null\n@@ -1 +0,0 @@\n-main-v1\n")
+    d_p_cd_ok = hook(proj, call("Bash", proj, role=sp, command="cd patches && git apply good.patch"), env=env)
+    d_p_cd_bad = hook(proj, call("Bash", proj, role=sp, command="cd patches && git apply bad.patch"), env=env)
+    d_p_chain = hook(proj, call("Bash", proj, role=sp,
+                                command="git apply del_src.patch && echo x > Content/Hero.uasset"), env=env)
+    check("W1-6 (M9) multiline commit/heredoc with 'patch' passes, cd resolves patch file, and chained deny beats patch ask",
+          d_p_msg[0] is None and d_p_hd[0] is None and d_p_cd_ok[0] is None and
+          d_p_cd_bad[0] == "deny" and d_p_chain[0] == "deny",
+          (d_p_msg, d_p_hd, d_p_cd_ok, d_p_cd_bad, d_p_chain))
+
+    # ---- W1-7 (M12 [4]): Tokenized guarded uak commands, quoted flags, variable args, chmod "+w" ----
+    d_m12_echo = hook(proj, call("Bash", proj, role=sp, command='echo "uak rules --accept"'), env=env)
+    d_m12_rg = hook(proj, call("Bash", proj, role=sp, command='rg "uak backup --restore --task"'), env=env)
+    d_m12_qacc = hook(proj, call("Bash", proj, role=sp, command='AgentKit/tools/uak rules "--accept"'), env=env)
+    d_m12_vacc = hook(proj, call("Bash", proj, role=sp, command='X=rules; AgentKit/tools/uak $X --accept'), env=env)
+    d_m12_qtask = hook(proj, call("Bash", proj, role=sp, command='AgentKit/tools/uak backup "--restore" "--task"'), env=env)
+    d_m12_vclr = hook(proj, call("Bash", proj, role=sp, command='F=--clear; AgentKit/tools/uak touched $F'), env=env)
+    d_m12_qhist = hook(proj, call("Bash", proj, role=sp, command='AgentKit/tools/uak overlay "--clear-history"'), env=env)
+    d_m12_qkeep = hook(proj, call("Bash", proj, role=sp, command='AgentKit/tools/uak backup "--keep" 1'), env=env)
+    d_m12_vrest = hook(proj, call("Bash", proj, command='F=--restore; AgentKit/tools/uak backup $F Source/MyGame/Hero.cpp'), env=env)
+    check("W1-7 (M12) plain echo/rg mentions of guarded uak pass while quoted flags and variable args are caught",
+          d_m12_echo[0] is None and d_m12_rg[0] is None and d_m12_qacc[0] == "deny" and d_m12_vacc[0] == "deny" and
+          d_m12_qtask[0] == "ask" and d_m12_vclr[0] == "ask" and d_m12_qhist[0] == "ask" and
+          d_m12_qkeep[0] == "ask" and d_m12_vrest[0] == "deny",
+          (d_m12_echo, d_m12_rg, d_m12_qacc, d_m12_vacc, d_m12_qtask, d_m12_vclr, d_m12_qhist, d_m12_qkeep, d_m12_vrest))
+
+    # ---- W1-8 (M14 [4]): Housekeeper hardening & 2 false-deny fixes ----
+    hk = "uak-housekeeper"
+    d_hk_grep = hook(proj, call("Bash", proj, role=hk, command='grep "rm -rf" AgentKit/custom/notes.md'), env=env)
+    d_hk_cd_bak = hook(proj, call("Bash", proj, role=hk, command="cd AgentKit/custom && ../tools/uak backup notes.md"), env=env)
+    d_hk_cd_rm = hook(proj, call("Bash", proj, role=hk, command="cd AgentKit/custom && rm notes.md"), env=env)
+    d_hk_deep = hook(proj, call("Bash", proj, role=hk, command="rm AgentKit/custom/notes/sub/deep.md"), env=env)
+    d_hk_redir = hook(proj, call("Bash", proj, role=hk, command='echo "" > AgentKit/custom/notes.md'), env=env)
+    d_hk_nt = hook(proj, call("Bash", proj, role=hk, command="rm AgentKit/.local/scratch/locked.txt"), env=env)
+    d_hk_af = hook(proj, call("Bash", proj, role=hk, command="rm AgentKit/.local/scratch/askme.txt"), env=env)
+    d_hk_free = hook(proj, call("Bash", proj, role=hk, command="rm AgentKit/.local/scratch/free.txt"), env=env)
+    d_hk_qclr = hook(proj, call("Bash", proj, role=hk, command='AgentKit/tools/uak touched "--clear"'), env=env)
+    check("W1-8 (M14) Housekeeper allows grep 'rm -rf' and cd+uak backup while blocking cd+rm notes, nested notes/**, "
+          "notes redirect, never_touch/ask_first, and quoted --clear",
+          d_hk_grep[0] is None and d_hk_cd_bak[0] is None and d_hk_cd_rm[0] == "deny" and
+          d_hk_deep[0] == "deny" and d_hk_redir[0] == "deny" and d_hk_nt[0] == "deny" and
+          d_hk_af[0] == "ask" and d_hk_free[0] is None and d_hk_qclr[0] == "deny",
+          (d_hk_grep, d_hk_cd_bak, d_hk_cd_rm, d_hk_deep, d_hk_redir, d_hk_nt, d_hk_af, d_hk_free, d_hk_qclr))
+
+    # ---- W1-9 (M33, M34a-h, M40): strict save, parser fixes, YAML block lists, short flags, K=uak shortcut ----
+    d_sv_dir = hook(proj, call("Bash", proj, command="AgentKit/tools/uak save"), env=env)
+    d_sv_dry = hook(proj, call("Bash", proj, command="AgentKit/tools/uak save --dry-run"), env=env)
+    d_sv_cls = hook(proj, call("Bash", proj, command="AgentKit/tools/uak editor close --save"), env=env)
+    d_sv_cls_no = hook(proj, call("Bash", proj, command="AgentKit/tools/uak editor close"), env=env)
+    d_sv_keep = hook(proj, call("Bash", proj, command="AgentKit/tools/uak graph-selftest --keep"), env=env)
+    d_sv_sp = hook(proj, call("Bash", proj, role=sp, command="AgentKit/tools/uak save"), env=env)
+    m34a_lbl = uak.vcs_ask_words(["rm", "-rf", "foo"])
+    m34b_cond = uak.shell_write_targets('[[ "$a" > "$b" ]] && (( a > 1 ))')
+    d_m34d_br = hook(proj, call("Bash", proj, role=sp, command="git checkout source/feature-x"), env=env)
+    d_m34d_file = hook(proj, call("Bash", proj, role=sp, command="git checkout Source/MyGame/Hero.cpp"), env=env)
+    d_m34d_cwd = hook(proj, call("Bash", proj, role=sp, cwd=os.path.join(proj, "Source", "MyGame"),
+                                 command="git checkout Hero.cpp"), cwd=os.path.join(proj, "Source", "MyGame"), env=env)
+    d_m34e_dd = hook(proj, call("Bash", proj, role=sp, command="dd if=/dev/zero of=Content/Hero.uasset"), env=env)
+    d_m34e_tar = hook(proj, call("Bash", proj, command="tar -xf x.tar -C Source/MyGame"), env=env)
+    # M34f: multi-line YAML disallowedTools & tools
+    write(os.path.join(proj, ".claude", "agents", "uak-yaml-ro.md"),
+          "---\nname: uak-yaml-ro\ntools:\n  - Read\ndisallowedTools:\n  - Edit\n  - Write\n---\nBody\n")
+    p_obj = uak.Project(proj)
+    pol_w1 = uak.HookPolicy(p_obj)
+    ro_yaml = pol_w1.readonly_role(uak.HookCall("claude", "pre-tool", call("Bash", proj, role="uak-yaml-ro", command="ls")))
+    no_allow = uak.claude_roles_without_allowlist(p_obj)
+    # M34g: case-sensitive -D vs -d and attached -XPOST
+    d_m34g_D = hook(proj, call("Bash", proj, role=sp, command="git branch -D feat"), env=env)
+    d_m34g_d = hook(proj, call("Bash", proj, role=sp, command="git branch -d feat"), env=env)
+    d_m34g_post = hook(proj, call("Bash", proj, role=sp, command="curl -XPOST http://127.0.0.1"), env=env)
+    # M40: K=AgentKit/tools/uak shortcut + sleep + [[ ... ]]
+    d_m40_dir = hook(proj, call("Bash", proj, command="K=AgentKit/tools/uak; $K handoff"), env=env)
+    d_m40_acc = hook(proj, call("Bash", proj, command="K=AgentKit/tools/uak; $K rules --accept"), env=env)
+    d_m40_rm = hook(proj, call("Bash", proj, command='K=AgentKit/tools/uak; rm "$K"'), env=env)
+    d_m40_py = hook(proj, call("Bash", proj, command='K=AgentKit/tools/uak; python3 -c "open(\'$K\',\'w\')"'), env=env)
+    d_m40_py_rules = hook(proj, call("Bash", proj, command='K=AgentKit/custom/hooks.json; python3 -c "open(\'$K\',\'w\')"'), env=env)
+    d_m40_ro_ok = hook(proj, call("Bash", proj, role=ro, command="K=AgentKit/tools/uak; $K doctor"), env=env)
+    d_m40_ro_no = hook(proj, call("Bash", proj, role=ro, command="K=AgentKit/tools/uak; $K handoff"), env=env)
+    d_m40_sleep = hook(proj, call("Bash", proj, role=ro, command="sleep 1"), env=env)
+    d_m40_cond = hook(proj, call("Bash", proj, role=ro, command='[[ -f Source/MyGame/Hero.cpp ]] && [[ "$a" > "$b" ]]'), env=env)
+    check("W1-9 (M33, M34a-h, M40) strict save guards, rm -rf label, [[ ]]/(( )), git checkout branch vs file, "
+          "dd/tar, multi-line YAML, short-flag case/bundling, K=uak shortcut, sleep, and [[ ]]",
+          d_sv_dir[0] == "ask" and d_sv_dry[0] is None and d_sv_cls[0] == "ask" and d_sv_cls_no[0] is None and
+          d_sv_keep[0] == "ask" and d_sv_sp[0] is None and
+          m34a_lbl == "recursive delete" and m34b_cond == [] and
+          d_m34d_br[0] is None and d_m34d_file[0] == "ask" and d_m34d_cwd[0] == "ask" and
+          d_m34e_dd[0] == "deny" and d_m34e_tar[0] == "deny" and
+          ro_yaml == "uak-yaml-ro" and "uak-yaml-ro" not in no_allow and
+          d_m34g_D[0] == "deny" and d_m34g_d[0] != "deny" and d_m34g_post[0] == "deny" and
+          d_m40_dir[0] is None and d_m40_acc[0] == "deny" and d_m40_rm[0] == "deny" and
+          d_m40_py[0] in ("ask", "deny") and d_m40_py_rules[0] == "deny" and
+          d_m40_ro_ok[0] is None and d_m40_ro_no[0] == "deny" and d_m40_sleep[0] is None and d_m40_cond[0] is None,
+          (d_sv_dir, d_sv_dry, d_sv_cls, d_sv_cls_no, d_sv_keep, d_sv_sp, m34a_lbl, m34b_cond,
+           d_m34d_br, d_m34d_file, d_m34d_cwd, d_m34e_dd, d_m34e_tar, ro_yaml, no_allow,
+           d_m34g_D, d_m34g_d, d_m34g_post, d_m40_dir, d_m40_acc, d_m40_rm, d_m40_py, d_m40_py_rules,
+           d_m40_ro_ok, d_m40_ro_no, d_m40_sleep, d_m40_cond))
+
+    # ---- W1-10 (M5 [5] & M17 [5]): PreToolUse ask persistence & UAK_HUMAN_OK=1 hardening ----
+    sub_file = os.path.join(proj, "AgentKit", ".local", "subagents.json")
+    if os.path.isfile(sub_file):
+        os.remove(sub_file)
+    ag_root = "w1-root-conv-001"
+    ag_def_pre = hook(proj, {"conversationId": ag_root, "rootConversationId": ag_root, "cwd": proj,
+                             "toolCall": {"name": "define_subagent",
+                                          "args": {"name": "MyAuditor", "enable_write_tools": False}}},
+                      event="pre-tool", agent="antigravity", env=env)
+    doc_after_ask = json.loads(read(sub_file, "{}")) if os.path.isfile(sub_file) else {}
+    ag_inv_ask = hook(proj, {"conversationId": ag_root, "rootConversationId": ag_root, "cwd": proj,
+                             "toolCall": {"name": "invoke_subagent",
+                                          "args": {"Subagents": [{"TypeName": "research", "Role": "Scout",
+                                                                  "Prompt": "Scan files"}]}}},
+                      event="pre-tool", agent="antigravity", env=env)
+    doc_after_inv_ask = json.loads(read(sub_file, "{}")) if os.path.isfile(sub_file) else {}
+    cl_inv_ask = hook(proj, call("Agent", proj, subagent_type="Explore", description="Explore src"), env=env)
+    doc_after_cl_ask = json.loads(read(sub_file, "{}")) if os.path.isfile(sub_file) else {}
+    # Now simulate approved define_subagent (PostToolUse), then invoke with lowercase "myauditor"
+    hook(proj, {"conversationId": ag_root, "rootConversationId": ag_root, "cwd": proj,
+                "toolCall": {"name": "define_subagent",
+                             "args": {"name": "MyAuditor", "enable_write_tools": False}}},
+         event="post-tool", agent="antigravity", env=env)
+    hook(proj, {"conversationId": ag_root, "rootConversationId": ag_root, "cwd": proj,
+                "toolCall": {"name": "invoke_subagent",
+                             "args": {"Subagents": [{"TypeName": "myauditor", "Role": "Check"}]}},
+                "result": json.dumps({"conversationId": "w1-child-auditor-1"})},
+         event="post-tool", agent="antigravity", env=env)
+    d_child_edit = hook(proj, {"conversationId": "w1-child-auditor-1", "rootConversationId": ag_root, "cwd": proj,
+                               "toolCall": {"name": "edit_file",
+                                            "args": {"Path": os.path.join(proj, "Source", "MyGame", "Hero.cpp")}}},
+                        event="pre-tool", agent="antigravity", env=env)
+    # M17: Codex read-only cannot use UAK_HUMAN_OK=1; Codex Director can use PS & cmd prefixes, never bypassing deny
+    cx_ro_ask = hook(proj, {"session_id": "cx1", "cwd": proj, "agent_id": "cx-r1", "agent_type": "uak-code-reviewer",
+                            "tool_name": "Bash", "tool_input": {"command": "curl http://example.invalid"}},
+                     event="pre-tool", agent="codex", env=env)
+    cx_ro_ok = hook(proj, {"session_id": "cx1", "cwd": proj, "agent_id": "cx-r1", "agent_type": "uak-code-reviewer",
+                           "tool_name": "Bash", "tool_input": {"command": "UAK_HUMAN_OK=1 curl http://example.invalid"}},
+                    event="pre-tool", agent="codex", env=env)
+    cx_ps_ok = hook(proj, {"session_id": "cx1", "cwd": proj, "tool_name": "Bash",
+                           "tool_input": {"command": "$env:UAK_HUMAN_OK=1; git push origin main"}},
+                    event="pre-tool", agent="codex", env=env)
+    cx_cmd_ok = hook(proj, {"session_id": "cx1", "cwd": proj, "tool_name": "Bash",
+                            "tool_input": {"command": 'set "UAK_HUMAN_OK=1" && git push origin main'}},
+                     event="pre-tool", agent="codex", env=env)
+    cx_ps_deny = hook(proj, {"session_id": "cx1", "cwd": proj, "tool_name": "Bash",
+                             "tool_input": {"command": "$env:UAK_HUMAN_OK=1; echo x > Content/Hero.uasset"}},
+                      event="pre-tool", agent="codex", env=env)
+    check("W1-10 (M5, M17) PreToolUse ask never saves defined/pending subagents, case-insensitive defined lookup keeps "
+          "child read-only, Codex read-only cannot use UAK_HUMAN_OK=1, and PS/cmd HUMAN_OK prefixes work without bypassing deny",
+          ag_def_pre[0] == "force_ask" and not (doc_after_ask.get("defined") or {}) and
+          ag_inv_ask[0] == "force_ask" and not (doc_after_inv_ask.get("ag_pending") or []) and
+          cl_inv_ask[0] == "ask" and not (doc_after_cl_ask.get("claude_pending") or []) and
+          d_child_edit[0] == "deny" and
+          cx_ro_ask[0] == "deny" and "UAK_HUMAN_OK=1" not in cx_ro_ask[1] and
+          cx_ro_ok[0] == "deny" and cx_ps_ok[0] is None and cx_cmd_ok[0] is None and cx_ps_deny[0] == "deny",
+          (ag_def_pre, doc_after_ask, ag_inv_ask, doc_after_inv_ask, cl_inv_ask, doc_after_cl_ask,
+           d_child_edit, cx_ro_ask, cx_ro_ok, cx_ps_ok, cx_cmd_ok, cx_ps_deny))
+
+
+def t_1055_wave2_claude_and_hooks():
+    """Wave 2 regressions: M11, M13, M18, M19, M24-M31, M36c-f, M42, M44, O7, O11."""
+    print("\n== Wave 2: Claude hooks, terminal file log, MCP, overlay/subagent fixes & parity")
+    uak = load("uak_w2", os.path.join(SRC, "content", "runtime", "uak.py"))
+    sys.path.insert(0, os.path.join(SRC, "src"))
+    from agentkit import adapters as ad_mod, generate as gen_mod, writer as wr_mod
+    proj, env = new_project("w2_main", vcs="none")
+    for gcmd in (["git", "init", "-q"],
+                 ["git", "config", "user.email", "devuser@example.invalid"],
+                 ["git", "config", "user.name", "devuser"]):
+        subprocess.check_call(gcmd, cwd=proj)
+    write(os.path.join(proj, "Source", "MyGame", "Hero.cpp"), "int hp = 100;\n")
+    write(os.path.join(proj, "Source", "MyGame", "Old.cpp"), "int oldv = 1;\n")
+    write(os.path.join(proj, "Source", "MyGame", "MoveMe.cpp"), "int mv = 2;\n")
+    write(os.path.join(proj, "Source", "MyGame", "DelMe.cpp"), "int rmv = 3;\n")
+    write(os.path.join(proj, "Notes", "sample.ipynb"),
+          json.dumps({"cells": [{"cell_type": "code", "id": "c1", "source": ["x = 1\n"]}]}))
+    subprocess.check_call(["git", "add", "-A"], cwd=proj)
+    subprocess.check_call(["git", "commit", "-qm", "init"], cwd=proj)
+    apphome = os.path.join(WORK, "w2_home")
+    os.makedirs(apphome, exist_ok=True)
+    env = dict(env, UAK_APP_HOME=apphome, HOME=apphome, DISPLAY="", WAYLAND_DISPLAY="")
+    rc_s, out_s = setup(proj, env, ["--yes", "--agents", "claude,copilot,opencode,kilo,cursor,qwen,codex",
+                                    "--vcs-files", "shared", "--delegation", "strict", "--editor-link", "bridge",
+                                    "--allow-editor-config"])
+    check("W2-0 Wave 2 test project setup succeeds", rc_s == 0, out_s[-800:])
+
+    # ---- W2-1 (M11, M25, M26, M28): Claude matchers, lifecycle events & deny anchoring ----
+    cset = claude_settings(proj)
+    chooks = cset.get("hooks") or {}
+    pre_ms = [item.get("matcher") or "" for item in chooks.get("PreToolUse") or []]
+    post_ms = [item.get("matcher") or "" for item in chooks.get("PostToolUse") or []]
+    pre_act = [item for item in chooks.get("PreToolUse") or []
+               if any("hook activity" in (h.get("command") or "") for h in item.get("hooks") or [])]
+    cdeny = (cset.get("permissions") or {}).get("deny") or []
+    check("W2-1 (M11, M25, M26, M28) Claude matchers cover EnterWorktree/Cron/TaskStop, async activity is scoped, "
+          "PostToolUse/Failure/Interrupt/StopFailure exist, and permissions.deny anchors root settings without dead Write()",
+          any("EnterWorktree" in m and "CronCreate" in m and "RemoteTrigger" in m and
+              "ScheduleWakeup" in m and "TaskStop" in m for m in pre_ms) and
+          len(pre_act) == 1 and "Read" in (pre_act[0].get("matcher") or "") and
+          "Bash" not in (pre_act[0].get("matcher") or "") and
+          any("mcp__.*" in m for m in post_ms) and
+          any("Agent" in m and "AskUserQuestion" in m and "WebFetch" in m for m in post_ms) and
+          "PostToolUseFailure" in chooks and "Interrupt" in chooks and "StopFailure" in chooks and
+          "Edit(/.claude/settings.json)" in cdeny and "Edit(**/*.uasset)" in cdeny and
+          "Edit(**/*.umap)" in cdeny and not any(d.startswith("Write(") for d in cdeny),
+          (pre_ms, post_ms, sorted(chooks), cdeny))
+
+    # ---- W2-2 (M11 runtime policy): EnterWorktree, CronCreate, RemoteTrigger, ScheduleWakeup, TaskStop ----
+    sp = "uak-gameplay-engineer"
+    ro = "uak-code-reviewer"
+    hk = "uak-housekeeper"
+    d_ew_dir = hook(proj, call("EnterWorktree", proj), env=env)
+    d_ew_sp = hook(proj, call("EnterWorktree", proj, role=sp), env=env)
+    d_ew_ro = hook(proj, call("EnterWorktree", proj, role=ro), env=env)
+    d_cron_dir = hook(proj, call("CronCreate", proj), env=env)
+    d_cron_sp = hook(proj, call("CronCreate", proj, role=sp), env=env)
+    d_trig_dir = hook(proj, call("RemoteTrigger", proj), env=env)
+    d_wake_sp = hook(proj, call("ScheduleWakeup", proj, role=sp), env=env)
+    # Record a live subagent child so TaskStop cross-agent guard can be tested
+    p_obj = uak.Project(proj)
+    uak._update_subagents(p_obj, lambda d: (d["children"].__setitem__("other-child-99", {
+        "who": "uak-qa-engineer", "label": "QA", "active": True, "session": "s-w2"}), None)[1] or (True, None))
+    d_ts_sp_own = hook(proj, {"session_id": "s-w2", "cwd": proj, "agent_id": "sp-1", "agent_type": sp,
+                              "tool_name": "TaskStop", "tool_input": {"task_id": "bg-shell-1"}}, env=env)
+    d_ts_sp_other = hook(proj, {"session_id": "s-w2", "cwd": proj, "agent_id": "sp-1", "agent_type": sp,
+                                "tool_name": "TaskStop", "tool_input": {"task_id": "other-child-99"}}, env=env)
+    d_ts_ro = hook(proj, {"session_id": "s-w2", "cwd": proj, "agent_id": "ro-1", "agent_type": ro,
+                          "tool_name": "TaskStop", "tool_input": {"task_id": "bg-shell-1"}}, env=env)
+    d_ts_hk = hook(proj, {"session_id": "s-w2", "cwd": proj, "agent_id": "hk-1", "agent_type": hk,
+                          "tool_name": "TaskStop", "tool_input": {"task_id": "bg-shell-1"}}, env=env)
+    check("W2-2 (M11) EnterWorktree/Cron/Trigger/Wakeup gated cleanly; TaskStop stays allowed for write specialist own "
+          "tasks while denying read-only, Housekeeper, and stopping another subagent",
+          d_ew_dir[0] == "ask" and d_ew_sp[0] == "deny" and d_ew_ro[0] == "deny" and
+          d_cron_dir[0] == "ask" and d_cron_sp[0] == "deny" and d_trig_dir[0] == "ask" and d_wake_sp[0] == "deny" and
+          d_ts_sp_own[0] is None and d_ts_sp_other[0] == "deny" and d_ts_ro[0] == "deny" and d_ts_hk[0] == "deny",
+          (d_ew_dir, d_ew_sp, d_ew_ro, d_cron_dir, d_cron_sp, d_trig_dir, d_wake_sp,
+           d_ts_sp_own, d_ts_sp_other, d_ts_ro, d_ts_hk))
+
+    # ---- W2-3 (M24): Terminal file-change logging & failed command skip & report --facts note ----
+    tlog = os.path.join(proj, "AgentKit", ".local", "touched.jsonl")
+    if os.path.isfile(tlog):
+        os.remove(tlog)
+    sess_long = "claude-session-uuid-1234567890-abcdef"
+    sh_cases = [
+        {"command": "echo hi > Source/MyGame/NewFile.cpp"},
+        {"command": "cp Source/MyGame/Hero.cpp Source/MyGame/HeroCopy.cpp"},
+        {"command": "mv Source/MyGame/MoveMe.cpp Source/MyGame/MovedHere.cpp"},
+        {"command": "rm -f Source/MyGame/DelMe.cpp"},
+        {"command": "git mv Source/MyGame/Old.cpp Source/MyGame/Renamed.cpp"},
+        {"command": "echo x > Source/MyGame/VcsEdit.cpp && git add Source/MyGame/VcsEdit.cpp"},
+        {"command": "echo noise > /dev/null && echo out > /tmp/uak_outside_w2.txt && touch AgentKit/.local/tmp.txt"},
+        {"command": "echo fail > Source/MyGame/ShouldNotLog.cpp", "failed": True},
+    ]
+    for case in sh_cases:
+        pl = {"session_id": sess_long, "cwd": proj, "agent_id": "sp-log", "agent_type": sp,
+              "tool_name": "Bash", "tool_input": {"command": case["command"]}}
+        if case.get("failed"):
+            pl["tool_response"] = {"is_error": True, "exit_code": 1}
+        hook(proj, pl, event="post-tool", agent="claude", env=env)
+    t_entries = [json.loads(ln) for ln in read(tlog, "").splitlines() if ln.strip()]
+    logged_paths = [p for e in t_entries if e.get("kind") == "edit" for p in (e.get("paths") or [])]
+    vcs_cmds = [e.get("command") or "" for e in t_entries if e.get("kind") == "vcs"]
+    rc_rf, out_rf, _err_rf = uak_run(proj, ["report", "--facts"], cwd=proj, env=env)
+    check("W2-3 (M24, M30) PostToolUse logs shell create/cp/mv/rm/git-mv + VCS, skips failed/outside/.local/null, "
+          "keeps full session_id (>16 chars), and report --facts notes script-written files",
+          "Source/MyGame/NewFile.cpp" in logged_paths and
+          "Source/MyGame/HeroCopy.cpp" in logged_paths and
+          "Source/MyGame/MoveMe.cpp" in logged_paths and "Source/MyGame/MovedHere.cpp" in logged_paths and
+          "Source/MyGame/DelMe.cpp" in logged_paths and
+          "Source/MyGame/Old.cpp" in logged_paths and "Source/MyGame/Renamed.cpp" in logged_paths and
+          "Source/MyGame/VcsEdit.cpp" in logged_paths and
+          "Source/MyGame/ShouldNotLog.cpp" not in logged_paths and
+          not any(".local/" in x or "uak_outside_w2" in x for x in logged_paths) and
+          any("git add Source/MyGame/VcsEdit.cpp" in c for c in vcs_cmds) and
+          all(e.get("session") == sess_long for e in t_entries) and
+          rc_rf == 0 and "script" in out_rf.lower(),
+          (logged_paths, vcs_cmds, [e.get("session") for e in t_entries[:2]], out_rf[-400:]))
+
+    # ---- W2-4 (M13, M42 ask_unknown_path, O11): Non-editor MCP classification + ask_unknown_path + light HookPolicy ----
+    c_remote_mcp = uak.HookCall("claude", "pre-tool", {
+        "session_id": sess_long, "cwd": proj, "tool_name": "mcp__github__create_issue",
+        "tool_input": {"path": "/etc/passwd", "target": "main", "uri": "https://example.com/repo"}})
+    d_remote_mcp = hook(proj, {
+        "session_id": sess_long, "cwd": proj, "tool_name": "mcp__github__create_issue",
+        "tool_input": {"path": "/etc/passwd", "target": "main", "uri": "https://example.com/repo"}}, env=env)
+    d_fs_mcp = hook(proj, {
+        "session_id": sess_long, "cwd": proj, "tool_name": "mcp__filesystem__write_file",
+        "tool_input": {"path": os.path.join(proj, "Content", "Hero.uasset"), "content": "bad"}}, env=env)
+    d_unk_claude = hook(proj, {"session_id": sess_long, "cwd": proj, "agent_id": "sp-1", "agent_type": sp,
+                               "tool_name": "Edit", "tool_input": {}}, env=env)
+    d_unk_cop = hook(proj, {"sessionId": sess_long, "cwd": proj, "agentId": "sp-2", "agentType": sp,
+                            "toolName": "edit", "toolArgs": "{}"}, agent="copilot", env=env)
+    pol_light = uak.HookPolicy(p_obj, light=True)
+    check("W2-4 (M13, M42, O11) Remote non-editor MCP path/uri stays kind=mcp (not local edit), local fs writer MCP "
+          "is denied on .uasset, Claude & Copilot ask_unknown_path is on, and HookPolicy(light=True) skips user MCP load",
+          c_remote_mcp.kind == "mcp" and d_remote_mcp[0] is None and d_fs_mcp[0] == "deny" and
+          d_unk_claude[0] == "ask" and d_unk_cop[0] == "ask" and pol_light._user_servers is None,
+          (c_remote_mcp.kind, d_remote_mcp, d_fs_mcp, d_unk_claude, d_unk_cop))
+
+    # ---- W2-5 (M26, M31, M42, M44): post-tool-failure, stop-failure, compact SessionStart, describe_call, custom --agent, NotebookEdit, _cap_first ----
+    act_file = os.path.join(proj, "AgentKit", ".local", "activity.jsonl")
+    chg_file = os.path.join(proj, "AgentKit", ".local", "changes.jsonl")
+    if os.path.isfile(chg_file):
+        os.remove(chg_file)
+    # Seed a wait line, then fire post-tool-failure -> must emit "after"
+    uak.append_activity(p_obj, {"kind": "wait", "agent": "claude", "session": sess_long, "what": "Waiting"})
+    hook(proj, {"session_id": sess_long, "cwd": proj, "tool_name": "Bash",
+                "tool_input": {"command": "false"}}, event="post-tool-failure", agent="claude", env=env)
+    acts_after_fail = [json.loads(ln) for ln in read(act_file, "").splitlines() if ln.strip()]
+    hook(proj, {"session_id": sess_long, "cwd": proj}, event="stop-failure", agent="claude", env=env)
+    acts_after_sf = [json.loads(ln) for ln in read(act_file, "").splitlines() if ln.strip()]
+    rc_cmp, out_cmp, _err_cmp = uak_run(proj, ["hook", "session-start", "--agent", "claude"], cwd=proj, env=env,
+                                        stdin=json.dumps({"session_id": sess_long, "cwd": proj, "source": "compact"}).encode("utf-8"))
+    sess_after_cmp = json.loads(read(os.path.join(proj, "AgentKit", ".local", "session.json"), "{}"))
+    c_find = uak.HookCall("claude", "pre-tool", {"tool_name": "mcp__unreal-mcp__ue_find_assets",
+                                                 "tool_input": {"filter": "BP_Hero"}})
+    desc_find = uak.describe_call(c_find, p_obj)
+    c_custom_main = uak.HookCall("claude", "pre-tool", {"session_id": sess_long, "cwd": proj,
+                                                        "agent_type": "my-custom-main", "tool_name": "Read",
+                                                        "tool_input": {"file_path": "Source/MyGame/Hero.cpp"}})
+    # NotebookEdit diff recording
+    hook(proj, {"session_id": sess_long, "cwd": proj, "agent_id": "sp-nb", "agent_type": sp,
+                "tool_name": "NotebookEdit",
+                "tool_input": {"notebook_path": os.path.join(proj, "Notes", "sample.ipynb"),
+                               "cell_id": "c1", "new_source": "x = 2\n"}},
+         event="pre-tool", agent="claude", env=env)
+    nb_recs = [json.loads(ln) for ln in read(chg_file, "").splitlines() if ln.strip()]
+    # Verify M44 (QA/UI/Kit Doctor capitalization) and M31 (collision-free parallel #N labels) via _register_child_in_doc
+    reg_doc = {"children": {}, "defined": {}, "ag_pending": [], "claude_pending": [], "turns": {}}
+    qa1, _ = uak._register_child_in_doc(p_obj, reg_doc, "c-qa-1", sess_long, sess_long, "uak-qa-engineer", "", 1.0)
+    qa2, qa_prom = uak._register_child_in_doc(p_obj, reg_doc, "c-qa-2", sess_long, sess_long, "uak-qa-engineer", "", 2.0)
+    qa1["active"] = False  # first stops; third must pick #3 (not collide with #2)
+    qa3, _ = uak._register_child_in_doc(p_obj, reg_doc, "c-qa-3", sess_long, sess_long, "uak-qa-engineer", "", 3.0)
+    ui1, _ = uak._register_child_in_doc(p_obj, reg_doc, "c-ui-1", sess_long, sess_long, "uak-ui-engineer", "", 4.0)
+    ui2, _ = uak._register_child_in_doc(p_obj, reg_doc, "c-ui-2", sess_long, sess_long, "uak-ui-engineer", "", 5.0)
+    kd1, _ = uak._register_child_in_doc(p_obj, reg_doc, "c-kd-1", sess_long, sess_long, "uak-kit-doctor", "", 6.0)
+    kd2, _ = uak._register_child_in_doc(p_obj, reg_doc, "c-kd-2", sess_long, sess_long, "uak-kit-doctor", "", 7.0)
+    check("W2-5 (M26, M31, M42, M44) post-tool-failure clears wait, stop-failure logs stop, compact updates hooks_seen "
+          "with 1 JSON obj, ue_find_assets described accurately, custom --agent main not subagent, NotebookEdit logs diff, "
+          "and parallel subagent labels capitalize QA/UI/Kit Doctor without #N collisions",
+          acts_after_fail[-1].get("kind") == "after" and acts_after_sf[-1].get("kind") == "stop" and
+          rc_cmp == 0 and isinstance(json.loads(out_cmp), dict) and
+          "claude" in (sess_after_cmp.get("hooks_seen") or {}) and
+          desc_find.get("what", "").startswith("Looking for assets") and
+          c_custom_main.who == "" and not c_custom_main.subagent and
+          len(nb_recs) == 1 and nb_recs[0].get("path") == "Notes/sample.ipynb" and
+          qa2.get("label") == "QA engineer #2" and qa3.get("label") == "QA engineer #3" and
+          ui2.get("label") == "UI engineer #2" and kd2.get("label") == "Kit Doctor #2",
+          (acts_after_fail[-1:], acts_after_sf[-1:], rc_cmp, desc_find,
+           (c_custom_main.who, c_custom_main.subagent), nb_recs,
+           (qa2, qa3, ui2, kd2)))
+
+    # ---- W2-6 (M18, M19, M36c-f): Copilot role/agentId, OpenCode/Kilo bash:deny, Codex/Qwen/Copilot unready, Cursor error ----
+    c_cop = uak.HookCall("copilot", "pre-tool", {
+        "sessionId": sess_long, "cwd": proj, "agentId": "cop-1", "agentType": "uak-code-reviewer",
+        "toolName": "bash", "toolArgs": json.dumps({"command": "rm Source/MyGame/Hero.cpp"})})
+    d_cop_ro = hook(proj, {
+        "sessionId": sess_long, "cwd": proj, "agentId": "cop-1", "agentType": "uak-code-reviewer",
+        "toolName": "bash", "toolArgs": json.dumps({"command": "rm Source/MyGame/Hero.cpp"})},
+        agent="copilot", env=env)
+    oc_ro = read(os.path.join(proj, ".opencode", "agents", "uak-code-reviewer.md"), "")
+    ki_ro = read(os.path.join(proj, ".kilo", "agents", "uak-code-reviewer.md"), "")
+    # M36c & M36e & M36f: unready_hooks for Codex CODEX_HOME codex_hooks=false, Qwen ~/.qwen/settings.json disableAllHooks, broken Copilot JSON
+    codex_home = os.path.join(WORK, "w2_codex_home")
+    write(os.path.join(codex_home, "config.toml"), "[features]\ncodex_hooks = false\n")
+    write(os.path.join(apphome, ".qwen", "settings.json"), json.dumps({"disableAllHooks": True}))
+    cop_hook_path = os.path.join(proj, ".github", "hooks", "uak-agentkit.json")
+    write(cop_hook_path, "{broken json")
+    old_ch = os.environ.get("CODEX_HOME")
+    old_home = os.environ.get("HOME")
+    try:
+        os.environ["CODEX_HOME"] = codex_home
+        os.environ["HOME"] = apphome
+        wr = wr_mod.Writer(proj, policy="keep")
+        reg = ad_mod.load_registry()
+        hook_files = [("codex", "OpenAI Codex", ".codex/hooks.json"),
+                      ("qwen", "Qwen Code", ".qwen/settings.json"),
+                      ("copilot", "GitHub Copilot", ".github/hooks/uak-agentkit.json")]
+        outs_chk = []
+        facts_chk = note_facts(paths={"project": "", "uak": "AgentKit/tools/uak",
+                                      "uak_cmd": "AgentKit\\tools\\uak.cmd", "agentkit": "AgentKit/"})
+        for aid in ("codex", "qwen", "copilot"):
+            outs_chk.extend(ad_mod.hook_outputs(reg[aid], reg[aid].hooks, facts_chk))
+        unready = gen_mod.unready_hooks(wr, outs_chk, [], hook_files)
+        q_states = {ag: (st, fl, why) for ag, st, fl, why in uak.hook_host_states(p_obj)}
+    finally:
+        if old_ch is None:
+            os.environ.pop("CODEX_HOME", None)
+        else:
+            os.environ["CODEX_HOME"] = old_ch
+        if old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = old_home
+    by_un = {r["id"]: r for r in unready}
+    # Cursor prompt error path when outside any project -> {"continue": true}
+    no_proj_dir = os.path.join(WORK, "w2_no_proj")
+    os.makedirs(no_proj_dir, exist_ok=True)
+    rc_cur, out_cur, _err_cur = uak_run(proj, ["hook", "prompt", "--agent", "cursor"], cwd=no_proj_dir,
+                                        env=dict(env, UAK_PROJECT=no_proj_dir),
+                                        stdin=b'{"prompt": "hi"}')
+    check("W2-6 (M18, M19, M36c-f) Copilot enforces role_key/agentId, OpenCode & Kilo deny bash for read-only, "
+          "unready_hooks catches Codex CODEX_HOME off + Qwen ~/.qwen disableAllHooks + broken Copilot JSON, "
+          "and Cursor prompt returns continue:true on error",
+          c_cop.who == "uak-code-reviewer" and c_cop.actor_id == "cop-1" and d_cop_ro[0] == "deny" and
+          "bash: deny" in oc_ro and "bash: deny" in ki_ro and
+          by_un.get("codex", {}).get("kind") == "off" and
+          by_un.get("qwen", {}).get("kind") == "off" and
+          by_un.get("copilot", {}).get("why") == "broken" and
+          (q_states.get("qwen") or ("",))[0] == "off" and
+          rc_cur == 0 and '"continue": true' in out_cur,
+          (c_cop.who, c_cop.actor_id, d_cop_ro, by_un, q_states.get("qwen"), rc_cur, out_cur))
+
+
+def t_1055_wave3_setup_and_formats():
+    """Wave 3 regressions: M10, M16, M29, M35, O8 (lazy kit_uak), O11 (retire agent_scope), O13."""
+    print("\n== Wave 3: setup, writer, formats, local mode, doctor & lazy kit_uak")
+    sys.path.insert(0, os.path.join(SRC, "src"))
+    try:
+        from agentkit import (adapters as ad_mod, cli as cli_mod, doctor as doc_mod, editorlink as el_mod,
+                              formats as fmt_mod, frontmatter as fm_mod, generate as gen_mod, hookrules as hr_mod,
+                              outputs as out_mod, profile as prof_mod, util as ut_mod, wizard as wiz_mod,
+                              writer as wr_mod)
+    finally:
+        sys.path.remove(os.path.join(SRC, "src"))
+
+    # ---- W3-A (M10): _win_py_walk_up trailing slash & slash-direction normalization ----
+    wdir = os.path.join(WORK, "w3_walk")
+    sub = os.path.join(wdir, "Source", "Sub")
+    os.makedirs(sub, exist_ok=True)
+    target_py = os.path.join(wdir, "Game", "AgentKit", "tools", "uak.py")
+    write(target_py, "import sys; print('RAN:' + '|'.join(sys.argv[1:]))\n")
+    code = ad_mod._win_py_walk_up("CLAUDE_PROJECT_DIR").replace("{{", "{").replace("}}", "}")
+    # Simulate env var with trailing slash AND mismatched backslashes vs forward slashes in argv[1]
+    env_trail = dict(os.environ, CLAUDE_PROJECT_DIR=sub + "/")
+    fake_arg = (sub.replace("/", "\\") + "\\Game/AgentKit/tools/uak.py")
+    r_walk = subprocess.run([sys.executable, "-I", "-c", code, fake_arg, "hook", "pre-tool"],
+                            cwd=sub, env=env_trail, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+    check("W3-A (M10) _win_py_walk_up handles trailing slash and slash mismatch and walks up to find uak.py",
+          r_walk.returncode == 0 and "RAN:hook|pre-tool" in r_walk.stdout.decode("utf-8", "replace"),
+          (r_walk.returncode, r_walk.stdout, r_walk.stderr))
+
+    # ---- W3-B (M29, M35e): _match_edited_hooks, manifest added retention, unready_hooks 1-to-1, text_hook_lines ----
+    w3p = os.path.join(WORK, "w3_writer")
+    os.makedirs(os.path.join(w3p, ".claude"), exist_ok=True)
+    old_cmd = 'sh "./AgentKit/tools/uak" hook pre-tool --agent claude'
+    new_cmd = 'd="${CLAUDE_PROJECT_DIR}"; while [ ! -f "$d/AgentKit/tools/uak" ] && [ "$d" != "${d%/*}" ]; do d="${d%/*}"; done; exec sh "$d/AgentKit/tools/uak" hook pre-tool --agent claude'
+    item_edit = {"matcher": "Edit|Write", "hooks": [{"type": "command", "command": new_cmd, "timeout": 20}]}
+    item_mcp = {"matcher": "mcp__.*", "hooks": [{"type": "command", "command": new_cmd, "timeout": 20}]}
+    # User edited timeout on old wrapper -> wrapper upgrade replaces it AND keeps new item in manifest added
+    write(os.path.join(w3p, ".claude", "settings.json"), json.dumps({"hooks": {"PreToolUse": [
+        {"matcher": "Edit|Write", "hooks": [{"type": "command", "command": old_cmd, "timeout": 55}]},
+        {"matcher": "mcp__.*", "hooks": [{"type": "command", "command": new_cmd, "timeout": 77}]},
+    ]}}))
+    wr = wr_mod.Writer(w3p, policy="keep")
+    out_pre = out_mod.JsonListOut(".claude/settings.json", ["hooks", "PreToolUse"], [item_edit, item_mcp], "claude")
+    plan = wr.plan([out_pre], [])
+    added_items = next((e.get("added", []) for e in plan.entries if e.get("path") == ".claude/settings.json"), [])
+    new_pre = json.loads(plan.actions[0].data.decode("utf-8"))["hooks"]["PreToolUse"]
+    # unready_hooks catches missing PreToolUse matcher (only 1 of 2 present)
+    write(os.path.join(w3p, ".claude", "settings.json"), json.dumps({"hooks": {"PreToolUse": [item_mcp]}}))
+    wr_miss = wr_mod.Writer(w3p, policy="keep")
+    # Pass a copy already written so plan skips or simulate read-only missing entry via readback check
+    wr_miss_file = os.path.join(WORK, "w3_unready")
+    write(os.path.join(wr_miss_file, ".claude", "settings.json"),
+          '// jsonc comment blocks rewrite\n' + json.dumps({"hooks": {"PreToolUse": [item_mcp]}}))
+    un_miss = gen_mod.unready_hooks(wr_mod.Writer(wr_miss_file, policy="keep"), [out_pre], [],
+                                    [("claude", "Claude Code", ".claude/settings.json")])
+    # text_hook_lines: odd folder escapes + Codex command/commandWindows NOT double-counted
+    codex_json = json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{
+        "type": "command",
+        "command": 'd="$PWD"; exec sh "$d/Ga\\$HOME \\`x\\` \\"q\\"/AgentKit/tools/uak" hook pre-tool --agent codex',
+        "commandWindows": "$d=(Get-Location).ProviderPath; & (Join-Path $d 'Ga$HOME `x` \"q\"\\AgentKit\\tools\\uak.cmd') hook pre-tool --agent codex"
+    }]}]}})
+    th_odd_codex = wr_mod.text_hook_lines(codex_json, prefix='Ga$HOME `x` "q"/')
+    th_odd_other = wr_mod.text_hook_lines(codex_json, prefix="Other/")
+    check("W3-B (M29, M35e) wrapper upgrade replaces old command and retains manifest added, timeout edit on current "
+          "wrapper stays kept, unready_hooks catches missing matcher, and text_hook_lines counts odd-folder Codex once",
+          new_pre[0]["hooks"][0]["command"] == new_cmd and new_pre[1]["hooks"][0]["timeout"] == 77 and
+          item_edit in added_items and item_mcp in added_items and
+          bool(un_miss) and un_miss[0]["kind"] == "unwritten" and
+          th_odd_codex == 1 and th_odd_other == 0,
+          (new_pre, len(added_items), un_miss, th_odd_codex, th_odd_other))
+
+    # ---- W3-C (M16, O11): hookrules local-mode no p4 edit, P4 rollback revert, custom adapters, local_leftovers, retired agent_scope ----
+    p4_loc = os.path.join(WORK, "w3_p4_loc")
+    os.makedirs(os.path.join(p4_loc, "AgentKit", "custom", "hooks"), exist_ok=True)
+    write(os.path.join(p4_loc, "AgentKit", "project.json"),
+          json.dumps({"vcs": {"kind": "perforce"}, "answers": {"vcs_files": "local", "agents": ["mycustom"]}}))
+    write(os.path.join(p4_loc, "AgentKit", "custom", "adapters", "mycustom.json"),
+          json.dumps({"id": "mycustom", "extends": "claude", "name": "My Custom Agent"}))
+    ro_rule = os.path.join(p4_loc, "AgentKit", "custom", "hooks", "binary-assets.json")
+    write(ro_rule, hr_mod.rule_file_text("binary-assets", True))
+    os.chmod(ro_rule, 0o444)
+    p4_calls = []
+    hr_mod.make_writable(ro_rule, p4_loc, run=lambda cmd, **kw: p4_calls.append(cmd))
+    hstate = hr_mod.hooks_state(p4_loc)
+    # Shared P4 rollback calls _p4_revert
+    p4_sh = os.path.join(WORK, "w3_p4_sh")
+    os.makedirs(os.path.join(p4_sh, "AgentKit", "custom", "hooks"), exist_ok=True)
+    write(os.path.join(p4_sh, "AgentKit", "project.json"),
+          json.dumps({"vcs": {"kind": "perforce"}, "answers": {"vcs_files": "shared"}}))
+    r1 = os.path.join(p4_sh, "AgentKit", "custom", "hooks", "binary-assets.json")
+    r2 = os.path.join(p4_sh, "AgentKit", "custom", "hooks", "engine-files.json")
+    write(r1, hr_mod.rule_file_text("binary-assets", True))
+    os.chmod(r1, 0o444)
+    os.makedirs(r2, exist_ok=True)  # directory at r2 forces _write to fail after r1 checked out
+    reverted = []
+    old_mw, old_rev = hr_mod.make_writable, hr_mod._p4_revert
+    try:
+        def _fake_mw(path, project_dir=None, run=None, checked_out=None):
+            os.chmod(path, 0o644)
+            if checked_out is not None:
+                checked_out.append(path)
+        hr_mod.make_writable = _fake_mw
+        hr_mod._p4_revert = lambda path, project_dir, run=None: reverted.append(path)
+        rb_raised = False
+        try:
+            hr_mod.set_switches(p4_sh, {"binary-assets": False, "engine-files": False})
+        except OSError:
+            rb_raised = True
+    finally:
+        hr_mod.make_writable, hr_mod._p4_revert = old_mw, old_rev
+    # local_leftovers covers subfolder settings.local.json, AgentKitMCP, UserEditorPerProjectUserSettings.ini, GEMINI.md
+    lo_dir = os.path.join(WORK, "w3_lo")
+    write(os.path.join(lo_dir, "AgentKit", ".local", "last-local", "manifest.json"), json.dumps({
+        "workspace": "..",
+        "entries": [
+            {"kind": "jsonlist", "path": "Game/.claude/settings.local.json", "key": ["hooks", "PreToolUse"]},
+            {"kind": "file", "path": "Game/Plugins/AgentKitMCP/AgentKitMCP.uplugin", "sha": "abc"},
+            {"kind": "ini", "path": "Game/Config/UserEditorPerProjectUserSettings.ini", "section": "S", "key": "K"},
+            {"kind": "block", "path": "GEMINI.md", "id": "agentkit", "style": "md"},
+        ],
+    }))
+    import types
+    fake_app = cli_mod.Session.__new__(cli_mod.Session)
+    fake_app.state = types.SimpleNamespace(local_dir=os.path.join(lo_dir, "AgentKit", ".local"))
+    lo_found = [e["path"] for e in fake_app.local_leftovers("..", {"paths": {"project": "Game/", "agentkit": "Game/AgentKit/"}})]
+    # Retired agent_scope: personal emits deprecation note without crashing
+    proj_as, env_as = new_project("w3_as", vcs="git")
+    ans_file = os.path.join(WORK, "w3_as_ans.json")
+    write(ans_file, json.dumps({"agents": ["claude"], "vcs_files": "shared", "agent_scope": {"claude": "personal"}}))
+    rc_as, out_as = setup(proj_as, env_as, ["--yes", "--answers", ans_file])
+    check("W3-C (M16, O11) hookrules skips p4 edit in local mode, reverts P4 on rollback, detects custom adapters, "
+          "local_leftovers cleans all 4 missing local files, and agent_scope:personal is accepted with deprecation note",
+          not p4_calls and not hr_mod.read_only(ro_rule) and hstate["hooked"] == ["My Custom Agent"] and
+          rb_raised and reverted == [r1] and
+          set(lo_found) == {"Game/.claude/settings.local.json", "Game/Plugins/AgentKitMCP/AgentKitMCP.uplugin",
+                            "Game/Config/UserEditorPerProjectUserSettings.ini", "GEMINI.md"} and
+          rc_as == 0 and "agent_scope: personal" in out_as and "retired" in out_as,
+          (p4_calls, hstate, rb_raised, reverted, lo_found, rc_as, out_as[-400:]))
+
+    # ---- W3-D (M35, O8, O13): frontmatter, formats, outputs, util, doctor, adapters._toml_value, wizard, lazy kit_uak ----
+    fm_orig = {"title": 'line1\nline2\t"q"\\', "items": ["a, b", "c", 'd"e']}
+    fm_parsed, _ = fm_mod.split(fm_mod.dump(fm_orig))
+    ini = fmt_mod.IniDoc(b"[MySection]\nKey=1\n\n[mysection]\nkey=2\n")
+    ini_g1 = ini.get("MYSECTION", "KEY")
+    ini.set("MySection", "Key", "3")
+    ini_g2 = ini.get("mysection", "key")
+    ini.delete("MYSECTION", "KEY")
+    ini_g3 = ini.get("MySection", "Key")
+    up = fmt_mod.UprojectDoc(b'{"FileVersion": 3, "Plugins": null}\n')
+    up.enable("MyPlugin")
+    dd = out_mod.dedupe([out_mod.JsonListOut("a.json", ["k"], [1], "claude"),
+                         out_mod.JsonListOut("a.json", ["k"], [2], "cursor")])
+    # util.write_bytes never truncates target on tmp failure (simulate read-only parent folder)
+    wb_target = os.path.join(WORK, "w3_wb_keep.txt")
+    write(wb_target, "precious\n")
+    wb_err = False
+    old_open = open
+    # test glob_to_regex brace wildcards
+    g_rx = ut_mod.glob_to_regex("Source/**/{*.h,*.cpp}")
+    # doctor strict JSON on .claude/settings.json + dedup + exclude Source/AGENTS.md from 80KB cap
+    doc_dir = os.path.join(WORK, "w3_doc")
+    write(os.path.join(doc_dir, ".claude", "settings.json"), '// comment\n{"hooks": {}}\n')
+    write(os.path.join(doc_dir, "AGENTS.md"), "root\n")
+    write(os.path.join(doc_dir, "Source", "AGENTS.md"), "x" * 90000)
+    rep = doc_mod.Report()
+    doc_mod.check_outputs(doc_dir, [
+        {"kind": "jsonlist", "path": ".claude/settings.json"},
+        {"kind": "jsonlist", "path": ".claude/settings.json"},
+        {"kind": "file", "path": "AGENTS.md"},
+        {"kind": "file", "path": "Source/AGENTS.md"},
+    ], rep)
+    cl_fails = [m for lv, m in rep.items if lv == "fail" and ".claude/settings.json" in m]
+    agy_warns = [m for lv, m in rep.items if "20,000-token" in m]
+    # lazy kit_uak() not loaded when no MCP files exist
+    saved_ku = list(el_mod._KIT_UAK)
+    el_mod._KIT_UAK[:] = []
+    empty_mcp_dir = os.path.join(WORK, "w3_nomcp")
+    os.makedirs(empty_mcp_dir, exist_ok=True)
+    fake_det = types.SimpleNamespace(project=types.SimpleNamespace(dir=empty_mcp_dir), engine=None,
+                                     workspace=empty_mcp_dir, vcs_root="")
+    cands = el_mod.readonly_mcp_candidates(fake_det, {"workspace": "."})
+    lazy_ok = (cands == [] and len(el_mod._KIT_UAK) == 0)
+    el_mod._KIT_UAK[:] = saved_ku
+    check("W3-D (M35, O8, O13) frontmatter escaping, IniDoc multi-section/case, UprojectDoc Plugins:null, "
+          "outputs.dedupe multi-owner, glob_to_regex brace wildcards, doctor strict Claude JSON/dedup/root-only 80KB, "
+          "_toml_value int/float, and lazy kit_uak() all hold",
+          fm_parsed["title"] == fm_orig["title"] and fm_parsed["items"] == fm_orig["items"] and
+          ini_g1 == "2" and ini_g2 == "3" and ini_g3 is None and up.plugin_state("MyPlugin") is True and
+          dd[0].items == [1, 2] and dd[0].owner == "claude,cursor" and
+          bool(g_rx.match("Source/A/Foo.h")) and bool(g_rx.match("Source/A/Foo.cpp")) and
+          not g_rx.match("Source/A/Foo.txt") and
+          len(cl_fails) == 1 and not agy_warns and
+          ad_mod._toml_value(42) == "42" and ad_mod._toml_value(3.5) == "3.5" and ad_mod._toml_value(True) == "true" and
+          lazy_ok,
+          (fm_parsed, (ini_g1, ini_g2, ini_g3), up.data, (dd[0].items, dd[0].owner),
+           cl_fails, agy_warns, lazy_ok))
+
+
+def t_1055_wave4_skills_and_reports():
+    """10.55 Wave 4: on-demand Claude specialist skills (no skills: preload), <=110-char skill descriptions, uak-map
+    folded into uak-impact, housekeeper excluded from uak-impact, headless/no-overlay report fallback + header
+    auto-fill, BP-only reviewer text for Antigravity/Junie/Factory/Qwen, and skill/role accuracy fixes."""
+    print("\n== 10.55 Wave 4: context savings, skills, reports & content fixes")
+    if os.path.join(SRC, "src") not in sys.path:
+        sys.path.insert(0, os.path.join(SRC, "src"))
+    from agentkit import roster as rmod
+
+    # W4-1: Claude agents omit `skills:` preload, list skills on demand in body, housekeeper omits uak-impact,
+    # and all built-in skill descriptions stay <= 110 chars with total listing well under 8,000 chars.
+    proj, env = new_project("w4_skills")
+    rc, out = setup(proj, env, ["--yes", "--agents", "claude,antigravity,junie,factory,qwen", "--editor-link", "bridge",
+                                "--allow-editor-config"], engine=E57)
+    gp = read(os.path.join(proj, ".claude", "agents", "uak-gameplay-engineer.md"))
+    gp_fm = frontmatter(os.path.join(proj, ".claude", "agents", "uak-gameplay-engineer.md"))
+    hk = read(os.path.join(proj, ".claude", "agents", "uak-housekeeper.md"))
+    builtin_skills = rmod.load_builtin("skill")
+    too_long = [(sid, len(sk.meta.get("description", ""))) for sid, sk in builtin_skills.items()
+                if len(sk.meta.get("description", "")) > 110]
+    total_listing = sum(len(sid) + len(sk.meta.get("description", "")) + 10 for sid, sk in builtin_skills.items())
+    check("W4-1 Claude agents have no `skills:` preload, list on-demand skills in body, housekeeper omits uak-impact, "
+          "and all skill descriptions stay <= 110 chars (under 8,000 total)",
+          rc == 0 and "skills" not in gp_fm and "- Skills (load on demand when relevant):" in gp and
+          "`uak-build`" in gp and "uak-impact" not in hk and not too_long and total_listing < 7000,
+          (gp_fm, too_long, total_listing))
+
+    # W4-2: uak-map folded into uak-impact + rename alias works + lint_agent_files --strict has 0 warnings
+    imp_skill = read(os.path.join(proj, ".claude", "skills", "uak-impact", "SKILL.md"))
+    map_exists = os.path.exists(os.path.join(proj, ".claude", "skills", "uak-map"))
+    alias_ok = rmod._list_for("skills", ["uak-map"]) == ["uak-impact"]
+    lint_p = subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(__file__), "lint_agent_files.py"),
+                             SRC, "--strict"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    check("W4-2 uak-map is folded into uak-impact with rename alias and lint_agent_files --strict passes with 0 warnings",
+          not map_exists and "impact --fill" in imp_skill and alias_ok and lint_p.returncode == 0,
+          (map_exists, alias_ok, lint_p.returncode, lint_p.stdout[-400:], lint_p.stderr[-200:]))
+
+    # W4-3: headless / --no-overlay report fallback + bare Task: header auto-fill
+    home = os.path.join(WORK, "home_w4")
+    os.makedirs(home, exist_ok=True)
+    uenv_hl = dict(os.environ, HOME=home, USERPROFILE=home, DISPLAY="", WAYLAND_DISPLAY="")
+    uenv_gui = dict(uenv_hl, DISPLAY=":99")
+    uak_run(proj, ["start", "Wave4 Report Test"], env=uenv_hl)
+    bare_body = "Task: Wave4 Report Test\n\nWhat I did and why\n1. Director: verified auto-fill.\n\nProject files\nnone\n"
+    r_hl, o_hl, _ = uak_run(proj, ["report", "--json"], stdin=bare_body.encode("utf-8"), env=uenv_hl)
+    j_hl = json.loads(o_hl) if o_hl.strip().startswith("{") else {}
+    saved_doc = json.loads(read(os.path.join(proj, "AgentKit", ".local", "report.json")))
+    first_line = (saved_doc.get("body") or "").splitlines()[0]
+    r_gui, o_gui, _ = uak_run(proj, ["report", "--json"], stdin=bare_body.encode("utf-8"), env=uenv_gui)
+    j_gui = json.loads(o_gui) if o_gui.strip().startswith("{") else {}
+    proj_noov, env_noov = new_project("w4_noov")
+    rc_noov, _ = setup(proj_noov, env_noov, ["--yes", "--agents", "claude", "--no-overlay"])
+    r_noov, o_noov, _ = uak_run(proj_noov, ["report"], stdin=bare_body.encode("utf-8"), env=uenv_gui)
+    check("W4-3 headless and --no-overlay report set show_in_chat=True and allow chat; bare Task: header auto-fills",
+          r_hl == 0 and j_hl.get("window_available") is False and j_hl.get("show_in_chat") is True and
+          " | finished | " in first_line and r_gui == 0 and j_gui.get("window_available") is True and
+          j_gui.get("show_in_chat") is False and rc_noov == 0 and r_noov == 0 and
+          "Show the report in the chat" in o_noov,
+          (j_hl, first_line, j_gui, o_noov))
+
+    # W4-4: BP-only code-reviewer text for Antigravity, Junie, Factory, Qwen
+    bp_proj, bp_env = new_project("w4_bp_rev")
+    shutil.rmtree(os.path.join(bp_proj, "Source"), ignore_errors=True)
+    up_p = os.path.join(bp_proj, "MyGame.uproject")
+    up_d = json.loads(read(up_p))
+    up_d.pop("Modules", None)
+    write(up_p, json.dumps(up_d, indent="\t"))
+    rc_bp, _ = setup(bp_proj, bp_env, ["--yes", "--agents", "claude,antigravity,junie,factory,qwen",
+                                       "--editor-link", "native", "--allow-editor-config"], engine=E58)
+    agy_rev = read(os.path.join(bp_proj, ".agents", "agents", "uak-code-reviewer.md"))
+    jun_rev = read(os.path.join(bp_proj, ".junie", "agents", "uak-code-reviewer.md"))
+    fac_rev = read(os.path.join(bp_proj, ".factory", "droids", "uak-code-reviewer.md"))
+    qwn_rev = read(os.path.join(bp_proj, ".qwen", "agents", "uak-code-reviewer.md"))
+    check("W4-4 BP-only code-reviewer: Antigravity acknowledges its read-only shell (no 'nor a shell'), and "
+          "Junie/Factory/Qwen do not contradict agent_footer with 'neither the editor link nor a shell'",
+          rc_bp == 0 and "no editor link tool (your shell is limited to read-only commands)" in agy_rev and
+          "neither the editor link nor a shell" not in agy_rev and
+          "neither the editor link nor a shell" not in jun_rev and
+          "neither the editor link nor a shell" not in fac_rev and
+          "neither the editor link nor a shell" not in qwn_rev,
+          (rc_bp, "nor a shell" in agy_rev, "nor a shell" in jun_rev, "nor a shell" in fac_rev, "nor a shell" in qwn_rev))
+
+    # W4-5: content accuracy fixes (visual-check UE 5.9, cleanup <=4 options, cpp-audit read-only, housekeeper cleanup,
+    # checklist backticks, and AgentKit/tools/uak in session context)
+    p59, e59 = new_project("w4_59")
+    rc59, _ = setup(p59, e59, ["--yes", "--agents", "claude", "--editor-link", "native", "--allow-editor-config"],
+                    engine=fake_engine(9))
+    vc59 = read(os.path.join(p59, ".claude", "skills", "uak-visual-check", "SKILL.md"))
+    cln = read(os.path.join(proj, ".claude", "skills", "uak-cleanup", "SKILL.md"))
+    cpp_ref = read(os.path.join(proj, ".claude", "skills", "uak-cpp-audit", "references", "cpp-audit-checks.md"))
+    hk_role = read(os.path.join(proj, "AgentKit", "roles", "housekeeper.md"))
+    kd_chk = read(os.path.join(proj, "AgentKit", "roles", "kit-doctor", "checklist.md"))
+    _rsc, sc_out, _ = uak_run(proj, ["hook", "session-start", "--agent", "claude"],
+                              stdin=json.dumps({"session_id": "s_w4", "cwd": proj,
+                                                "hook_event_name": "SessionStart"}).encode("utf-8"), env=uenv_hl)
+    sess_ctx = json.loads(sc_out) if sc_out.strip().startswith("{") else {}
+    ctx_text = (sess_ctx.get("hookSpecificOutput") or {}).get("additionalContext", "")
+    check("W4-5 skill/role/context accuracy fixes hold (UE 5.9 visual-check Python block, project_dir, cleanup <=4 "
+          "options, read-only cpp-audit ref, housekeeper editor cleanup, checklist backticks, AgentKit/tools/uak)",
+          rc59 == 0 and "unreal.Paths.project_dir()" in vc59 and "take_high_res_screenshot" in vc59 and
+          "os.path.abspath" not in vc59 and "at most 4 options" in cln and
+          "Read-only roles (`code-reviewer`) write no files" in cpp_ref and
+          "sessions --clean" not in hk_role and "editor cleanup" in hk_role and
+          "- `Editor link" not in kd_chk and "`AgentKit/tools/uak touched`" in ctx_text and
+          "`uak touched`" not in ctx_text,
+          (rc59, "project_dir" in vc59, "sessions --clean" in hk_role, ctx_text[:300]))
+
+
+def t_1055_wave5_editor_and_impact():
+    """Wave 5 regressions: Win32 popup classifier & verified focus (M20/O3), cleanup log scoping & foreground runs
+    & EXIT_FAIL & --reopen --json & CREATE_NO_WINDOW (M21/M38a/M39e), cross-project process matching (M22),
+    Bridge game-thread flush_log & _LogCapture & screenshot stall/wait (M23/M38b), Graph plugin UE 5.0/ArrangeGraph
+    (M38c), native uak test & editor close McpDropped & McpProxy locking (M39j/l), impact C++ parser & _LocalLock
+    (M42/O13)."""
+    print("\n== 10.55 wave 5: editor automation, process safety, bridge, graph & impact")
+    import inspect
+    import threading
+    import types
+
+    uak = load("uak_w5", os.path.join(SRC, "content", "runtime", "uak.py"))
+    proj, env = new_project("p_w5")
+    rc0, _ = setup(proj, env, ["--yes", "--agents", "claude"], engine=E57)
+    check("W5-0 setup succeeds", rc0 == 0, rc0)
+    p_obj = uak.Project(proj)
+    p_obj.config["editor_link"] = "bridge"
+    p_obj.config.setdefault("editor", {})["link"] = "bridge"
+
+    # W5-1 (M20/O3): _classify_project_windows handles startup dialogs & excludes floating non-modal asset editors
+    proc_map = {1001: {"pid": 1001, "name": "UnrealEditor.exe", "role": "editor"}}
+    # Startup-only Slate dialog must NOT be elected as main_windows[pid]; must show up as slate_popup
+    res_startup = uak._classify_project_windows([
+        {"hwnd": 101, "pid": 1001, "process": "UnrealEditor.exe", "role": "editor",
+         "class_name": "UnrealWindow", "title": "Missing MyGame Modules", "owner_hwnd": 0,
+         "enabled": True, "hung": False, "style": 0x14CF0000, "rect": [100, 100, 620, 340]},
+    ], proc_map, project_name="MyGame")
+    # Floating Blueprint/Material editor alongside enabled main Unreal Editor must be excluded;
+    # modal/dialog-titled Slate popups and Win32 dialogs remain detected.
+    res_float = uak._classify_project_windows([
+        {"hwnd": 200, "pid": 1001, "process": "UnrealEditor.exe", "role": "editor",
+         "class_name": "UnrealWindow", "title": "MyGame - Unreal Editor", "owner_hwnd": 0,
+         "enabled": True, "hung": False, "style": 0x14CF0000, "rect": [0, 0, 1920, 1080]},
+        {"hwnd": 201, "pid": 1001, "process": "UnrealEditor.exe", "role": "editor",
+         "class_name": "UnrealWindow", "title": "BP_Hero", "owner_hwnd": 0,
+         "enabled": True, "hung": False, "style": 0x14CF0000, "rect": [200, 100, 1300, 820]},
+        {"hwnd": 202, "pid": 1001, "process": "UnrealEditor.exe", "role": "editor",
+         "class_name": "UnrealWindow", "title": "Save Content", "owner_hwnd": 0,
+         "enabled": True, "hung": False, "style": 0x14CF0000, "rect": [300, 200, 900, 600]},
+        {"hwnd": 203, "pid": 1001, "process": "UnrealEditor.exe", "role": "editor",
+         "class_name": "UnrealWindow", "title": "Small Prompt", "owner_hwnd": 0,
+         "enabled": True, "hung": False, "style": 0x14C80000, "rect": [400, 300, 720, 480]},
+    ], proc_map, project_name="MyGame")
+    focus_src = inspect.getsource(uak._win_focus_hwnd)
+    perf_src = inspect.getsource(uak._win_popup_perform)
+    term_src = inspect.getsource(uak._terminate_pid)
+    check("W5-1 (M20/O3/M39e) window classifier, verified focus before blind input, and CREATE_NO_WINDOW on taskkill",
+          not res_startup["main_windows"] and len(res_startup["popups"]) == 1 and
+          res_startup["popups"][0]["kind"] == "slate_popup" and
+          res_float["main_windows"][1001]["hwnd"] == 200 and
+          sorted(w["hwnd"] for w in res_float["popups"]) == [202, 203] and
+          "GetForegroundWindow" in focus_src and "focus_failed" in perf_src and
+          "CREATE_NO_WINDOW" in term_src,
+          (res_startup, [w["hwnd"] for w in res_float["popups"]]))
+
+    # W5-2 (M22): cross-project process matching (no basename fallback on full .uproject; full path for CrashReportClient)
+    u_a = os.path.join(proj, os.path.basename(p_obj.uproject))
+    other_u = "/tmp/other_branch_dir/" + os.path.basename(p_obj.uproject)
+    other_crash = os.path.join(WORK, "other_branch_crash")
+    os.makedirs(other_crash, exist_ok=True)
+    write(os.path.join(other_crash, "CrashContext.runtime-xml"),
+          "<FGenericCrashContext><RuntimeProperties><GameName>UE-%s</GameName>"
+          "<CommandLine>\"/tmp/other_branch_dir/%s\"</CommandLine></RuntimeProperties></FGenericCrashContext>"
+          % (p_obj.name, os.path.basename(p_obj.uproject)))
+    mine_crash = os.path.join(WORK, "mine_appdata_crash")
+    os.makedirs(mine_crash, exist_ok=True)
+    write(os.path.join(mine_crash, "CrashContext.runtime-xml"),
+          "<FGenericCrashContext><RuntimeProperties><GameName>UE-%s</GameName>"
+          "<CommandLine>\"%s\"</CommandLine></RuntimeProperties></FGenericCrashContext>"
+          % (p_obj.name, u_a))
+    check("W5-2 (M22) cmdline_mentions_project & _crash_dir_matches_project reject other-branch same-name projects",
+          uak.cmdline_mentions_project('UnrealEditor.exe "%s"' % u_a, u_a) and
+          uak.cmdline_mentions_project('UnrealEditor.exe %s' % os.path.basename(u_a), u_a) and
+          not uak.cmdline_mentions_project('UnrealEditor.exe "%s"' % other_u, u_a) and
+          not uak.cmdline_mentions_project('UnrealEditor.exe -project="%s"' % other_u, u_a) and
+          not uak._crash_dir_matches_project('CrashReportClientEditor.exe "%s"' % other_crash, p_obj) and
+          not uak._crash_dir_matches_project('CrashReportClientEditor.exe "/tmp/other/%s/Saved/Crashes/UECC-1"' % p_obj.name, p_obj) and
+          uak._crash_dir_matches_project('CrashReportClientEditor.exe "%s"' % mine_crash, p_obj),
+          (u_a, other_u))
+
+    # W5-3 (M21/M38a/M39e): cleanup ignores headless fatal logs & pre-launch fatal logs, protects active foreground runs,
+    # returns EXIT_FAIL (not NameError EXIT_FAILED) on kill failure, and preserves cleanup info under --reopen --json
+    hlog_dir = os.path.join(uak._isolated_userdir(p_obj), "Saved", "Logs")
+    mlog_dir = os.path.join(proj, "Saved", "Logs")
+    os.makedirs(hlog_dir, exist_ok=True)
+    os.makedirs(mlog_dir, exist_ok=True)
+    hlog = os.path.join(hlog_dir, p_obj.name + ".log")
+    mlog = os.path.join(mlog_dir, p_obj.name + ".log")
+    write(hlog, "Log file open\nLogWindows: Error: Fatal error: [File:Headless.cpp] [Line: 10]\n")
+    write(mlog, "Log file open\nLogWindows: Error: Fatal error: [File:OldCrash.cpp] [Line: 20]\n")
+    old_t = time.time() - 300.0
+    os.utime(mlog, (old_t, old_t))
+    # Foreground active-run marker
+    ar_dir = os.path.join(p_obj.local_dir, "active-runs")
+    os.makedirs(ar_dir, exist_ok=True)
+    fg_marker = os.path.join(ar_dir, "%d.json" % os.getpid())
+    write(fg_marker, json.dumps({"pid": 77777, "runner_pid": os.getpid(), "started": time.time()}))
+    orig_win = uak.IS_WINDOWS
+    orig_pid_alive = uak.pid_alive
+    orig_list_all = uak._list_all_unreal_processes
+    orig_inspect = uak._inspect_project_windows
+    orig_term = uak._terminate_pid
+    orig_launch = uak._editor_launch
+    orig_out_result = uak.OUT.result
+    try:
+        uak.IS_WINDOWS = True
+        uak.pid_alive = lambda pid: int(pid) in (os.getpid(), 77777)
+        now_t = time.time()
+        killed_w5 = []
+        uak._terminate_pid = lambda pid, polite_hwnd=None, grace=3.0: (killed_w5.append(pid) or (True, "mock"))
+        uak._inspect_project_windows = lambda procs, project_name="": {"popups": [], "main_windows": {}}
+        # Starting editor (started=now_t > old_t) + active foreground headless (ppid=os.getpid()) + orphan headless
+        uak._list_all_unreal_processes = lambda: [
+            {"pid": 3001, "ppid": 500, "name": "UnrealEditor.exe", "cmdline": '"%s"' % u_a, "started": now_t},
+            {"pid": 3002, "ppid": os.getpid(), "name": "UnrealEditor-Cmd.exe", "cmdline": '"%s" -run=py' % u_a, "started": now_t},
+            {"pid": 3003, "ppid": 99999, "name": "UnrealEditor-Cmd.exe", "cmdline": '"%s" -run=py' % u_a, "started": now_t},
+        ]
+        ctx_w5 = uak.Context(None)
+        ctx_w5._project = p_obj
+        parser = uak.build_parser()
+        rc_c1 = uak.cmd_editor(ctx_w5, parser.parse_args(["editor", "cleanup", "--include-headless"]))
+        killed_c1 = list(killed_w5)
+        killed_w5.clear()
+
+        # Now write a fresh main fatal log AFTER editor started -> 3001 IS detected as crashed_no_window
+        write(mlog, "Log file open\nLogWindows: Error: Fatal error: [File:FreshCrash.cpp] [Line: 30]\n")
+        uak._list_all_unreal_processes = lambda: [
+            {"pid": 3001, "ppid": 500, "name": "UnrealEditor.exe", "cmdline": '"%s"' % u_a, "started": now_t - 5.0},
+        ]
+        # Fail kill -> must return EXIT_FAIL without NameError: EXIT_FAILED
+        uak._terminate_pid = lambda pid, polite_hwnd=None, grace=3.0: (False, "mock_fail")
+        rc_c2 = uak.cmd_editor(ctx_w5, parser.parse_args(["editor", "cleanup"]))
+
+        # Successful kill + --reopen --json -> preserves killed/reopen fields
+        reopen_captured = []
+        uak._terminate_pid = lambda pid, polite_hwnd=None, grace=3.0: (True, "mock")
+        uak._editor_launch = lambda ctx, a, p, **kw: (reopen_captured.append(kw) or uak.EXIT_OK)
+        rc_c3 = uak.cmd_editor(ctx_w5, parser.parse_args(["editor", "cleanup", "--reopen", "--json"]))
+    finally:
+        uak.IS_WINDOWS = orig_win
+        uak.pid_alive = orig_pid_alive
+        uak._list_all_unreal_processes = orig_list_all
+        uak._inspect_project_windows = orig_inspect
+        uak._terminate_pid = orig_term
+        uak._editor_launch = orig_launch
+        uak.OUT.result = orig_out_result
+        if os.path.exists(fg_marker):
+            os.remove(fg_marker)
+    check("W5-3 (M21/M38a/M39e) cleanup protects starting editor & foreground runs, returns EXIT_FAIL on error, keeps --reopen --json data",
+          rc_c1 == uak.EXIT_OK and killed_c1 == [3003] and
+          rc_c2 == uak.EXIT_FAIL and rc_c3 == uak.EXIT_OK and
+          reopen_captured and reopen_captured[0].get("extra_json", {}).get("reopen") is True and
+          len(reopen_captured[0].get("extra_json", {}).get("killed") or []) == 1,
+          (rc_c1, killed_c1, rc_c2, rc_c3, reopen_captured))
+
+    # W5-4 (M39j/M39l): _editor_close handles McpDropped after quit_editor(); _test_in_editor_native checks results & fails on unreadable/0-pass; McpProxy locks initialize
+    orig_client = uak.McpClient
+    orig_resolve = uak.resolve_editor_tool
+    orig_invoke = uak.invoke_editor_tool
+    orig_wait = uak._wait_editor_exit
+    orig_ed_state = uak.editor_state
+    orig_list_p = uak.list_project_unreal_processes
+    try:
+        class _FakeClient(object):
+            def __init__(self, *args, **kwargs):
+                self.url = "http://127.0.0.1:8000/mcp"
+            def initialize(self):
+                pass
+            def list_tools(self):
+                return [{"name": "AutomationTestToolset.RunTests"}, {"name": "AutomationTestToolset.ListTests"}]
+            def call_tool(self, name, args, timeout=None):
+                if name.endswith("ListTests"):
+                    return {"content": [{"type": "text", "text": json.dumps({"tests": ["Project.A"]})}], "isError": False}
+                if name.endswith("RunTests"):
+                    return {"content": [{"type": "text", "text": native_case["summary"]}], "isError": False}
+                if name.endswith("GetTestStatus"):
+                    return {"content": [{"type": "text", "text": native_case["status"]}], "isError": False}
+                if name.endswith("GetTestResults"):
+                    return {"content": [{"type": "text", "text": native_case["results"]}], "isError": False}
+                return {"content": [{"type": "text", "text": "{}"}], "isError": False}
+            def close(self):
+                pass
+
+        uak.McpClient = _FakeClient
+        uak.resolve_editor_tool = lambda c, k: {"tool": "ue_run_python", "style": "bridge", "schema": {}}
+        def _drop_invoke(*args, **kwargs):
+            raise uak.McpDropped("connection closed while reading")
+        uak.invoke_editor_tool = _drop_invoke
+        uak._wait_editor_exit = lambda pids, timeout, main_hwnd=None: "closed"
+        uak.editor_state = lambda p: uak.EditorState(True, [4242], True)
+        uak.list_project_unreal_processes = lambda p: []
+        ctx_cl = uak.Context(None)
+        ctx_cl._project = p_obj
+        parser = uak.build_parser()
+        rc_drop, doc_drop = uak._editor_close(ctx_cl, parser.parse_args(["editor", "close"]), p_obj)
+
+        native_case = {"summary": "done", "status": "idle", "results": ""}
+        rc_unread = uak._test_in_editor_native(ctx_cl, parser.parse_args(["test", "Project.A"]), p_obj, uak.EditorState(True, [4242], True))
+        native_case = {"summary": "passed: 0, failed: 0", "status": "", "results": ""}
+        rc_zero = uak._test_in_editor_native(ctx_cl, parser.parse_args(["test", "Project.A"]), p_obj, uak.EditorState(True, [4242], True))
+        native_case = {"summary": "complete", "status": "", "results": json.dumps({"tests": [{"name": "Project.A", "passed": True}]})}
+        rc_res_ok = uak._test_in_editor_native(ctx_cl, parser.parse_args(["test", "Project.A"]), p_obj, uak.EditorState(True, [4242], True))
+    finally:
+        uak.McpClient = orig_client
+        uak.resolve_editor_tool = orig_resolve
+        uak.invoke_editor_tool = orig_invoke
+        uak._wait_editor_exit = orig_wait
+        uak.editor_state = orig_ed_state
+        uak.list_project_unreal_processes = orig_list_p
+    proxy_src = inspect.getsource(uak.McpProxy.forward)
+    check("W5-4 (M39j/l) _editor_close handles McpDropped cleanly, native uak test fails unreadable/0-pass & reads results, McpProxy locks initialize",
+          rc_drop == uak.EXIT_OK and doc_drop.get("closed") is True and doc_drop.get("method") == "python_quit" and
+          rc_unread == uak.EXIT_FAIL and rc_zero == uak.EXIT_FAIL and rc_res_ok == uak.EXIT_OK and
+          "with self.reinit_lock:" in proxy_src,
+          (rc_drop, doc_drop, rc_unread, rc_zero, rc_res_ok))
+
+    # W5-5 (M23/M38b): Bridge flush_log marshals via dispatcher, _LogCapture flushes before sizing,
+    # _GraphCapture catches post-tick stalls, and ue_graph_screenshot(wait=True) waits on Event off game thread
+    bridge_py = os.path.join(SRC, "content", "bridge_plugin", "Content", "Python")
+    saved_path = list(sys.path)
+    saved_unreal = sys.modules.get("unreal")
+    saved_ab = dict((k, sys.modules[k]) for k in list(sys.modules) if k == "agentkit_bridge" or k.startswith("agentkit_bridge."))
+    try:
+        for k in list(saved_ab):
+            sys.modules.pop(k, None)
+        fake_ue = types.ModuleType("unreal")
+        log_buf = ["stale prior line\n"]
+        flushed_on = []
+        fake_log_file = os.path.join(WORK, "bridge_w5.log")
+        write(fake_log_file, "")
+        def _fake_log_flush():
+            flushed_on.append(threading.current_thread().name)
+            if log_buf:
+                with open(fake_log_file, "a", encoding="utf-8") as fh:
+                    fh.writelines(log_buf)
+                log_buf.clear()
+        fake_ue.log_flush = _fake_log_flush
+        fake_ue.log = lambda m: None
+        fake_ue.log_warning = lambda m: None
+        class _FakeBP(object):
+            def __init__(self, p):
+                self._p = p
+            def get_path_name(self):
+                return self._p
+        class _FakeEAL(object):
+            @staticmethod
+            def load_asset(p):
+                return _FakeBP(p)
+        fake_ue.Blueprint = _FakeBP
+        fake_ue.EditorAssetLibrary = _FakeEAL
+        fake_ue.load_asset = lambda p: _FakeBP(p)
+        fake_cbs = []
+        fake_ue.register_slate_post_tick_callback = lambda fn: (fake_cbs.append(fn) or len(fake_cbs))
+        fake_ue.unregister_slate_post_tick_callback = lambda h: None
+        class _FakeGraphLib(object):
+            @staticmethod
+            def focus_graph(bp, g, z):
+                return json.dumps({"ok": True, "graph": g or "EventGraph", "graph_editor": True})
+            @staticmethod
+            def screenshot_graph(bp, g, path, z):
+                write(path, "PNG")
+                return json.dumps({"ok": True, "path": path})
+        fake_ue.AgentKitGraphLibrary = _FakeGraphLib
+        sys.modules["unreal"] = fake_ue
+        sys.path.insert(0, bridge_py)
+        import agentkit_bridge.tools as btools
+        import agentkit_bridge.mcp_server as bmcp
+
+        disp_calls = []
+        class _FakeDisp(object):
+            def call(self, fn, timeout=None):
+                disp_calls.append(getattr(fn, "__name__", "fn"))
+                return fn()
+
+        bctx = types.SimpleNamespace(
+            project_dir=proj, project_name=p_obj.name, log_dir=os.path.dirname(fake_log_file),
+            bridge_version="test", url="", dispatcher=_FakeDisp(), log_file=lambda: fake_log_file)
+        # 1) tool_log_tail with offset=0 marshals flush through dispatcher
+        tail_out = btools.tool_log_tail(bctx, {"offset": 0, "lines": 50}, None)
+        # 2) _LogCapture flushes stale buffered line before taking offset, so only post-command line is returned
+        log_buf.append("stale before cmd\n")
+        cap = btools._LogCapture(bctx)
+        log_buf.append("from cmd itself\n")
+        cap_lines = cap.lines()
+        # 3) _GraphCapture catches stalled capture whose last_tick went stale after ticks > 0
+        btools._CAPTURE_QUEUE[:] = []
+        btools._CAPTURE_EVENTS.clear()
+        first = btools.tool_graph_screenshot(bctx, {"asset_path": "/Game/BP_A", "graph": "EventGraph", "zoom_to_fit": False}, None)
+        head = btools._CAPTURE_QUEUE[0]
+        head.on_tick(0.016)
+        head.last_tick -= btools.SCREENSHOT_STUCK_SECONDS + 2
+        second = btools.tool_graph_screenshot(bctx, {"asset_path": "/Game/BP_B", "graph": "EventGraph", "zoom_to_fit": False}, None)
+        stall_evicted = os.path.isfile(first["error_path"]) and second["queued"] == 0
+        # 4) wait=True via McpApp._call_tool waits on Event and returns ready=True once Slate ticks run
+        btools._CAPTURE_QUEUE[:] = []
+        btools._CAPTURE_EVENTS.clear()
+        fake_cbs[:] = []
+        app = bmcp.McpApp(btools.build_tools(bctx), dispatcher=_FakeDisp())
+        def _pump_ticks():
+            time.sleep(0.05)
+            for _ in range(5):
+                if fake_cbs:
+                    fake_cbs[-1](0.02)
+        t_pump = threading.Thread(target=_pump_ticks)
+        t_pump.start()
+        wait_res = app._call_tool({"name": "ue_graph_screenshot",
+                                   "arguments": {"asset_path": "/Game/BP_Wait", "graph": "EventGraph",
+                                                 "zoom_to_fit": False, "wait": True}}, "s1")
+        t_pump.join(2)
+        wait_doc = json.loads(wait_res["content"][0]["text"])
+    finally:
+        sys.path[:] = saved_path
+        for k in list(sys.modules):
+            if k == "agentkit_bridge" or k.startswith("agentkit_bridge."):
+                sys.modules.pop(k, None)
+        sys.modules.update(saved_ab)
+        if saved_unreal is None:
+            sys.modules.pop("unreal", None)
+        else:
+            sys.modules["unreal"] = saved_unreal
+    check("W5-5 (M23/M38b) Bridge flush_log marshaled, _LogCapture flushes before offset, post-tick stall evicted, wait=True returns ready=True",
+          "_flush_log_now" in disp_calls and "stale prior line" in tail_out and
+          cap_lines == ["from cmd itself"] and stall_evicted and
+          not wait_res.get("isError") and wait_doc.get("ready") is True and os.path.isfile(wait_doc["path"]),
+          (disp_calls, cap_lines, stall_evicted, wait_doc))
+
+    # W5-6 (M38c): AgentKitGraphLibrary.cpp UE 5.1+ guard & ArrangeGraph fixes
+    cpp_src = read(os.path.join(SRC, "content", "graph_plugin", "Source", "AgentKitGraph", "Private",
+                                "AgentKitGraphLibrary.cpp"))
+    check("W5-6 (M38c) AgentKitGraphLibrary guards PNGCompressImageArray to UE 5.1+ and fixes ArrangeGraph row/pure overlap",
+          "ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 1" in cpp_src and
+          "Visited.Contains(Target)" in cpp_src and "OccupiedY" in cpp_src,
+          "check AgentKitGraphLibrary.cpp")
+
+    # W5-7 (M42/O13): impact_declarations handles UE_DEPRECATED/[[deprecated]] and inline UENUM/USTRUCT scoping; uses _LocalLock
+    hdr = """
+UCLASS()
+class MYGAME_API UE_DEPRECATED(5.3, "Use NewHero") AOldHero : public ACharacter
+{
+    GENERATED_BODY()
+    UENUM()
+    enum class EHeroMode : uint8 { Idle, Combat };
+    UPROPERTY()
+    float Health;
+    USTRUCT()
+    struct [[deprecated("old")]] FHeroSlot
+    {
+        GENERATED_BODY()
+        UPROPERTY()
+        int32 SlotCount;
+    };
+    UFUNCTION()
+    void TakeDamage();
+};
+"""
+    decls = uak.impact_declarations("Source/MyGame/OldHero.h", hdr)
+    by_name = dict((d["cpp"], d) for d in decls)
+    save_src = inspect.getsource(uak.ImpactRun.write_cache)
+    check("W5-7 (M42/O13) impact_declarations parses UE_DEPRECATED/[[deprecated]] & scopes inline UENUM/USTRUCT; ImpactRun.write_cache uses _LocalLock",
+          "_LocalLock(" in save_src and
+          by_name.get("AOldHero", {}).get("base") == "ACharacter" and
+          by_name.get("FHeroSlot", {}).get("kind") == "struct" and
+          by_name.get("Health", {}).get("owner_cpp") == "AOldHero" and
+          by_name.get("SlotCount", {}).get("owner_cpp") == "FHeroSlot" and
+          by_name.get("TakeDamage", {}).get("owner_cpp") == "AOldHero",
+          by_name)
+
+
+def t_1055_wave6_runtime_and_launchers():
+    """Wave 6 regressions: kill_tree process-group safety (M38d), atomic backup stamps & locks (M38e), updates.py
+    retry replace_file (M38f), false Build FAILED & nested Plugins/**/Source (M39a/b), all 5 uak report bugs (M39c),
+    --dry-run/--no-mark logs --crash (M39d), Bridge .agentkit-new in tidy (M39f), p4 wildcard escaping (M39j/M42),
+    launchers uak/uak.cmd/uak_start.py (M39g), and two-pass scope-aware AST gate (O6)."""
+    print("\n== 10.55 wave 6: runtime CLI, launchers, backup, updater & AST gate")
+    import ast
+    import inspect
+
+    uak = load("uak_w6", os.path.join(SRC, "content", "runtime", "uak.py"))
+    proj, env = new_project("p_w6")
+    rc0, _ = setup(proj, env, ["--yes", "--agents", "claude"], engine=E57)
+    check("W6-0 setup succeeds", rc0 == 0, rc0)
+    p_obj = uak.Project(proj)
+
+    # W6-1 (M38d): run_foreground keeps child in same process group, kill_tree never calls killpg on os.getpgrp()
+    rf_src = inspect.getsource(uak.run_foreground)
+    kt_src = inspect.getsource(uak.kill_tree)
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        uak.kill_tree(child)
+        rc_killed = child.wait(timeout=5)
+    finally:
+        if child.poll() is None:
+            child.kill()
+    check("W6-1 (M38d) kill_tree safely terminates same-pgrp child without killing own group; run_foreground uses no setpgrp/start_new_session",
+          "start_new_session" not in rf_src and "setpgrp" not in rf_src and
+          "pgid != my_pgid" in kt_src and rc_killed is not None and rc_killed != 0,
+          rc_killed)
+
+    # W6-2 (M38e/M38f): atomic _new_stamp creates distinct dirs in same second; dry-run creates none; updates uses replace_file
+    broot = os.path.join(WORK, "w6_stamps")
+    s1 = uak._new_stamp(broot, make=True)
+    s2 = uak._new_stamp(broot, make=True)
+    s_dry = uak._new_stamp(broot, make=False)
+    upd_src = read(os.path.join(SRC, "src", "agentkit", "updates.py"))
+    check("W6-2 (M38e/f) _new_stamp creates distinct atomic folders (dry-run creates none); updates.py uses projects.replace_file",
+          s1 != s2 and os.path.isdir(os.path.join(broot, s1)) and os.path.isdir(os.path.join(broot, s2)) and
+          not os.path.exists(os.path.join(broot, s_dry)) and "projects.replace_file(" in upd_src,
+          (s1, s2, s_dry))
+
+    def _run(cmd, cwd=proj, env_map=None):
+        p = subprocess.run(cmd, cwd=cwd, env=env_map or env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+
+    # W6-3 (M39a/b): nested Plugins/<Cat>/<Plugin>/Source/<Mod>/*.Build.cs & refused build does not record Build FAILED
+    nested_mod = os.path.join(proj, "Plugins", "GameFeatures", "MyFeat", "Source", "MyFeatRuntime", "MyFeatRuntime.Build.cs")
+    os.makedirs(os.path.dirname(nested_mod), exist_ok=True)
+    write(nested_mod, "// nested module\n")
+    res_json_path = os.path.join(p_obj.local_dir, "results.json")
+    if os.path.exists(res_json_path):
+        os.remove(res_json_path)
+    rc_refuse, _out_ref, _err_ref = _run(
+        [sys.executable, os.path.join(proj, "AgentKit", "tools", "uak.py"), "build"],
+        cwd=proj, env_map=dict(env, UAK_EDITOR_STATE="running"))
+    res_after_refuse = json.loads(read(res_json_path)) if os.path.isfile(res_json_path) else {}
+    check("W6-3 (M39a/b) nested Plugins/<Cat>/<Plugin>/Source detected and open-editor build refusal does not log Build FAILED",
+          "MyFeat" in uak.code_plugins(p_obj) and "MyFeatRuntime" in uak.project_modules(p_obj) and
+          rc_refuse == uak.EXIT_USAGE and "build" not in res_after_refuse,
+          (uak.code_plugins(p_obj), uak.project_modules(p_obj), rc_refuse, res_after_refuse))
+
+    # W6-4 (M39c): all 5 uak report bugs (ts->time, --option lock, --file norm/OSError, task_cl dict formatting, empty options KeyError)
+    uak.attach_report(p_obj, "Task: Check report\n\nSummary:\n- ok\n", planned=True, session="s1", option="Option A")
+    uak.attach_report(p_obj, "Task: Check report B\n\nSummary:\n- ok b\n", planned=True, session="s1", option="Option B")
+    rc_show, out_show, _ = _run([sys.executable, os.path.join(proj, "AgentKit", "tools", "uak.py"),
+                                 "report", "--plan", "--show", "--json"], cwd=proj, env_map=env)
+    show_doc = json.loads(out_show) if rc_show == 0 and out_show.strip() else {}
+    rc_missing, _o_m, err_m = _run([sys.executable, os.path.join(proj, "AgentKit", "tools", "uak.py"),
+                                    "report", "--file", os.path.join(proj, "no_such_report.txt")], cwd=proj, env_map=env)
+    # Perforce dict task_cl formatting in report --facts
+    sess_path = os.path.join(p_obj.local_dir, "session.json")
+    sdoc = json.loads(read(sess_path)) if os.path.isfile(sess_path) else {}
+    sdoc["task_cl"] = {"number": "42424", "description": "Fix door", "created": "2027-01-01T00:00:00Z"}
+    write(sess_path, json.dumps(sdoc))
+    rc_facts, out_facts, _ = _run([sys.executable, os.path.join(proj, "AgentKit", "tools", "uak.py"),
+                                   "report", "--facts"], cwd=proj, env_map=env)
+    # Empty options list without body must not KeyError
+    write(os.path.join(p_obj.local_dir, uak.PLANNED_REPORT_FILE_NAME), json.dumps({"ts": 1.0, "options": []}))
+    rc_empty, out_empty, _ = _run([sys.executable, os.path.join(proj, "AgentKit", "tools", "uak.py"),
+                                   "report", "--plan", "--show"], cwd=proj, env_map=env)
+    attach_src = inspect.getsource(uak.attach_report)
+    check("W6-4 (M39c) all 5 uak report bugs fixed (ts->time, report.lock, --file UakError, task_cl formatting, empty options)",
+          rc_show == 0 and isinstance(show_doc.get("time"), (int, float)) and len(show_doc.get("options") or []) == 2 and
+          rc_missing == uak.EXIT_USAGE and "Traceback" not in err_m and
+          rc_facts == 0 and "Task changelist: 42424 (Fix door)" in out_facts and "{'number'" not in out_facts and
+          rc_empty == 0 and "No planned report" in out_empty and "report.lock" in attach_src,
+          (show_doc.get("time"), rc_missing, out_facts[:200], rc_empty, out_empty))
+
+    # W6-5 (M39d/f/j/M42): --dry-run/--no-mark logs --crash side-effect-free; Bridge .agentkit-new in tidy; p4 wildcard escape
+    cdir = os.path.join(proj, "Saved", "Crashes", "UECC-W6_0001")
+    os.makedirs(cdir, exist_ok=True)
+    write(os.path.join(cdir, "CrashContext.runtime-xml"),
+          "<FGenericCrashContext><RuntimeProperties><ErrorMessage>W6 crash</ErrorMessage></RuntimeProperties></FGenericCrashContext>")
+    if os.path.exists(sess_path):
+        os.remove(sess_path)
+    rc_cdry, _, _ = _run([sys.executable, os.path.join(proj, "AgentKit", "tools", "uak.py"), "--dry-run", "logs", "--crash"], cwd=proj, env_map=env)
+    sess_after_dry = os.path.exists(sess_path)
+    rc_cnm, _, _ = _run([sys.executable, os.path.join(proj, "AgentKit", "tools", "uak.py"), "logs", "--crash", "--no-mark"], cwd=proj, env_map=env)
+    sess_after_nm = os.path.exists(sess_path)
+    bnew = os.path.join(proj, "Plugins", "AgentKitBridge", "Content", "Python", "agentkit_bridge", "tools.py.agentkit-new")
+    os.makedirs(os.path.dirname(bnew), exist_ok=True)
+    write(bnew, "# newer bridge file\n")
+    survey = uak.tidy_survey(p_obj)
+    new_group = next((g for g in survey["groups"] if g["key"] == "agentkit_new"), {})
+    new_paths = [it.get("path") for it in (new_group.get("items") or [])]
+    esc = uak._p4_escape_path("C:/Proj/100%@test#1*a.uasset")
+    check("W6-5 (M39d/f/j/M42) dry-run/no-mark logs --crash writes nothing, tidy finds Bridge .agentkit-new, p4 wildcards escaped",
+          rc_cdry == 0 and not sess_after_dry and rc_cnm == 0 and not sess_after_nm and
+          any("tools.py.agentkit-new" in x for x in new_paths) and
+          esc == "C:/Proj/100%25%40test%231%2Aa.uasset",
+          (sess_after_dry, sess_after_nm, new_paths, esc))
+
+    # W6-6 (M39g/O6): launchers uak/uak.cmd/uak_start.py & two-pass AST undefined-name gate
+    uak_sh = read(os.path.join(proj, "AgentKit", "tools", "uak"))
+    uak_cmd = read(os.path.join(proj, "AgentKit", "tools", "uak.cmd"))
+    # UAK_NO_CODE_CACHE=0 keeps cache enabled (writes uak-code-*.bin)
+    for fn in list(os.listdir(p_obj.local_dir)):
+        if fn.startswith("uak-code-"):
+            os.remove(os.path.join(p_obj.local_dir, fn))
+    rc_c0, _, _ = _run([sys.executable, os.path.join(proj, "AgentKit", "tools", "uak.py"), "--version"],
+                       cwd=proj, env_map=dict(env, UAK_NO_CODE_CACHE="0"))
+    cached_after_0 = [fn for fn in os.listdir(p_obj.local_dir) if fn.startswith("uak-code-") and fn.endswith(".bin")]
+    build_uak = load("build_uak_w6", os.path.join(os.path.dirname(os.path.abspath(__file__)), "build_uak.py"))
+    bad_tree = ast.parse("def f():\n    return EXIT_FAILED\n")
+    good_tree = ast.parse("def f():\n    return later()\ndef later():\n    return __uak_entry__\n")
+    bad_hits = build_uak.undefined_names(bad_tree)
+    good_hits = build_uak.undefined_names(good_tree, extra_globals=("__uak_entry__",))
+    check("W6-6 (M39g/O6) launchers enforce 3.8+/quotes/Store stub/UAK_NO_CODE_CACHE=0 & two-pass AST catches undefined names",
+          "(3, 8)" in uak_sh and '[ -f "$py" ] && [ -x "$py" ]' in uak_sh and
+          '%UAK_PY:"=%' in uak_cmd and '"%%~zz"=="0"' in uak_cmd and "(3,8)" in uak_cmd and
+          rc_c0 == 0 and bool(cached_after_0) and
+          bad_hits == [(2, "EXIT_FAILED")] and good_hits == [],
+          (cached_after_0, bad_hits, good_hits))
+
+
+def t_1055_wave7_ui_and_companion():
+    """Wave 7 regressions: overlay Compare popup stability on lightweight multi-option plans, standalone saved
+    small/bar view retention, -X utf8 in uak_command & OutputRun, ButtonWin32.preview_bitmap GDI HFONT cleanup,
+    unpinned tab dismissal in app.close_tab, companion incremental DOM updates + plan_options + 0-pass test failure
+    red badge + bounded tailscale up timeout."""
+    print("\n== 10.55 wave 7: overlay, desktop app, and phone companion UI")
+    import inspect
+
+    ov = load("ov_w7", os.path.join(SRC, "content", "runtime", "overlay.py"))
+    sys.path.insert(0, os.path.join(SRC, "src"))
+    from agentkit import app as appmod, companion as co
+
+    # W7-1: Compare popup stability (sync_list key ignores volatile df.last/time.time()) & standalone saved view kept
+    sync_src = inspect.getsource(ov.Overlay.sync_list)
+    main_src = inspect.getsource(ov.main)
+    feed = ov.Board([])
+    t0 = time.time()
+    feed.add({"ts": t0, "session": "s1", "kind": "prompt", "what": "Choose option"})
+    feed.add({"ts": t0 + 1, "session": "s1", "kind": "wait", "who": "director", "what": "Plan ready for approval",
+              "plan_options": [
+                  {"label": "Option A", "title": "Fast patch", "recommended": True,
+                   "steps": [{"text": "Edit Foo.cpp", "status": "pending"}]},
+                  {"label": "Option B", "title": "Full refactor", "recommended": False,
+                   "steps": [{"text": "Rewrite Bar.cpp", "status": "pending"}]},
+              ]})
+    win = overlay_window_71(ov, feed)
+    win.list_win = None
+    win.started = 0.0
+    ov.Overlay.sync_list(win)
+    k1 = win.list_key
+    # Simulate subsequent ticks and unrelated activity advancing df.last while list_ts == 0
+    feed.front().last = t0 + 99.0
+    ov.Overlay.sync_list(win)
+    k2 = win.list_key
+    check("W7-1 overlay sync_list key stays stable across ticks on lightweight multi-option plans; standalone main keeps saved view",
+          k1 is not None and k1 == k2 and "app.set_view(\"full\")" not in main_src and "df.list_ts" in sync_src,
+          (k1, k2))
+
+    # W7-2: -X utf8 in overlay.uak_command and app.run_output; preview_bitmap restores old_font & DeleteDC before DeleteObject
+    cmd_w, _kw = ov.uak_command(["doctor"], "C:\\Py312\\pythonw.exe", True, lambda p: True, "C:\\Game\\AgentKit\\tools")
+    ro_src = inspect.getsource(appmod.App.run_output)
+    pb_src = inspect.getsource(ov.ButtonWin32.preview_bitmap)
+    ps_src = inspect.getsource(ov.ButtonWin32.preview_start)
+    check("W7-2 -X utf8 in uak_command & OutputRun; preview_bitmap deselects HFONT and deletes DC before DeleteObject while keeping taskbar hook",
+          cmd_w[1:3] == ["-X", "utf8"] and '"-X", "utf8"' in ro_src and
+          "old_font" in pb_src and pb_src.index("g.DeleteDC(dc)") < pb_src.index("g.DeleteObject(f)") and
+          "gc.disable()" in ps_src,
+          (cmd_w[:4],))
+
+    # W7-3: closing an unpinned tab records effective_session() in dismissed_sessions and auto _request respects it
+    ct_src = inspect.getsource(appmod.App.close_tab)
+    req_src = inspect.getsource(appmod.App._request)
+    check("W7-3 app.close_tab records effective_session() for unpinned tabs and _request guards dismissed sessions",
+          "tab.effective_session()" in ct_src and "dismissed_sessions" in req_src, "")
+
+    # W7-4: companion exports plan_options + tests.ok, trims option reports under STATE_MAX, and PAGE has incremental DOM + plan_options + red 0-pass test
+    f_co = ov.Feed([])
+    f_co.add({"ts": t0, "kind": "prompt", "what": "Pick approach"})
+    f_co.add({"ts": t0 + 1, "kind": "report", "planned": True, "who": "director",
+              "plan_options": [
+                  {"label": "Option A", "title": "Minimal change", "recommended": True,
+                   "steps": [{"text": "Patch actor", "status": "in_progress"}], "report": "Task: A\nSummary:\n- Fast"},
+                  {"label": "Option B", "title": "Clean rewrite", "recommended": False,
+                   "steps": [{"text": "Refactor system", "status": "pending"}], "report": "Task: B\nSummary:\n- Clean"},
+              ]})
+    f_co.add({"ts": t0 + 2, "kind": "result", "of": "test", "ok": False, "passed": 0, "failed": 0})
+    fdoc = co.feed_doc(ov, f_co, t0 + 5)
+    big_opts = {"projects": [{"sessions": [{"plan_options": [{"label": "A", "report": "x" * 600000}],
+                                            "steps": [], "files": [], "plan": []}]}]}
+    enc_small = co.encode_doc(big_opts)
+    page = co.PAGE
+    check("W7-4 companion exports plan_options & tests.ok (0-pass failure), trims oversized option reports, and PAGE does incremental DOM without innerHTML",
+          len(fdoc.get("plan_options") or []) == 2 and fdoc.get("tests", {}).get("ok") is False and
+          len(enc_small) <= co.STATE_MAX and b'"report"' not in enc_small and
+          "updateTimes(" in page and "cardSigs" in page and "plan_options" in page and "s.tests.ok === false" in page and
+          not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function", page),
+          (fdoc.get("tests"), len(fdoc.get("plan_options") or []), len(enc_small)))
+
+    # W7-5: TailscaleSetup clamps fractional limit >= 1s (never --timeout=0s) and caps <= 900s
+    lab = os.path.join(WORK, "w7_ts_timeout")
+    os.makedirs(lab, exist_ok=True)
+    ts_args_file = os.path.join(lab, "up.args")
+    fake_ts = os.path.join(lab, "tailscale")
+    write(fake_ts, "#!/bin/sh\nif [ \"$1\" = \"status\" ]; then\n"
+                   "  echo '{\"BackendState\":\"NeedsLogin\",\"AuthURL\":\"\",\"Self\":{\"DNSName\":\"\",\"TailscaleIPs\":null}}'\n"
+                   "elif [ \"$1\" = \"up\" ]; then\n"
+                   "  echo \"$@\" > \"%s\"\n"
+                   "  sleep 2\n"
+                   "fi\n" % ts_args_file)
+    os.chmod(fake_ts, 0o755)
+    ts_runner = co.TailscaleSetup(opener=lambda u: None, places=(fake_ts,), winget="", poll=0.05, limit=0.3, settle=1.0)
+    ts_runner.start()
+    end = time.time() + 6.0
+    while time.time() < end and ts_runner.state not in ("done", "failed"):
+        time.sleep(0.05)
+    up_args = read(ts_args_file).strip() if os.path.isfile(ts_args_file) else ""
+    check("W7-5 TailscaleSetup clamps fractional timeout to --timeout=1s (never 0s) and exits cleanly on timeout",
+          ts_runner.state == "failed" and "--timeout=1s" in up_args, (ts_runner.state, up_args))
+
+
 def t_uninstall_keeps_snapshots():
     """Uninstall deleted the whole AgentKit/.local/, the `uak backup` snapshots included, and ended with "backups ...
     were kept" (the other backups, AgentKit/.backup/). A snapshot can be the only copy of work that was never
@@ -23235,7 +24885,9 @@ def main():
                t_1050_codex_astra, t_ue5_skills, t_prompt_facts_and_role_refs,
                t_wave2_runtime_and_backup, t_wave3_setup_json_hooks, t_wave4_rules_and_overlay,
                t_wave5_readonly_editor_mcp, t_plan_options, t_editor_close_restart, t_uak_save,
-               t_cleanup_sessions_director_spawn, t_uninstall_keeps_snapshots):
+               t_cleanup_sessions_director_spawn, t_uninstall_keeps_snapshots, t_1055_wave1_safety,
+               t_1055_wave2_claude_and_hooks, t_1055_wave3_setup_and_formats, t_1055_wave4_skills_and_reports,
+               t_1055_wave5_editor_and_impact, t_1055_wave6_runtime_and_launchers, t_1055_wave7_ui_and_companion):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

@@ -152,7 +152,8 @@ def _start_server(runtime):
     """First tick, game thread: read settings, bind, start the HTTP thread."""
     from . import mcp_server, settings, tools
 
-    context = tools.BridgeContext(BRIDGE_VERSION, settings.HOST, 0, settings.MCP_PATH)
+    context = tools.BridgeContext(BRIDGE_VERSION, settings.HOST, 0, settings.MCP_PATH,
+                                  dispatcher=runtime.dispatcher)
     config = settings.load_project_config(context.project_dir)
     for warning in config["warnings"]:
         _log("warning", warning)

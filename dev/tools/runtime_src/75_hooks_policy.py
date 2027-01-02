@@ -722,12 +722,9 @@ def _rule_json(path):
         raise ValueError("it is nested too deep to read")
 
 
-def hook_rule_states(project):
-    """({rule id: on}, [problems]) from the switch FILES. Off only when a readable file says so ("on": false);
-    anything else (no file, a file that is not JSON, no "on", or ambiguous case-variant files) leaves the rule on.
-    What counts for the hook is effective_rules (the files and the accepted copy together)."""
+def _read_rule_states_dir(folder):
+    """({rule id: on}, [problems]) from one AgentKit/custom/hooks folder."""
     states, problems = {}, []
-    folder = hook_rules_dir(project)
     by_rule = {}
     listed = False
     try:
@@ -772,6 +769,27 @@ def hook_rule_states(project):
             for name in by_rule[key]:
                 problems.append("AgentKit/custom/%s/%s is not a rule this AgentKit knows: it does nothing" % (
                     HOOK_RULES_DIR, name))
+    return states, problems
+
+
+def hook_rule_states(project):
+    """({rule id: on}, [problems]) from the switch FILES. Off only when a readable file says so ("on": false);
+    anything else (no file, a file that is not JSON, no "on", or ambiguous case-variant files) leaves the rule on.
+    In a linked git worktree, reads both main_dir and worktree switch folders (strictest wins: on if either is on).
+    What counts for the hook is effective_rules (the files and the accepted copy together)."""
+    folder = hook_rules_dir(project)
+    states, problems = _read_rule_states_dir(folder)
+    main_dir = getattr(project, "main_dir", project.dir)
+    if main_dir != project.dir:
+        main_folder = os.path.join(main_dir, "AgentKit", "custom", HOOK_RULES_DIR)
+        if os.path.isdir(main_folder) and os.path.normcase(os.path.realpath(main_folder)) != \
+                os.path.normcase(os.path.realpath(folder)):
+            m_states, m_problems = _read_rule_states_dir(main_folder)
+            for rule in HOOK_RULE_IDS:
+                states[rule] = bool(states.get(rule, True) or m_states.get(rule, True))
+            for prob in m_problems:
+                if prob not in problems:
+                    problems.append(prob)
     return states, problems
 
 
@@ -821,16 +839,9 @@ def _custom_lists(doc, where, problems):
     return out
 
 
-def custom_rules(project):
-    """({list name: [entries]}, [problems], why the file cannot be read or "") from AgentKit/custom/hooks.json: the
-    owner's own never-touch and ask-first paths and never-run and ask-before-run commands. An entry is a line of
-    text; anything else is named as a problem and left out. A file that cannot be read at all gives empty lists and
-    the reason: the caller must not take that for "no rules" (HookPolicy puts every change to the human then, unless
-    the accepted copy has the lists)."""
+def _read_custom_rules_file(full, where):
     out = dict((key, []) for key in CUSTOM_RULE_LISTS)
     problems = []
-    full = custom_rules_path(project)
-    where = "AgentKit/custom/%s" % CUSTOM_RULES_FILE
     if not os.path.isfile(full):
         return out, problems, ""
     try:
@@ -841,6 +852,31 @@ def custom_rules(project):
     if not isinstance(doc, dict):
         return out, ["%s is not a JSON object" % where], "it is not a JSON object"
     return _custom_lists(doc, where, problems), problems, ""
+
+
+def custom_rules(project):
+    """({list name: [entries]}, [problems], why the file cannot be read or "") from AgentKit/custom/hooks.json: the
+    owner's own never-touch and ask-first paths and never-run and ask-before-run commands. In a linked git worktree,
+    merges main_dir's hooks.json with the worktree's copy (strict union) so newly added main-repo rules always hold."""
+    where = "AgentKit/custom/%s" % CUSTOM_RULES_FILE
+    full = custom_rules_path(project)
+    out, problems, unreadable = _read_custom_rules_file(full, where)
+    main_dir = getattr(project, "main_dir", project.dir)
+    if main_dir != project.dir:
+        main_full = os.path.join(main_dir, "AgentKit", "custom", CUSTOM_RULES_FILE)
+        if os.path.isfile(main_full) and os.path.normcase(os.path.realpath(main_full)) != \
+                os.path.normcase(os.path.realpath(full)):
+            m_out, m_problems, m_unreadable = _read_custom_rules_file(main_full, where)
+            for key in CUSTOM_RULE_LISTS:
+                for entry in m_out[key]:
+                    if entry not in out[key]:
+                        out[key].append(entry)
+            for prob in m_problems:
+                if prob not in problems:
+                    problems.append(prob)
+            if m_unreadable and not unreadable:
+                unreadable = m_unreadable
+    return out, problems, unreadable
 
 
 # ---- 10.3: the accepted copy of a project's rules, outside the project ----------------------------------------------
@@ -1063,8 +1099,8 @@ def custom_command_entry(text):
         low = w.lower()
         if low == "*":
             continue
-        if re.match(r"^-[a-z]{1,3}$", low):
-            entry["short"].update(low[1:])
+        if re.match(r"^-[A-Za-z]{1,3}$", w):
+            entry["short"].update(w[1:])
         elif low.startswith("-") or (low.startswith("/") and len(low) <= 3):
             entry["long"].append(low)
         else:
@@ -1087,7 +1123,17 @@ def custom_command_fits(entry, words):
     what the entry names."""
     if not words or not entry["program_rx"].match(_program_name(words[0])):
         return False
-    args = [w.lower() for w in words[1:]]
+    raw_args = list(words[1:])
+    # Expand attached short-flag values like `-XPOST` into `-X`, `POST` when `-X` is one of the entry's short flags.
+    expanded_raw = []
+    for a in raw_args:
+        if entry["short"] and len(a) >= 3 and a.startswith("-") and not a.startswith("--") and a[1] in entry["short"] \
+                and any(rx.match(a[2:].lower()) for rx in entry["plain"]):
+            expanded_raw.append("-" + a[1])
+            expanded_raw.append(a[2:])
+        else:
+            expanded_raw.append(a)
+    args = [w.lower() for w in expanded_raw]
     at = 0
     for rx in entry["plain"]:
         while at < len(args) and not rx.match(args[at]):
@@ -1100,8 +1146,8 @@ def custom_command_fits(entry, words):
             return False
     if entry["short"]:
         have = set()
-        for a in args:
-            if re.match(r"^-[a-z]+$", a):
+        for a in expanded_raw:
+            if re.match(r"^-[A-Za-z]+$", a):
                 have.update(a[1:])
         if not entry["short"] <= have:
             return False
@@ -1155,11 +1201,11 @@ _SCRIPT_WORD_RX = _rx(r"[\\/]|\.(?:py|pyw|sh|bash|cmd|bat|ps1|js|mjs|cjs|rb|pl)$
 
 
 def _is_powershell_call(call):
-    if call.tool.lower() == "powershell":
+    if call.tool.lower() == "powershell" or getattr(call, "human_ok_ps", False):
         return True
     if call.agent == "codex":
         cmd = call.command or ""
-        if IS_WINDOWS or _PS_WRITE_METHOD_RX.search(_unquoted(cmd)) or \
+        if IS_WINDOWS or _PS_WRITE_METHOD_RX.search(_unquoted(cmd, True)) or \
                 re.search(r"(?:^|[;&|]\s*)(?:pwsh|powershell)(?:\.exe)?\b", cmd, re.I):
             return True
     return False
@@ -1170,20 +1216,20 @@ class HookPolicy(object):
     Edit tools and shell write targets go through the same classify_path, so no wall depends on which tool
     touched the file. Precedence: deny before ask before allow, over every path and rule that applies."""
 
-    def __init__(self, project):
+    def __init__(self, project, light=False):
         self.p = project
         self._project_real = os.path.realpath(project.dir)
         self.project_dir = os.path.normcase(self._project_real)
-        root = project.engine_root_hint()
+        root = "" if light else project.engine_root_hint()
         self.engine_root = os.path.normcase(os.path.realpath(root)) if root else ""
         self.autonomy = str(cfg_get(project.config, "autonomy") or "balanced").lower()
         self.delegation = str(cfg_get(project.config, "delegation") or "flexible").lower()
         sa = str(cfg_get(project.config, "spawn_agents") or "ask").strip().lower()
         self.spawn_agents = sa if sa in ("never", "ask", "always") else "ask"
-        self.specialist_roles = self._load_specialist_roles(project)
+        self.specialist_roles = frozenset() if light else self._load_specialist_roles(project)
         ws = cfg_get(project.config, "workspace") or "."
         self.workspace = os.path.normcase(os.path.realpath(os.path.join(project.dir, str(ws))))
-        self.vcs_kind = project_vcs_kind(project)
+        self.vcs_kind = "" if light else project_vcs_kind(project)
         self._wt_cache = {}
         self.main_repo_root = self._find_git_root(getattr(project, "main_dir", project.dir))
         self._editor_servers = None
@@ -1195,14 +1241,28 @@ class HookPolicy(object):
         # them (the files and the accepted copy together, the stricter of the two)
         self.rules = effective_rules(project)
         self.switches = self.rules["states"]
-        mine = self.rules["lists"]
-        self.never_touch = [(t, f) for t in mine["never_touch"] for f in custom_path_pattern(t)]
-        self.ask_first = [(t, f) for t in mine["ask_first"] for f in custom_path_pattern(t)]
-        self.never_run = [e for e in (custom_command_entry(t) for t in mine["never_run"]) if e]
-        self.ask_before_run = [e for e in (custom_command_entry(t) for t in mine["ask_before_run"]) if e]
+        if light:
+            self.never_touch = self.ask_first = self.never_run = self.ask_before_run = []
+        else:
+            mine = self.rules["lists"]
+            self.never_touch = [(t, f) for t in mine["never_touch"] for f in custom_path_pattern(t)]
+            self.ask_first = [(t, f) for t in mine["ask_first"] for f in custom_path_pattern(t)]
+            self.never_run = [e for e in (custom_command_entry(t) for t in mine["never_run"]) if e]
+            self.ask_before_run = [e for e in (custom_command_entry(t) for t in mine["ask_before_run"]) if e]
         self._glob_budget = [24, time.time() + 0.4]     # wildcards looked up on disk per call, and until when
         self.rules_dir = os.path.normcase(os.path.realpath(hook_rules_dir(project)))
         self.rules_file = os.path.normcase(os.path.realpath(custom_rules_path(project)))
+        self._main_dir_real = os.path.realpath(getattr(project, "main_dir", project.dir))
+        self.main_dir = os.path.normcase(self._main_dir_real)
+        self._all_rules_dirs = (self.rules_dir,)
+        self._all_rules_files = (self.rules_file,)
+        if self.main_dir != self.project_dir:
+            m_rdir = os.path.normcase(os.path.realpath(os.path.join(self._main_dir_real, "AgentKit", "custom", HOOK_RULES_DIR)))
+            m_rfile = os.path.normcase(os.path.realpath(os.path.join(self._main_dir_real, "AgentKit", "custom", CUSTOM_RULES_FILE)))
+            p_rdir = os.path.normcase(os.path.realpath(os.path.join(self._project_real, "AgentKit", "custom", HOOK_RULES_DIR)))
+            p_rfile = os.path.normcase(os.path.realpath(os.path.join(self._project_real, "AgentKit", "custom", CUSTOM_RULES_FILE)))
+            self._all_rules_dirs = tuple(dict.fromkeys((self.rules_dir, p_rdir, m_rdir)))
+            self._all_rules_files = tuple(dict.fromkeys((self.rules_file, p_rfile, m_rfile)))
         try:
             self.app_dir = os.path.normcase(os.path.realpath(app_home()))
         except (OSError, ValueError):
@@ -1270,7 +1330,7 @@ class HookPolicy(object):
         """True for the files the wall stands round: a switch file (or the folder of them), the owner's lists, and
         the app's own folder, where the accepted copy of the rules is kept."""
         norm = os.path.normcase(os.path.normpath(full))
-        return norm == self.rules_file or self._under(norm, self.rules_dir) or \
+        return norm in self._all_rules_files or any(self._under(norm, d) for d in self._all_rules_dirs) or \
             bool(self.app_dir and self._under(norm, self.app_dir))
 
     def hooks_stand_on(self, full):
@@ -1280,8 +1340,17 @@ class HookPolicy(object):
         (`python -c "open('AgentKit/tools/uak_main.py', 'w')"` leaves a hook that checks nothing), and that makes
         every other wall worth nothing. Each under the switch of its stock rule (Kit files, Agent hook settings)."""
         inside = self._under(full, self.project_dir)
+        in_main = self.main_dir != self.project_dir and self._under(full, self.main_dir)
+        rel_for_check = None
         if inside:
-            parts = [x.lower() for x in self.rel(full).split("/")]
+            rel_for_check = self.rel(full)
+        elif in_main:
+            try:
+                rel_for_check = os.path.relpath(full, self._main_dir_real).replace(os.sep, "/")
+            except ValueError:
+                rel_for_check = None
+        if rel_for_check is not None:
+            parts = [x.lower() for x in rel_for_check.split("/")]
             if parts[:2] == ["agentkit", ".local"] and len(parts) == 3 and parts[2] in (
                     "subagent-names.jsonl", "subagents.json", "subagents.lock"):
                 return "AgentKit's subagent role record, which strict delegation and read-only walls depend on"
@@ -1299,8 +1368,8 @@ class HookPolicy(object):
         if self.on("agent-hook-settings"):
             hook_files = [x.lower() for x in HOOK_CONFIG_FILES]
             ws_rel = self.rel_ws(full)
-            if (ws_rel is not None and ws_rel.lower() in hook_files) or (inside and self.rel(full).lower()
-                                                                         in hook_files):
+            if (ws_rel is not None and ws_rel.lower() in hook_files) or (rel_for_check is not None and
+                                                                         rel_for_check.lower() in hook_files):
                 return "an agent program's hook and permission settings, written by AgentKit setup"
             if not inside and not self._under(full, self.workspace):
                 guarded = outside_guarded(full)
@@ -1316,6 +1385,21 @@ class HookPolicy(object):
                             "copy of each project's rules that the human accepted: agents never change it." %
                             full.replace(os.sep, "/"))
         if not inside:
+            if self.main_dir != self.project_dir and self._under(full, self.main_dir):
+                try:
+                    m_rel = os.path.relpath(full, self._main_dir_real).replace(os.sep, "/")
+                except ValueError:
+                    return None
+                m_parts = [x.lower() for x in m_rel.split("/")]
+                m_rel_low = "/".join(m_parts)
+                if m_parts[:3] == ["agentkit", "custom", HOOK_RULES_DIR] or \
+                        m_rel_low == "agentkit/custom/" + CUSTOM_RULES_FILE:
+                    return "deny", ("%s holds the project's rules for agents (the switches of AgentKit's checks, or "
+                                    "the human's own never-touch and never-run lists): agents never change it. The "
+                                    "human changes it on the Project rules page of the UE AgentKit app." % m_rel)
+                if m_rel_low in ("agentkit", "agentkit/custom") and changing_folder:
+                    return "deny", ("%s holds the project's rules for agents (AgentKit/custom/hooks/, "
+                                    "AgentKit/custom/%s): agents do not delete or move it." % (m_rel, CUSTOM_RULES_FILE))
             return None
         rel = "/".join(lower_parts)
         if lower_parts[:3] == ["agentkit", "custom", HOOK_RULES_DIR] or \
@@ -1393,17 +1477,11 @@ class HookPolicy(object):
         agents never accept the rules themselves (`uak rules --accept` is the human's, in their own terminal)."""
         if call.kind != "shell" or not call.command:
             return None
-        texts = [call.command] + nested_commands(call.command)
+        powershell = _is_powershell_call(call)
+        texts = [call.command] + nested_commands(call.command, powershell=powershell)
         glued = re.sub(r"(?<=\S)[\\`^]\r?\n(?=\S)", "", call.command)
         if glued != call.command:
-            texts += [glued] + nested_commands(glued)
-        if any(_RULES_ACCEPT_RX.search(t) for t in texts):
-            return "deny", ("This command accepts the project's rules for agents as they are in the files now "
-                            "(`uak rules --accept`). That is the human's step, in their own terminal or on the "
-                            "Project rules page of the UE AgentKit app: agents never do it.")
-        if not (self.never_run or self.ask_before_run):
-            return None
-        powershell = call.tool.lower() == "powershell"
+            texts += [glued] + nested_commands(glued, powershell=powershell)
         commands = []
         try:
             for t in texts:
@@ -1411,6 +1489,13 @@ class HookPolicy(object):
                     commands.extend(commands_run(words))
         except (ValueError, IndexError, RecursionError):
             commands = []
+        if any("rules-accept" in uak_guarded_commands(words) for words in commands) or \
+                (not commands and any(_RULES_ACCEPT_RX.search(t) for t in texts)):
+            return "deny", ("This command accepts the project's rules for agents as they are in the files now "
+                            "(`uak rules --accept`). That is the human's step, in their own terminal or on the "
+                            "Project rules page of the UE AgentKit app: agents never do it.")
+        if not (self.never_run or self.ask_before_run):
+            return None
         for entries, decision in ((self.never_run, "deny"), (self.ask_before_run, "ask")):
             for entry in entries:
                 if any(custom_command_fits(entry, words) for words in commands) or \
@@ -1560,16 +1645,17 @@ class HookPolicy(object):
             return "deny", "it writes to a file whose name the hook cannot see"
         return verdict
 
-    def _parser_reads_operands(self, segment, words, cwd):
+    def _parser_reads_operands(self, segment, words, cwd, powershell=False):
         """True when the hook's own reading of write targets knows this command's operands (cp, mv, rm, tee, sed -i
         with a quoted script, the PowerShell file cmdlets...): classify_path then judges each target, so a protected
-        path it only reads FROM (cp FILE elsewhere) is no change. Not for a program that makes a link: the name it
-        makes is a second way to the file."""
+        path it only reads FROM (cp FILE elsewhere) is no change. Not for a program that makes a link or extracts an
+        archive: the name it makes is a second way to the file, or an archive may unpack protected paths."""
         cmd = _command_words(words)
-        if not cmd or _plain_verb(cmd[0]) in _LINK_MAKERS or re.search(r"[$`%]|UAKSUBST", segment):
+        if not cmd or _plain_verb(cmd[0]) in _LINK_MAKERS or _plain_verb(cmd[0]) in ("tar", "bsdtar") or \
+                re.search(r"[$`%]|UAKSUBST", segment):
             return False            # (an operand that is a variable or another command's output: not known)
         try:
-            return any(verb != "redirect" for verb, _t in shell_write_targets(segment, cwd))
+            return any(verb != "redirect" for verb, _t in shell_write_targets(segment, cwd, powershell=powershell))
         except (ValueError, IndexError, RecursionError):
             return False
 
@@ -1618,9 +1704,9 @@ class HookPolicy(object):
         out = []
         if call.kind != "shell" or not call.command:
             return out
-        powershell = call.tool.lower() == "powershell"
+        powershell = _is_powershell_call(call)
         start = call.cwd if call.cwd and os.path.isdir(call.cwd) else self.p.dir
-        texts = [call.command] + nested_commands(call.command)[:6]
+        texts = [call.command] + nested_commands(call.command, powershell=powershell)[:6]
         spent = [0]
         self._glob_budget = [24, time.time() + 0.4]
         for text in texts:
@@ -1639,21 +1725,46 @@ class HookPolicy(object):
                     text, inner = split
                     for part in inner[:8]:
                         out.extend(self._named_line(part, start, powershell, spent, depth + 1))
-                        for _sep, seg in shell_segments(part):
-                            words, _redirects, quoted = _shell_words(seg)
+                        for _sep, seg in shell_segments(part, powershell):
+                            words, _redirects, quoted = _shell_words(seg, powershell)
                             extra += self._named_paths(seg, words, quoted, start)
-            segments = shell_segments(text)
+            segments = shell_segments(text, powershell)
         except (ValueError, IndexError, RecursionError):
             return out
-        cwd, pipe, carried, linked = start, [], [], [False]
+        cwd, pipe, carried, linked, uak_vars = start, [], [], [False], {}
         for sep, seg in segments + [(";", "")]:
             if sep != "|" and pipe:
-                out.extend(self._named_pipe(pipe, cwd, powershell, spent, extra, carried, linked))
+                out.extend(self._named_pipe(pipe, cwd, powershell, spent, extra, carried, linked, uak_vars))
                 if extra and any("UAKSUBST" in p[0] for p in pipe):
                     # `for f in $(find DIR)`, `F=$(ls DIR)`: the names go on to the commands that follow in the line
                     carried = list(extra)
                 for p in pipe:
                     if _ASSIGN_SEGMENT_RX.match(p[0]):
+                        # 10.55 (M40): plain literal `K=AgentKit/tools/uak` is tracked in uak_vars so `$K handoff`
+                        # runs uak without falsely flagging AgentKit/tools/uak as a modified file, while any non-call
+                        # use (`rm "$K"`, `open('$K','w')`, `> "$K"`) or reassignment stays guarded.
+                        p_words = p[1]
+                        is_export = bool(p_words and p_words[0].lower() == "export")
+                        plain_assign = p_words[1:] if p_words and p_words[0].lower() in (
+                            "export", "local", "declare", "readonly", "typeset") else p_words
+                        m_uak = (re.match(r"^([A-Za-z_]\w*)=(.+)$", plain_assign[0])
+                                 if not powershell and len(plain_assign) == 1 else None)
+                        if m_uak and not re.search(r"[$`(]|UAKSUBST", m_uak.group(2)) and \
+                                _program_name(m_uak.group(2)) in _UAK_ALL_PROGRAMS:
+                            try:
+                                full_uak = self._abs(_expand_home(m_uak.group(2)), cwd)
+                            except (ValueError, OSError):
+                                full_uak = ""
+                            if full_uak:
+                                uak_vars[m_uak.group(1)] = (m_uak.group(2), full_uak, is_export)
+                                if is_export and full_uak not in carried:
+                                    carried = carried + [full_uak]
+                                continue
+                        # Any other assignment: invalidate any reassigned uak_vars entry and carry named paths
+                        for w in plain_assign:
+                            m_any = re.match(r"^\$?(?:env:)?([A-Za-z_]\w*)=", w, re.I)
+                            if m_any:
+                                uak_vars.pop(m_any.group(1), None)
                         # F=PATH; cmd "$F": the place the variable holds is named by what follows in the line
                         carried = carried + [f for f in self._named_paths(p[0], p[1], p[3], cwd) if f not in carried]
                 first = _command_words(pipe[0][1])
@@ -1667,7 +1778,7 @@ class HookPolicy(object):
                         pass
                 pipe = []
             if seg and spent[0] < 4000:
-                words, redirects, quoted = _shell_words(seg)
+                words, redirects, quoted = _shell_words(seg, powershell)
                 pipe.append((seg, words, redirects, quoted))
         return out
 
@@ -1686,7 +1797,7 @@ class HookPolicy(object):
             return plain[-1] if len(plain) > 1 else None
         return None
 
-    def _named_pipe(self, pipe, cwd, powershell, spent, extra=(), carried=(), linked=None):
+    def _named_pipe(self, pipe, cwd, powershell, spent, extra=(), carried=(), linked=None, uak_vars=None):
         """named_decisions for the commands of one pipe (a single command is a pipe of one). extra: the places
         named inside a $( ) of this line."""
         named = []
@@ -1694,6 +1805,7 @@ class HookPolicy(object):
             spent[0] += len(words)
             named.append(self._named_paths(seg, words, quoted, cwd) if spent[0] < 4000 else [])
         linked = linked if linked is not None else [False]
+        uak_vars = uak_vars or {}
         out, upstream = [], list(carried)
         for (seg, words, redirects, _quoted), own in zip(pipe, named):
             cmd = _command_words(words)
@@ -1712,25 +1824,40 @@ class HookPolicy(object):
                 linked[0] = False
             if links:
                 linked[0] = True
-        if not any(named) and not extra and not carried:
+        if not any(named) and not extra and not carried and not uak_vars:
             return out
         for (seg, words, redirects, _quoted), own in zip(pipe, named):
-            verdict = self._reads_only(seg, words, redirects, powershell, cwd)
             cmd = _command_words(words)
+            exempt_paths = set()
+            extra_uak_own = []
+            for vname, (_vval, full_uak, _is_exp) in uak_vars.items():
+                var_rx = re.compile(r"\$\{?" + re.escape(vname) + r"(?:\}|(?![A-Za-z0-9_]))")
+                is_cmd0 = bool(cmd and re.match(r"^\$\{?" + re.escape(vname) + r"\}?$", cmd[0]))
+                in_args = any(var_rx.search(w) for w in cmd[1:]) if cmd else False
+                in_redir = any(var_rx.search(r) for r in redirects)
+                if is_cmd0 and not in_args and not in_redir:
+                    exempt_paths.add(full_uak)
+                elif var_rx.search(seg):
+                    extra_uak_own.append(full_uak)
+            verdict = self._reads_only(seg, words, redirects, powershell, cwd)
             if verdict[0] is None:
                 if cmd and _plain_verb(cmd[0]) in _NAME_LISTERS:
                     upstream += own         # names it hands on (find DIR | xargs ..., ls DIR | while read ...)
                 continue
             for full in upstream:
-                out.append(self._named_verdict(full, verdict, True))
-            understood = self._parser_reads_operands(seg, words, cwd)
+                if full not in exempt_paths:
+                    out.append(self._named_verdict(full, verdict, True))
+            understood = self._parser_reads_operands(seg, words, cwd, powershell)
             dest = self._tree_dest(cmd)
+            seg_own = list(own)
             if dest is not None:
-                own, understood = self._named_paths(dest, [dest], [False], cwd), False
+                seg_own, understood = self._named_paths(dest, [dest], [False], cwd), False
             if "UAKSUBST" in seg:
-                own = own + [f for f in extra if f not in own]
-            if own and not understood:
-                for full in own:
+                seg_own = seg_own + [f for f in extra if f not in seg_own]
+            if extra_uak_own:
+                seg_own = seg_own + [f for f in extra_uak_own if f not in seg_own]
+            if seg_own and not understood:
+                for full in seg_own:
                     out.append(self._named_verdict(full, verdict, False))
         return out
 
@@ -1853,10 +1980,10 @@ class HookPolicy(object):
         if not call.mcp_server:
             return ("", "", "")
         proj_srvs = self.editor_servers(call.cwd)
-        user_srvs = self.user_editor_servers(call)
         raw_tool = str(call.tool or "")
         low_tool = raw_tool.lower()
         if call.format in ("gemini", "antigravity") and low_tool.startswith("mcp_"):
+            user_srvs = self.user_editor_servers(call)
             raw_rest = raw_tool[4:]
             low_rest = raw_rest.lower()
             cands = []
@@ -1879,6 +2006,7 @@ class HookPolicy(object):
             return (call.mcp_server, tool, "project")
         if editor_server_name(call.mcp_server):
             return (call.mcp_server, tool, "name")
+        user_srvs = self.user_editor_servers(call)
         if key in user_srvs:
             return (call.mcp_server, tool, "user")
         return ("", "", "")
@@ -2041,10 +2169,11 @@ class HookPolicy(object):
 
     # -- paths --------------------------------------------------------------------------------------------------
     def _remap_worktree(self, full):
-        """10.46: if `full` sits inside a linked git worktree of this project's main repository (for example an
-        Antigravity subagent spawned with Workspace: "branch"/"share"), map it onto its equivalent path inside the
-        main repository so never-touch, ask-first, rules_guard, kit-files, and strict-delegation still apply."""
-        if not self.main_repo_root or self._under(full, self.project_dir) or self._under(full, self.workspace):
+        """10.46 / 10.55: if `full` sits inside a linked git worktree of this project's main repository (including
+        Claude Code's `.claude/worktrees/<name>/` nested inside the repo, or external linked worktrees), map it onto
+        its equivalent path inside the active project root so never-touch, ask-first, delete-project-files,
+        rules_guard, kit-files, Config/*.ini, and strict-delegation always apply."""
+        if not self.main_repo_root:
             return full
         parent = full if os.path.isdir(full) else os.path.dirname(full)
         key = os.path.normcase(parent)
@@ -2052,9 +2181,13 @@ class HookPolicy(object):
             self._wt_cache[key] = _git_worktree_main(parent)
         wt_root, main_root = self._wt_cache[key]
         if wt_root and main_root and os.path.normcase(main_root) == self.main_repo_root:
+            self_wt = getattr(self.p, "worktree_root", None)
+            if self_wt and os.path.normcase(wt_root) == os.path.normcase(self_wt):
+                return full
+            target_root = self_wt if self_wt else main_root
             try:
                 rel = os.path.relpath(full, wt_root)
-                return os.path.realpath(os.path.normpath(os.path.join(main_root, rel)))
+                return os.path.realpath(os.path.normpath(os.path.join(target_root, rel)))
             except ValueError:
                 pass
         return full
@@ -2227,6 +2360,29 @@ class HookPolicy(object):
         if kit_on and inside and lower_parts[0] == "plugins" and len(parts) > 2 and lower_parts[1] in KIT_PLUGIN_NAMES:
             return "deny", ("%s belongs to the %s plugin, which AgentKit setup generates; never edit it (a change "
                             "there is a kit change: report it)." % (rel, parts[1]))
+        if not inside and self.main_dir != self.project_dir and self._under(full, self.main_dir):
+            stands = self.hooks_stand_on(full)
+            if stands:
+                if "settings" in stands:
+                    return "ask", ("%s is %s: changing it needs the human's yes (agent-safety)." % (rel, stands))
+                return "deny", ("%s is %s: agents never modify, delete or move it." % (rel, stands))
+            try:
+                m_rel = os.path.relpath(full, self._main_dir_real).replace(os.sep, "/")
+            except ValueError:
+                m_rel = ""
+            m_parts = [x.lower() for x in m_rel.split("/")] if m_rel else []
+            if m_parts[:3] == ["agentkit", ".local", "backups"] and self.on("snapshots"):
+                if deleting or verb == "mv-from":
+                    return "ask", ("%s is part of the snapshots `uak backup` keeps (the way back when a change goes "
+                                   "wrong): deleting or moving it needs the human's yes (agent-safety)." % m_rel)
+                if (len(m_parts) == 4 and m_parts[3] == "index.jsonl") or os.path.isfile(full):
+                    return "deny", ("%s is a snapshot `uak backup` took (or its index): agents never change one." % m_rel)
+            if kit_on and m_parts[:1] == ["agentkit"] and len(m_parts) > 1 and (
+                    m_parts[1] in KIT_GENERATED_DIRS or (len(m_parts) == 2 and m_parts[1] in KIT_GENERATED_FILES) or
+                    (m_parts[1] == ".local" and len(m_parts) >= 3 and (
+                        m_parts[2] == KIT_HISTORY_DIR or m_parts[2] in KIT_LOCAL_FILES or
+                        m_parts[2].startswith(KIT_CODE_PREFIX)))):
+                return "deny", ("%s is part of AgentKit in the main repository: agents never change it." % m_rel)
         ws_rel = self.rel_ws(full)
         if kit_on and ((inside and len(parts) == 1 and lower_parts[0].startswith("ue_agentkit_setup") and
                         lower_parts[0].endswith(".cmd")) or
@@ -2361,8 +2517,9 @@ class HookPolicy(object):
         if not targets or not any(re.search(r"[*?\[{$`%]", t) or "*>" in v for v, t in targets):
             return []
         variables, guessed = {}, set()
-        for text in [call.command] + nested_commands(call.command)[:8]:
-            found, unsure = line_variables(text)
+        powershell = _is_powershell_call(call)
+        for text in [call.command] + nested_commands(call.command, powershell=powershell)[:8]:
+            found, unsure = line_variables(text, powershell=powershell)
             for name, values in found.items():
                 if name in ("_", "psitem") and name in variables:
                     values = variables[name] + [v for v in values if v not in variables[name]]
@@ -2785,16 +2942,16 @@ class HookPolicy(object):
         return self._editor_ports
 
     def _strict_editor_shell(self, call):
-        """Strict delegation and the editor link from a shell: `uak py -c CODE` and `uak console COMMAND` (a line
-        whose text names a change is asked about; a script file is not read: the shell check is a seatbelt, see the
-        note on read-only roles), and a command that talks to the editor's MCP port itself (curl, Invoke-WebRequest:
-        the hook cannot see what it sends). (decision, reason) or None."""
+        """Strict delegation and the editor link from a shell: `uak py -c CODE`, `uak console COMMAND`, `uak save`,
+        `uak editor close|restart --save`, `uak graph-selftest --keep`, `uak mcp-proxy`, and a command that talks to
+        the editor's MCP port itself (curl, Invoke-WebRequest: the hook cannot see what it sends). (decision, reason)
+        or None."""
         if not self._strict_gates(call):
             return None
         who = ("this is %s" % (call.who or "an unnamed subagent")) if call.subagent else \
             "the Director does not either"
-        powershell = call.tool.lower() == "powershell"
-        texts = [call.command] + nested_commands(call.command)
+        powershell = _is_powershell_call(call)
+        texts = [call.command] + nested_commands(call.command, powershell=powershell)
         changes = ("Delegation is strict in this project: only the uak-* specialists change the project, by file or "
                    "through the editor, and %s. This command runs editor Python or a console command (`uak py -c`, "
                    "`uak console`) whose text looks like it changes something (a save, set, create, delete or the "
@@ -2807,15 +2964,20 @@ class HookPolicy(object):
                                    "project, by file or through the editor, and %s. `uak mcp-proxy` passes MCP calls "
                                    "on to the editor, and the hook cannot see what this command feeds it. If it only "
                                    "reads, the human can allow it; a change goes to a specialist." % who)
+                if code and code[0] == "save":
+                    return "ask", ("Delegation is strict in this project: only the uak-* specialists change the "
+                                   "project, by file or through the editor, and %s. `%s` saves or keeps editor asset "
+                                   "changes. If this is intentional, the human can allow it; project changes go to a "
+                                   "specialist." % (who, code[1]))
                 if code and (script_changes(code[1]) if code[0] == "py" else console_changes(code[1])):
                     return "ask", changes % who
             # the second test, on the raw text of each command (not one whose words are text: grep, echo, git ...)
             joined = _join_continued(text)
-            for _sep, seg in shell_segments(joined):
+            for _sep, seg in shell_segments(joined, powershell):
                 m = _UAK_EDITOR_TEXT_RX.search(seg)
                 if not m:
                     continue
-                first = _command_words(_shell_words(seg)[0])[:1]
+                first = _command_words(_shell_words(seg, powershell)[0])[:1]
                 if first and (_program_name(first[0]) in _MENTION_COMMANDS or
                               _program_name(first[0]) in _TEXT_COMMANDS):
                     continue
@@ -2858,7 +3020,9 @@ class HookPolicy(object):
             return ""
         listed = cfg_get(self.p.config, "roles.readonly")
         known = isinstance(listed, list)
-        by_kit = name[len(SPECIALIST_PREFIX):] in (listed if known else READONLY_ROLE_IDS)
+        role_id = name[len(SPECIALIST_PREFIX):].lower()
+        listed_low = [str(x).lower() for x in listed] if known else list(READONLY_ROLE_IDS)
+        by_kit = role_id in listed_low
         if call.format != "claude":
             return name if by_kit else ""
         try:
@@ -2868,7 +3032,8 @@ class HookPolicy(object):
         if not text.startswith("---"):
             return name if by_kit else ""
         head = text.split("\n---", 1)[0]
-        if re.search(r"^disallowedTools:.*\bWrite\b", head, re.M):
+        if re.search(r"^disallowedTools:[^\n]*\bWrite\b|^disallowedTools:[ \t]*\n(?:[ \t]+-[ \t]+[^\n]+\n)*?[ \t]+-[ \t]+Write\b",
+                     head, re.M):
             return name
         return name if known and by_kit else ""
 
@@ -2957,7 +3122,7 @@ class HookPolicy(object):
         if readonly_mcp_editor_tool(tool):
             return "deny", ("%s may use the MCP server %s only to read, but %s is a tool of the Unreal editor's MCP "
                             "server, and the editor stays closed to read-only roles.%s" % (role, server, tool, tail))
-        if call.kind == "edit":
+        if call.kind == "edit" or _mcp_looks_write(tool):
             return "deny", ("%s may use the MCP server %s only to read (the owner allowed it at setup), and %s looks "
                             "like it creates or changes something there, which a read-only role never does. Report "
                             "what should change to the Director instead (agent-safety)." % (role, server, tool))
@@ -3010,6 +3175,9 @@ class HookPolicy(object):
             granted = self.readonly_mcp_grant(call, role)
             if granted:
                 return granted
+            if _mcp_looks_write(call.mcp_tool or call.tool):
+                return "deny", ("%s: %s of the MCP server %s looks like it creates or changes something, which a "
+                                "read-only role never does.%s" % (who, call.mcp_tool or call.tool, call.mcp_server, tail))
             # not the editor's server as far as the project's MCP config says: the hook cannot know whether this
             # tool changes anything, so a read-only role does not call it on its own
             allowed = self.readonly_mcp_names()
@@ -3029,43 +3197,39 @@ class HookPolicy(object):
                             "read-only.%s" % (who, call.tool, tail))
         is_ps = _is_powershell_call(call)
         cwd = call.cwd if call.cwd and os.path.isdir(call.cwd) else self.p.dir
-        targets = _ps_slashes(call, shell_write_targets(call.command, cwd))
+        targets = _ps_slashes(call, shell_write_targets(call.command, cwd, powershell=is_ps))
         if targets:
             return "deny", "%s: this command writes or deletes %s.%s" % (
                 who, ", ".join(sorted(set(t for _v, t in targets)))[:300], tail)
-        bulk = bulk_delete(call.command)
+        bulk = bulk_delete(call.command, powershell=is_ps)
         if bulk:
             return "deny", "%s: this command deletes files: %s.%s" % (who, bulk, tail)
         # outside quotes only: a search pattern such as grep "git push" is not the command
-        plain = _unquoted(_join_continued(call.command))
+        plain = _unquoted(_join_continued(call.command), is_ps)
         for name, rx in VCS_ASK_RULES:
             if rx.search(plain):
                 return "deny", "%s: this command does %s.%s" % (who, name, tail)
+        ro_texts = [call.command] + nested_commands(call.command, powershell=is_ps)
+        ro_cmds = [words for t in ro_texts for words in line_commands(t, is_ps)]
         if _undoes_task(plain) or _CLEAR_LOG_RX.search(plain) or _CLEAR_HISTORY_RX.search(plain) or \
-                READONLY_BIT_RULE[1].search(plain):
+                READONLY_BIT_RULE[1].search(plain) or any(uak_guarded_commands(w) for w in ro_cmds):
             return "deny", "%s: this command changes files or AgentKit's records.%s" % (who, tail)
         # 6.2: setup writes files, whatever its options (a run that writes nothing, such as --dry-run, passes)
-        if any(setup_run_words(words) for t in [call.command] + nested_commands(call.command)
-               for words in line_commands(t, is_ps)):
+        if any(setup_run_words(words) for words in ro_cmds):
             return "deny", "%s: this command runs AgentKit setup, which writes files.%s" % (who, tail)
-        changes_mcp = mcp_config_command([call.command] + nested_commands(call.command), is_ps)
+        changes_mcp = mcp_config_command(ro_texts, is_ps)
         if changes_mcp:
             return "deny", "%s: this command does %s.%s" % (who, changes_mcp, tail)
-        if encoded_powershell(call.command):
+        if encoded_powershell(call.command, powershell=is_ps):
             return "ask", ("%s and this command runs an encoded PowerShell command, which the hook cannot read: the "
                            "human decides." % who)
         seen = {}
         decision, why = readonly_shell_verdict(call.command, powershell=is_ps, cwd=cwd, context=seen)
-        if decision is None and seen.get("python"):
-            # 7.1 (the owner's request): every command of the line is on the read-only list and its Python only
-            # reads, so the agent program is told to run it without asking the human (Claude Code would ask about
-            # each `python -c ...` by itself)
-            call.approved = "AgentKit: %s runs Python that only reads here (nothing is changed)." % role
         if decision == "deny":
             return "deny", "%s: %s.%s" % (who, why, tail)
         if decision == "ask" and re.match(r"^(?:its Python|the Python file|it runs (?:the )?Python|`python)", why):
-            return "ask", ("%s and %s: the human decides. (Python that only reads files and prints is not asked "
-                           "about.)" % (who, why))
+            return "ask", ("%s and %s: the human decides. (Simple read-only Python is not flagged by AgentKit, "
+                           "and your agent's own permission prompt still applies.)" % (who, why))
         if decision == "ask":
             return "ask", ("%s and %s, so it may change files: the human decides. Read-only roles run read-only "
                            "commands: file listing and search, git/p4/cm status, diff and log, and the uak commands "
@@ -3105,8 +3269,9 @@ class HookPolicy(object):
         """False for a call that plainly only reads (a read-only shell line, an editor call that only reads)."""
         try:
             if call.kind == "shell":
-                return readonly_shell_verdict(call.command or "", _is_powershell_call(call),
-                                              call.cwd)[0] is not None or bool(shell_write_targets(call.command or ""))
+                ps = _is_powershell_call(call)
+                return readonly_shell_verdict(call.command or "", ps, call.cwd)[0] is not None or \
+                    bool(shell_write_targets(call.command or "", call.cwd, powershell=ps))
             if call.kind == "editor" or (call.mcp_server and self.is_editor_call(call)):
                 return self.editor_call_effect(call)[0] not in ("read", "gate")
         except (ValueError, IndexError, RecursionError):
@@ -3190,6 +3355,29 @@ class HookPolicy(object):
                                 "(agent-safety)." % (who, call.tool))
             return None
 
+        if low == "taskstop":
+            if ro or hk:
+                who = ro or hk
+                return "deny", ("%s cannot stop background tasks or agents (TaskStop): report back to the Director "
+                                "instead (agent-safety)." % who)
+            if is_child:
+                tid = _norm_actor_id(inp.get("task_id") or inp.get("taskId") or inp.get("id") or
+                                     inp.get("agent_id") or "")
+                own_aid = _norm_actor_id(getattr(call, "actor_id", ""))
+                if tid and tid != own_aid and _find_child(_read_subagents(self.p), tid):
+                    who = call.who or "this subagent"
+                    return "deny", ("%s cannot stop another subagent (`%s`) with TaskStop: only the Director manages "
+                                    "subagents (agent-safety)." % (who, tid))
+            return None
+
+        if low == "enterworktree":
+            if is_child or ro or hk:
+                who = ro or hk or call.who or "this subagent"
+                return "deny", ("%s cannot create or enter git worktrees (EnterWorktree): report back to the Director "
+                                "instead (agent-safety)." % who)
+            return "ask", ("EnterWorktree creates an isolated git worktree of this repository: the human decides "
+                           "(agent-safety).")
+
         if low == "manage_subagents":
             action = str(inp.get("Action") or inp.get("action") or "").strip().lower()
             if action in ("kill", "kill_all") and (is_child or ro or hk):
@@ -3225,7 +3413,8 @@ class HookPolicy(object):
                 return best if best[0] else None
             return None
 
-        if low in ("schedule", "create_trigger", "update_trigger", "delete_trigger", "run_workflow"):
+        if low in ("schedule", "create_trigger", "update_trigger", "delete_trigger", "run_workflow",
+                   "croncreate", "remotetrigger", "schedulewakeup"):
             if is_child or ro or hk:
                 who = ro or hk or call.who or "this subagent"
                 return "deny", ("%s cannot schedule, change, or delete tasks or run workflows (%s): report back to "
@@ -3394,11 +3583,49 @@ class HookPolicy(object):
             return True
         return self.in_own_dirs(full)
 
+    @staticmethod
+    def _has_trunc_redirect(command, powershell=False):
+        """True when `command` has a truncating `>` or `>|` output redirection (not `>>` append and not `>&2` dup)
+        outside quotes."""
+        ps = bool(powershell)
+        esc = "\\`" if ps else "\\"
+        text = str(command or "")
+        quote, i, n = "", 0, len(text)
+        while i < n:
+            c = text[i]
+            if quote:
+                if quote == '"' and c in esc and i + 1 < n:
+                    i += 2
+                    continue
+                if c == quote:
+                    quote = ""
+                i += 1
+                continue
+            if c in ("'", '"'):
+                quote = c
+                i += 1
+                continue
+            if not ps and c == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if c == ">":
+                if text.startswith(">>", i):
+                    i += 2
+                    continue
+                m = re.match(r">(?:\|)?(&(?:\d+|-))?", text[i:])
+                if m and not m.group(1):
+                    return True
+                i += m.end() if m else 1
+                continue
+            i += 1
+        return False
+
     def _decide_housekeeper(self, call, role):
-        """7.96: the Housekeeper tidies notes, memory and scratch files and nothing else: its file tools write only
-        in its area (in_housekeeping); its shell runs read-only commands, deletes files of its area by name and
+        """7.96 / 10.55: the Housekeeper tidies notes, memory and scratch files and nothing else: its file tools write
+        only in its area (in_housekeeping); its shell runs read-only commands, deletes files of its area by name and
         snapshots them with `uak backup`; the kit's own records (touched log, overlay history, hand-off items) are
-        the Director's to clear; it never uses the editor or any other MCP server. Everything else is denied, whatever its agent file or AgentKit/custom/ says."""
+        the Director's to clear; it never uses the editor or any other MCP server. Everything else is denied, whatever
+        its agent file or AgentKit/custom/ says."""
         tail = (" The Housekeeper only tidies the project notes, the agents' memory, the scratch folder and setup's "
                 ".agentkit-new copies; other work goes back to the Director.")
         if call.mcp_server or self.is_editor_call(call):
@@ -3418,32 +3645,73 @@ class HookPolicy(object):
         if call.agent == "codex" and not (call.command or "").strip():
             return "deny", ("%s: this %s call has no readable command text, so the hook cannot check it.%s"
                             % (role, call.tool, tail))
+        powershell = _is_powershell_call(call)
         cwd = call.cwd if call.cwd and os.path.isdir(call.cwd) else self.p.dir
-        if _CLEAR_LOG_RX.search(call.command) or _CLEAR_HISTORY_RX.search(call.command) or \
-                _HOUSEKEEPER_UAK_RX.search(call.command):
+        hk_texts = [call.command] + nested_commands(call.command, powershell=powershell)
+        hk_cmds = [words for t in hk_texts for words in line_commands(t, powershell)]
+        hk_guarded = set()
+        for words in hk_cmds:
+            hk_guarded.update(uak_guarded_commands(words))
+        if (hk_guarded & {"clear-log", "clear-history", "handoff-clear"}) or \
+                (not hk_cmds and (_CLEAR_LOG_RX.search(call.command) or _CLEAR_HISTORY_RX.search(call.command) or
+                                  _HOUSEKEEPER_UAK_RX.search(call.command))):
             return "deny", ("%s: the kit's own records (the touched-files log, the overlay window's history, the "
                             "hand-off note's open items) are not the Housekeeper's: the Director runs that command "
                             "itself when the human chose it.%s" % (role, tail))
-        targets = _ps_slashes(call, shell_write_targets(call.command, cwd))
+        targets = _ps_slashes(call, shell_write_targets(call.command, cwd, powershell=powershell))
         outside = [t for _v, t in targets if not self.in_housekeeping(self._abs(t, cwd))]
         if outside:
             return "deny", "%s: this command writes or deletes %s.%s" % (role, ", ".join(outside[:5]), tail)
+        # Enforce owner never_touch / ask_first and protect all project notes (including nested notes/**) from shell
+        # deletion or truncating overwrite (`>` / `>|` / truncate / Set-Content); plain `>>` append stays allowed.
+        has_trunc = self._has_trunc_redirect(call.command, powershell)
+        owner_verdicts = []
+        for v, t in targets:
+            full_t = self._abs(t, cwd)
+            rel_t = self.rel(full_t).lower()
+            if (rel_t == "agentkit/custom/notes.md" or rel_t.startswith("agentkit/custom/notes/")) and \
+                    (v != "redirect" or has_trunc):
+                return "deny", ("%s: it never deletes or overwrites a project notes file from the shell (%s): edit "
+                                "notes with its file tools, and a file that would be empty keeps one line saying "
+                                "what it is for.%s" % (role, self.rel(full_t), tail))
+            going = v in DELETE_VERBS or v.startswith("mv-from")
+            try:
+                mine = self.owner_says(t, cwd, going=going)
+            except (ValueError, OSError):
+                mine = None
+            if mine:
+                owner_verdicts.append(mine)
+        owner_best = self._strongest(owner_verdicts)
+        if owner_best[0] == "deny":
+            return owner_best
         named = "Delete the files the human chose, one by one by name.%s" % tail
-        if bulk_delete(call.command):
+        if bulk_delete(call.command, powershell=powershell):
             return "deny", "%s: this command deletes files it does not name (a search or a pipe). %s" % (role, named)
-        if any(name == "recursive delete" and rx.search(call.command) for name, rx in VCS_ASK_RULES):
+        scan_txt = _vcs_scan_text(call.command, powershell)
+        if any(name == "recursive delete" and rx.search(scan_txt) for name, rx in VCS_ASK_RULES) or \
+                any(vcs_ask_words(w, cwd=cwd) == "recursive delete" for w in hk_cmds):
             return "deny", "%s: this command deletes a whole folder. %s" % (role, named)
-        powershell = _is_powershell_call(call)
         deletes = 0
-        for words in line_commands(call.command, powershell):
-            verb = _plain_verb(words[0]).lower() if words else ""
+        cur_cwd = cwd
+        for _sep, seg in shell_segments(call.command, powershell):
+            raw_words, _redirs, _quoted = _shell_words(seg, powershell)
+            words = _command_words(raw_words)
+            if not words:
+                continue
+            verb = _plain_verb(words[0]).lower()
+            if verb in ("cd", "chdir", "pushd", "set-location", "sl", "push-location"):
+                ops = [t for t in words[1:] if not t.startswith("-")]
+                if ops and not re.search(r"[$`%]", ops[0]):
+                    cand = ops[0] if os.path.isabs(ops[0]) else os.path.join(cur_cwd, ops[0])
+                    cur_cwd = os.path.normpath(cand)
+                continue
             if verb in DELETE_VERBS or verb in ("remove-item", "ri"):
                 if [w for w in words[1:] if not w.startswith("-") and re.search(r"[*?\[$`{]", w)]:
                     return "deny", ("%s: this command deletes files by a wildcard or a variable, so the files are "
                                     "not named. %s" % (role, named))
-                notes = [w for w in words[1:] if not w.startswith("-") and
-                         re.match(r"^agentkit/custom/notes(?:\.md|/[^/]+\.md)$",
-                                  self.rel(self._abs(w, cwd)).lower())]
+                notes = [w for w in words[1:] if not w.startswith("-") and (
+                         self.rel(self._abs(w, cur_cwd)).lower() == "agentkit/custom/notes.md" or
+                         self.rel(self._abs(w, cur_cwd)).lower().startswith("agentkit/custom/notes/"))]
                 if notes:
                     return "deny", ("%s: it never deletes a whole notes file (%s): it shortens it, and a file that "
                                     "would be empty keeps one line saying what it is for.%s" % (role, notes[0], tail))
@@ -3460,13 +3728,14 @@ class HookPolicy(object):
                 files = [x for x in args[1:] if not x.startswith("-")]
                 flags = [x for x in args[1:] if x.startswith("-")]
                 if files and not [f for f in flags if f not in ("--json", "--dry-run")] and \
-                        all(self.in_housekeeping(self._abs(f, cwd)) for f in files):
+                        all(self.in_housekeeping(self._abs(f, cur_cwd)) for f in files):
                     continue
-            import shlex
-            v = readonly_shell_verdict(" ".join(shlex.quote(w) for w in words), powershell=powershell, cwd=cwd)
+            v = readonly_shell_verdict(seg, powershell=powershell, cwd=cur_cwd)
             if v[0]:
                 return "deny", ("%s: %s. It runs read-only commands, deletes files of its area by name, and edits "
                                 "notes and memory with its file tools.%s" % (role, v[1], tail))
+        if owner_best[0]:
+            return owner_best
         if deletes and targets:
             # every target is in its area and every other part of the line only reads: a scratch file or an
             # .agentkit-new copy the human chose (the uak-cleanup skill) is deleted without a second question
@@ -3507,6 +3776,19 @@ class HookPolicy(object):
         return "deny", ("AgentKit's hook cannot read which files the patch of %s changes, so it was not run and "
                         "nothing was changed. %s" % (what, how))
 
+    @staticmethod
+    def _clears_readonly_bit(words):
+        if not words:
+            return False
+        verb = _plain_verb(words[0])
+        if verb == "attrib":
+            return any(w.lower() == "-r" for w in words[1:])
+        if verb == "chmod":
+            return any(re.match(r"^(?:[ugoa]*\+w|[0-7]*[2367][0-7]{0,2})$", w) for w in words[1:])
+        if verb == "set-itemproperty":
+            return any("isreadonly" in w.lower() for w in words[1:])
+        return False
+
     def _decide_other(self, call):
         """decide() for the main agent and the specialists, for every call that is not the editor's."""
         unread_on = self.on("unreadable-changes")
@@ -3520,16 +3802,17 @@ class HookPolicy(object):
         patched = getattr(call, "shell_patch_paths", None)
         if call.kind == "shell" and patched is not None and not patched and unread_on:
             return self._patch_unreadable(call, "this command")
+        patch_verdict = (None, "")
         if call.kind == "shell" and patched:
             verbs = getattr(call, "shell_patch_verbs", {})
-            best = self._strongest([self.classify_path(x, call.cwd, verb=verbs.get(x)) for x in patched])
-            if best[0] == "deny":
-                return best
+            p_best = self._strongest([self.classify_path(x, call.cwd, verb=verbs.get(x)) for x in patched])
+            if p_best[0] == "deny":
+                return p_best
             strict = self._strict(call, patched)
             if strict:
                 return strict
-            if best[0]:
-                return best         # a file the patch deletes or moves: asked about as that delete or move is
+            if p_best[0]:
+                patch_verdict = p_best      # keep "ask" so a chained "deny" write in the same shell line still wins
         if call.kind == "edit":
             best = self._strongest([(self.on("mcp-servers") and self.uproject_mcp_edit(call)) or (None, "")] +
                                    [self.classify_path(x, call.cwd, verb=getattr(call, "path_verbs", {}).get(
@@ -3547,10 +3830,12 @@ class HookPolicy(object):
                 return "ask", ("AgentKit's hook cannot read the command inside this %s call (no command/cmd/code "
                                "text found), so it cannot check it against the project's rules: the human decides."
                                % call.tool)
+            powershell = _is_powershell_call(call)
             cwd = call.cwd if call.cwd and os.path.isdir(call.cwd) else self.p.dir
             where = []
-            targets = _ps_slashes(call, shell_write_targets(call.command, cwd, where=where))
-            best = self._strongest([self.classify_path(t, call.cwd, verb=v, shell=True) for v, t in targets] +
+            targets = _ps_slashes(call, shell_write_targets(call.command, cwd, where=where, powershell=powershell))
+            best = self._strongest([patch_verdict] +
+                                   [self.classify_path(t, call.cwd, verb=v, shell=True) for v, t in targets] +
                                    self.target_decisions(call, targets, where))
             if best[0] == "deny":
                 return best
@@ -3560,18 +3845,19 @@ class HookPolicy(object):
             if strict:
                 return strict
             # the line itself, and the command text that Start-Process, pwsh -Command, cmd /c or bash -c in it run
-            texts = [call.command] + nested_commands(call.command)
+            texts = [call.command] + nested_commands(call.command, powershell=powershell)
             # a line continued in the middle of a word (git pu\<new line>sh): the shell glues the two halves
             glued = re.sub(r"(?<=\S)[\\`^]\r?\n(?=\S)", "", call.command)
             if glued != call.command:
-                texts += [glued] + nested_commands(glued)
-            powershell = _is_powershell_call(call)
+                texts += [glued] + nested_commands(glued, powershell=powershell)
             commands = [words for t in texts for words in line_commands(t, powershell)]
-            vcs = [name for name, rx in VCS_ASK_RULES if any(rx.search(t) for t in texts)] + \
-                [name for name in (vcs_ask_words(words) for words in commands) if name]
+            vcs_texts = [_vcs_scan_text(t, powershell) for t in texts]
+            vcs = [name for name, rx in VCS_ASK_RULES if any(rx.search(vt) for vt in vcs_texts)] + \
+                [name for name in (vcs_ask_words(words, cwd=cwd) for words in commands) if name]
             if not vcs:
                 # the same verbs behind any first words, in quoted text that is run later, in a here-document
-                vcs = [name for name in (vcs_ask_anywhere(words) for t in texts for words in command_word_lists(t))
+                vcs = [name for name in (vcs_ask_anywhere(words, cwd=cwd) for vt in vcs_texts
+                                         for words in command_word_lists(vt, powershell=powershell))
                        if name][:1]
             if vcs and self.on("version-control"):
                 return "ask", ("This command does %s, which always needs the human's yes first (agent-safety). "
@@ -3587,20 +3873,24 @@ class HookPolicy(object):
                 return "ask", ("This command does %s: it changes which MCP servers the agents can call, the editor "
                                "link among them, so it needs the human's yes first (agent-safety). Afterwards "
                                "`uak doctor` shows what the agents really use." % changes_mcp)
-            bulk = bulk_delete(call.command)
+            bulk = bulk_delete(call.command, powershell=powershell)
             if bulk and self.on("bulk-delete"):
                 return "ask", ("This command deletes files it does not name (%s): a bulk delete always needs the "
                                "human's yes first (agent-safety). List the files first, then state what it deletes, "
                                "why, and how to undo it." % bulk)
-            if unread_on and encoded_powershell(call.command):
+            if unread_on and encoded_powershell(call.command, powershell=powershell):
                 return "ask", ("This command runs an encoded PowerShell command (-EncodedCommand), which the hook "
                                "cannot read: write the command out instead, or get the human's yes (agent-safety).")
-            unq_texts = [_unquoted(_join_continued(t)) for t in texts]
-            if self.on("snapshots") and any(_undoes_task(u) for u in unq_texts):
+            guarded_tags = set()
+            for words in commands:
+                guarded_tags.update(uak_guarded_commands(words))
+            unq_texts = [_unquoted(_join_continued(t), powershell) for t in texts]
+            if self.on("snapshots") and ("restore-task" in guarded_tags or
+                                         (not commands and any(_undoes_task(u) for u in unq_texts))):
                 return "ask", ("This command puts back every file snapshotted during the current task, throwing away "
                                "the task's work on them: that is the human's call (agent-safety). Show them "
                                "`uak backup --restore --task --dry-run` first.")
-            for target in restore_targets(call.command):
+            for target in restore_targets(call.command, powershell=powershell):
                 # 6.9: a restore writes over its file, so it gets that file's answer (an asset stays restorable:
                 # putting back its snapshot is what `uak backup` is for)
                 # 7.1: under strict delegation the Director does not put files back either (it is a change)
@@ -3618,19 +3908,23 @@ class HookPolicy(object):
                 verdict, why = self.classify_path(target, call.cwd)
                 if verdict in ("deny", "ask"):
                     return verdict, "`uak backup --restore` would put an older copy over it. " + why
-            if self.on("snapshots") and any(_BACKUP_KEEP_RX.search(u) for u in unq_texts):
+            if self.on("snapshots") and ("backup-keep" in guarded_tags or
+                                         (not commands and any(_BACKUP_KEEP_RX.search(u) for u in unq_texts))):
                 return "ask", ("This command sets how many snapshots `uak backup` keeps (--keep): with a small number "
                                "it deletes the older snapshots, the way back when a change goes wrong, so it needs "
                                "the human's yes (agent-safety).")
-            if self.on("kit-files") and any(_CLEAR_LOG_RX.search(u) for u in unq_texts):
+            if self.on("kit-files") and ("clear-log" in guarded_tags or
+                                         (not commands and any(_CLEAR_LOG_RX.search(u) for u in unq_texts))):
                 return "ask", ("This command deletes the touched-files log, the hooks' record of what every agent "
                                "changed: that is the human's call (`uak touched --new-task` starts a new task and "
                                "keeps the log).")
-            if self.on("kit-files") and any(_CLEAR_HISTORY_RX.search(u) for u in unq_texts):
+            if self.on("kit-files") and ("clear-history" in guarded_tags or
+                                         (not commands and any(_CLEAR_HISTORY_RX.search(u) for u in unq_texts))):
                 return "ask", ("This command deletes the history of earlier tasks that the overlay window keeps for "
                                "the human: that is the human's call.")
-            if self.vcs_kind == "perforce" and any(READONLY_BIT_RULE[1].search(u) for u in unq_texts) and \
-                    self.on("version-control"):
+            if self.vcs_kind == "perforce" and self.on("version-control") and (
+                    any(READONLY_BIT_RULE[1].search(u) for u in unq_texts) or
+                    any(self._clears_readonly_bit(w) for w in commands)):
                 return "ask", ("This command does %s, which always needs the human's yes first (agent-safety)."
                                % READONLY_BIT_RULE[0])
             popup_destr = next((w for w in (editor_popup_destructive_words(words) for words in commands) if w), "")
@@ -3930,6 +4224,11 @@ def hook_host_states(project):
             user = claude_user_settings()
             docs = [claude_settings_doc(user)] + docs
             named = ["%s (your own Claude Code settings, which count for every project)" % user] + named
+        elif agent == "qwen":
+            qpath = os.path.join(os.path.expanduser("~"), ".qwen", "settings.json")
+            if os.path.isfile(qpath):
+                docs = [_hooks_doc(qpath)] + docs
+                named = ["%s (your own Qwen Code settings, which count for every project)" % qpath] + named
         elif agent == "antigravity":
             gpath = os.path.join(os.path.expanduser("~"), ".gemini", "config", "hooks.json")
             if os.path.isfile(gpath):
@@ -4254,21 +4553,35 @@ def _hook_failed_answer(agent, event, what, unreadable=False):
         print(json.dumps({"permissionDecision": "ask", "permissionDecisionReason": reason}))
     elif event == "pre-tool" and fmt == "antigravity":
         print(json.dumps({"decision": "force_ask", "reason": reason}))
+    elif fmt == "cursor" and event == "prompt":
+        print('{"continue": true}')
     elif fmt in EMPTY_JSON_FORMATS:
         print("{}")
     sys.stdout.flush()
 
 
-def _resolve_ask(call, decision, reason):
+def _resolve_ask(call, decision, reason, readonly=False):
     """Hosts without a native "ask" decision: ask becomes a deny that says how to get the human's yes, and a shell
-    command carrying HUMAN_OK_MARKER (the human agreed in chat) is allowed and logged as an override."""
+    command carrying HUMAN_OK_MARKER (POSIX `UAK_HUMAN_OK=1`, PowerShell `$env:UAK_HUMAN_OK=1;`, or cmd `set
+    UAK_HUMAN_OK=1 &&`) is allowed and logged as an override. Read-only roles can never self-override (M17)."""
     if decision != "ask" or call.native_ask:
         return decision, reason, False
-    if call.kind == "shell" and call.command.lstrip().startswith(HUMAN_OK_MARKER):
+    if readonly or getattr(call, "subagent_readonly", False):
+        return "deny", reason + (
+            " This host cannot prompt the human from a hook, and read-only roles cannot override this check: "
+            "report what you need to the Director or the human in chat."), False
+    if call.kind == "shell" and (getattr(call, "human_ok", False) or _strip_human_ok_prefix(call.command)[0]):
         return "allow", "", True
     if call.kind == "shell":
+        if _is_powershell_call(call):
+            pfx_hint = "`$env:%s; ` (PowerShell) or `%s ` (bash)" % (HUMAN_OK_MARKER, HUMAN_OK_MARKER)
+        elif IS_WINDOWS:
+            pfx_hint = "`%s ` (bash), `$env:%s; ` (PowerShell), or `set %s && ` (cmd)" % (
+                HUMAN_OK_MARKER, HUMAN_OK_MARKER, HUMAN_OK_MARKER)
+        else:
+            pfx_hint = "`%s `" % HUMAN_OK_MARKER
         reason += (" This host cannot prompt the human from a hook, so ask them in chat; when they say yes, run the "
-                   "command again with `%s ` in front of it (the hook records that override)." % HUMAN_OK_MARKER)
+                   "command again with %s in front of it (the hook records that override)." % pfx_hint)
     elif "Spawning extra agents" in reason:
         reason += (" This host cannot prompt the human from a hook, so ask them in chat; use an installed uak-* "
                    "specialist, or set \"Spawning extra agents\" to Always allow on the Project rules page of the "
@@ -4325,18 +4638,32 @@ def start_folder_note(project, cwd):
             "and the rules are written from %s." % (here, ws, extra, ws))
 
 
+def _uak_cmd_path(project, cwd=None):
+    """Project-relative launcher path (`AgentKit/tools/uak`, or `<proj>/AgentKit/tools/uak` from a parent workspace)."""
+    base = os.path.join(project.agentkit_dir, "tools", "uak")
+    if cwd:
+        try:
+            rel = os.path.relpath(base, cwd).replace("\\", "/")
+            if rel and not rel.startswith(".."):
+                return rel
+        except ValueError:
+            pass
+    return "AgentKit/tools/uak"
+
+
 def _session_context(project, session=None, crashes=None, cwd=None):
     """Short context for the start of a session: what the hooks enforce, delegation, VCS login, editor state, new
     crashes since the last session, the task timer. Its first line is the sign that the hooks run at all: the
     instructions tell an agent that did not get it to stop and tell the human (hooks load only in some folders)."""
     session = load_session(project) if session is None else session
+    uak_bin = _uak_cmd_path(project, cwd)
     lines = ["UE AgentKit %s hooks are active for this project." % UAK_VERSION]
     note = start_folder_note(project, cwd)
     if note:
         lines.append(note)
     if shown_crashes(crashes):
-        lines.append("NEW CRASH not looked at yet: %s. Run `uak logs --crash` first (error and call stack; it marks "
-                     "them seen) and tell the human before anything else." % "; ".join(crash_lines(crashes)))
+        lines.append("NEW CRASH not looked at yet: %s. Run `%s logs --crash` first (error and call stack; it marks "
+                     "them seen) and tell the human before anything else." % ("; ".join(crash_lines(crashes)), uak_bin))
     delegation = str(cfg_get(project.config, "delegation") or "flexible")
     autonomy = str(cfg_get(project.config, "autonomy") or "balanced")
     spawn_agents = str(cfg_get(project.config, "spawn_agents") or "ask").strip().lower()
@@ -4361,14 +4688,14 @@ def _session_context(project, session=None, crashes=None, cwd=None):
     if not off:
         lines.append("Hooks deny edits to binary assets, build products, Saved/, engine files and AgentKit's generated "
                      "files, ask before a version control command that publishes or throws work away (and before one "
-                     "they do not know to be harmless), and log touched files (`uak touched`).")
+                     "they do not know to be harmless), and log touched files (`%s touched`)." % uak_bin)
     else:
-        lines.append("Hooks enforce the project's active rules and log touched files (`uak touched`); switched off "
-                     "for this project: %s (`uak rules` lists what is active)."
-                     % ", ".join(hook_rule_name(r) for r in off))
+        lines.append("Hooks enforce the project's active rules and log touched files (`%s touched`); switched off "
+                     "for this project: %s (`%s rules` lists what is active)."
+                     % (uak_bin, ", ".join(hook_rule_name(r) for r in off), uak_bin))
     if any(rules["lists"].get(k) for k in CUSTOM_RULE_LISTS):
-        lines.append("Owner project rules are active (`uak rules` lists never-touch/ask-first paths and commands; "
-                     "prompts from them are intentional, not kit bugs).")
+        lines.append("Owner project rules are active (`%s rules` lists never-touch/ask-first paths and commands; "
+                     "prompts from them are intentional, not kit bugs)." % uak_bin)
     if project.config_error:
         # 7.1: said at the start, not only when the first change is asked about
         lines.append("AgentKit/project.json cannot be read (%s): until the human re-runs AgentKit setup, the hooks "
@@ -4394,12 +4721,13 @@ def _session_context(project, session=None, crashes=None, cwd=None):
         pass
     if overlay_on(project):
         # 6.3: the status line is asked for here (and in the role files), not in the root guide, which has no room
-        lines.append("The owner watches the overlay window. At the start of each step of a task run `uak now "
+        lines.append("The owner watches the overlay window. At the start of each step of a task run `%s now "
                      "\"<what, 3 to 8 plain words>\" --why \"<why, up to 12 plain words>\"` (no file paths, no "
-                     "jargon; not for every file, not for a quick answer).")
-    lines.append("Task timer: %s. Start a new task with `uak start \"<task name>\"`; `uak touched --summary` "
-                 "gives the time and specialist runs for the report (the touched-files list)."
-                 % ("since %s" % session["task_started"] if session.get("task_started") else "starts now"))
+                     "jargon; not for every file, not for a quick answer)." % uak_bin)
+    lines.append("Task timer: %s. Start a new task with `%s start \"<task name>\"`; `%s touched --summary` "
+                 "gives the time and specialist runs for the report."
+                 % ("since %s" % session["task_started"] if session.get("task_started") else "starts now",
+                    uak_bin, uak_bin))
     try:
         last = handoff_line(project, session)
         if last:
@@ -4414,6 +4742,7 @@ def compaction_context(project, session, crashes):
     (AgentKit/tools/digest.md), then the current task, its changelist, crashes nobody has looked at, open items."""
     digest_path = os.path.join(project.agentkit_dir, "tools", "digest.md")
     guide = root_guide(project)[0]
+    uak_bin = _uak_cmd_path(project)
     try:
         digest = read_text(digest_path).strip()
     except (OSError, IOError):
@@ -4431,11 +4760,13 @@ def compaction_context(project, session, crashes):
         state += "; task changelist %s (`p4 edit -c %s FILE`)" % (cl["number"], cl["number"])
     lines.append(state + ".")
     if shown_crashes(crashes):
-        lines.append("NEW CRASH not looked at yet: %s. Run `uak logs --crash` first." % "; ".join(crash_lines(crashes)))
+        lines.append("NEW CRASH not looked at yet: %s. Run `%s logs --crash` first." % (
+            "; ".join(crash_lines(crashes)), uak_bin))
     items = _open_items(session)
     if items:
         lines.append("Open items: %s." % "; ".join("%d) %s" % (i, it["text"]) for i, it in enumerate(items, 1)))
-    lines.append("Full rules: %s. This reminder: AgentKit/tools/digest.md. Handoff note: `uak handoff`." % guide)
+    lines.append("Full rules: %s. This reminder: AgentKit/tools/digest.md. Handoff note: `%s handoff`." % (
+        guide, uak_bin))
     # the same sign as at session start: this text comes from the session-start hook, so the hooks run
     lines.append("UE AgentKit %s hooks are active for this project (this reminder came from them)." % UAK_VERSION)
     return "\n".join(lines)

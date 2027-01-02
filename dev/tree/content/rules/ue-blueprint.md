@@ -38,7 +38,7 @@ applies_to: ["Content/**"]
 - One responsibility per Blueprint; shared helpers in a function library (`BPFL_`), shared contracts in interfaces (`BPI_`).
 - Data-only Blueprints for variants of a class; Data Assets for pure data.
 - Collapse large graphs into functions; local variables over member variables for temporaries.
-- Layout and comment boxes follow the always-on `ue-blueprint-format` rule: execution left to right, no avoidable wire crossings, a comment box saying what and why on every significant group (more than about five nodes), a colour per box, no dead nodes left behind. It applies to the graphs you create or change, never to graphs you did not touch.
+- Layout and comment boxes follow the always-on `ue-graph-layout` rule (Branch-Row standard): straight L→R happy path on top, right-to-left alternate branches, dedicated `Return` per exit, local pure input columns, measured bounds (never `arrange_nodes`), color-coded what-and-why comment boxes on significant groups (> ~5 nodes), and zero dead nodes. Applies only to graphs you create or edit.
 
 ### Performance
 {% if bp_only %}

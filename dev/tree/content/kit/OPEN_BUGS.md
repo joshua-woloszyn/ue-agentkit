@@ -58,9 +58,6 @@ Keeping this file up to date (in the tree: `tree/content/kit/OPEN_BUGS.md`):
 - [3] the 7.1 fixes for Windows were not run on Windows - `overlay.py`, `uak.py` (`window_flags`) - that no
   terminal window flashes any more, that the Minimize button puts the window into the taskbar and brings it back,
   and the tooltips with "Fade under the cursor" rest on reasoning and on Linux runs (found in 7.1)
-- [2] the Housekeeper's shell deletes skip the owner's lists - `_decide_housekeeper` - its `rm` of a file in its own
-  area (a leftover `*.agentkit-new`, a scratch file) is allowed also where a never-touch entry names it; its edit
-  tool is refused there (review of 10.2)
 - [2] "Open a project's overlay by itself: off" does not hold for a project still on 10.1 - `app.py` (`_request`)
   - its hook sends a request the app cannot tell from the owner's own; the new-user help still says "opens by
   itself"; tabs from the last run open again at the app's start (review of 10.2)
@@ -190,9 +187,6 @@ Keeping this file up to date (in the tree: `tree/content/kit/OPEN_BUGS.md`):
   and 7.0)
 - [2] many `uak handoff --open` at once lose items (9 of 30 kept), `uak problems --add` (`uak report --add` until 7.7) gives duplicate numbers - no
   lock around the files (bug check of 6.8)
-- [2] moving or renaming the project loses every snapshot - `uak backup` (index lines hold full paths) (bug check
-  of 6.8)
-- [2] restoring a deleted script drops its "can run" bit - `uak backup` (`copyfile`) (bug check of 6.8)
 - [2] uninstall does not put files back byte for byte - setup - a line break at the end, blank lines dropped, JSON
   reformatted, Cursor's `"version"` line can go (bug check of 6.8)
 - [2] `--overwrite` leaves an old `.agentkit-new` copy - setup - doctor keeps warning, uninstall leaves it (bug
@@ -233,8 +227,6 @@ Keeping this file up to date (in the tree: `tree/content/kit/OPEN_BUGS.md`):
   engine's place is in `machine.json`) - shared files, a teammate who only synced (bug check of 7.0)
 - [2] the task undo can take the wrong first snapshot in the hour the clocks go back - `_backup_restore_task` (it
   sorts by the local time first) (new in 7.0)
-- [2] a snapshot just taken can be deleted by the tidy-up it starts - `_new_stamp`, `_prune_backups` - a stamp
-  used a second time (`-2`) sorts as text before older ones (bug check of 7.0)
 - [2] a damaged `machine.json` reads as "engine missing" with a hint that does not help - `uak` (bug check of 7.0)
 - [2] `uak touched --since` takes any text and compares it as text - `uak touched` (bug check of 7.0)
 - [2] `uak backup --restore FILE` on a full disk leaves the file half written and ends in a Python error listing -
@@ -259,8 +251,6 @@ Keeping this file up to date (in the tree: `tree/content/kit/OPEN_BUGS.md`):
   (bug check of 7.0)
 - [2] a pin's text default is left out of a graph export - graph plugin (`PinToJson`) - from reading only (bug
   check of 7.0)
-- [2] the bridge's log tool asks the editor to write out its log from the network thread - bridge
-  (`tool_log_tail`) - Unreal calls belong on the game thread; not seen to fail (bug check of 7.0)
 - [2] the question for the bridge and the graph plugin reads garbled - setup's wizard - "No = ... and also install
   AgentKitGraph" (bug check of 7.0)
 - [2] `uak test --help` gives 3600 s as the time limit; in the open editor a run stops at 1800 - `uak test` (bug
@@ -283,8 +273,6 @@ Keeping this file up to date (in the tree: `tree/content/kit/OPEN_BUGS.md`):
   restart the editor once (found in 7.1)
 - [2] a Windows path with backslashes inside `cmd /c "..."` run from a bash tool on Mac or Linux is judged as one
   odd file name - `uak hook` - a PowerShell call is judged right since 7.1 (found in 7.1)
-- [1] entries that mean "every file" are taken on the Project rules page - `hookrules.clean_entry` - `?*`, `*/*`
-  (only `.`, `*`, `**`, `/`, `*.*` are refused) (review of 10.2)
 - [1] with "Role limits" off the Housekeeper's delete of a leftover setup file is asked about - `_decide_stock`
   (review of 10.2)
 - [1] touched-files lists sent before 6.7 are not in the overlay's history - `note_touched_list` - the log carries

@@ -138,6 +138,8 @@ def dedupe(outputs):
                     for item in out.items:
                         if item not in prev.items:
                             prev.items.append(item)
+                    if out.owner not in prev.owner.split(","):
+                        prev.owner = prev.owner + "," + out.owner
                     continue
                 raise ValueError("conflicting outputs for %r (owners %s, %s)" % (k, prev.owner, out.owner))
             if out.owner not in prev.owner.split(","):

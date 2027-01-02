@@ -1,6 +1,6 @@
 ---
 name: uak-data-validation
-description: "Use when validating project assets with Unreal's Data Validation commandlet, authoring custom UEditorValidatorBase asset validators, or auditing hard-reference chains and Size Map memory/cook bloat (such as Blueprint Cast To BP_* pulling gigabytes into memory). Read-only by default; never deletes or resaves assets without approval."
+description: "Use when running Data Validation, authoring UEditorValidatorBase, or auditing hard-reference bloat."
 roles: [qa-engineer, blueprint-engineer, world-builder, tech-artist, build-tools-engineer]
 ---
 # Data Validation, Size Map and hard-reference audit
@@ -17,13 +17,13 @@ Preferred command (isolated `Saved/`, parses counts and failures, stores `{{ pat
 {{ paths.uak }} check --last assets         # re-read last result without re-running
 {{ paths.uak }} check refs                  # broken redirectors and missing package references
 ```
-- **Editor closed (headless):** `uak check assets` wraps `<EditorCmd> {{ paths.project }}{{ project.uproject }} -run=DataValidation -unattended -nopause -nosplash -nullrhi` (never start a headless editor while the interactive editor has this project open). Requires the `DataValidation` plugin enabled in `{{ project.uproject }}`.
+- **Editor closed (headless):** `{{ paths.uak }} check assets` wraps `<EditorCmd> {{ paths.project }}{{ project.uproject }} -run=DataValidation -unattended -nopause -nosplash -nullrhi` (never start a headless editor while the interactive editor has this project open). Requires the `DataValidation` plugin enabled in `{{ project.uproject }}`.
 {% else %}
 - **Plugin projects:** standalone `.uplugin` folders cannot run `UnrealEditor-Cmd -run=DataValidation` directly. Enable the plugin and `DataValidation` in a host game `.uproject`, then run `<EditorCmd> <Host>.uproject -run=DataValidation -unattended -nopause -nosplash -nullrhi` with the interactive editor closed.
 {% endif %}
 - **Important coverage note:** by default, headless `-run=DataValidation` runs C++ `UEditorValidatorBase` subclasses; Blueprint/Python validators only run headless if the project configured them to load for the commandlet. Say so in your report if only C++ validators ran.
 {% if editor_link %}
-- **Editor open (live):** ask the human to run **Tools > Validate Data** (or right-click a Content Browser folder > **Asset Actions > Validate Assets in Folder**){% if bridge %}, or invoke `unreal.get_editor_subsystem(unreal.EditorValidatorSubsystem).validate_assets_with_settings(assets, settings)` on one folder at a time via `uak py --live`{% endif %}.
+- **Editor open (live):** ask the human to run **Tools > Validate Data** (or right-click a Content Browser folder > **Asset Actions > Validate Assets in Folder**){% if bridge, ue5 %}, or invoke `unreal.get_editor_subsystem(unreal.EditorValidatorSubsystem).validate_assets_with_settings(assets, settings)` on one folder at a time via `{{ paths.uak }} py --live`{% endif %}.
 {% endif %}
 
 ## 2. Author project validators (`UEditorValidatorBase`)

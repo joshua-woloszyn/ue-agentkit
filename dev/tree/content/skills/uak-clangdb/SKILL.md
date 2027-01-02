@@ -1,6 +1,6 @@
 ---
 name: uak-clangdb
-description: "Use when clangd, clang-tidy or an LSP-based editor or agent needs to understand the project's C++ (go to definition, find references, diagnostics) - generating or refreshing compile_commands.json after adding files or modules, pointing clangd at it, or fixing clangd problems such as missing generated.h headers, PCH errors or unknown MSVC flags."
+description: "Use when generating or fixing compile_commands.json via uak clangdb for clangd/LSP diagnostics."
 requires: [cpp]
 ---
 # compile_commands.json for clangd and tools

@@ -38,8 +38,8 @@ Companion reference for `{{ paths.agentkit }}roles/kit-doctor.md`. Read-only: in
   - Folder guides: `Source/AGENTS.md` and `Config/AGENTS.md` where present{% if vcs_local %} (or `{{ paths.agentkit }}folders/` when versioned){% endif %}.
   - Host caps: Codex 32 KiB per `AGENTS.md` directory chain; Antigravity 24,000 bytes per rule/role file; Devin & Windsurf 12,000 characters per rule file.
 - **Editor link & read-only MCP walls:**
-  - `{{ editor_link_status_line }}`
-  - Rewritten `Saved/Config/` editor ini files after tests mean a headless editor ran beside an open editor: check `uak --version` (4.3+ blocks a second editor unless `--headless` or `--force`).
+  - {{ editor_link_status_line }}
+  - Rewritten `Saved/Config/` editor ini files after tests mean a headless editor ran beside an open editor: check `{{ paths.uak }} --version` (4.3+ blocks a second editor unless `--headless` or `--force`).
 {% if mcp_walls_full %}
   - Full read-only MCP wall ({{ mcp_walls_full }}): {% if mcp_walls_hooked %}hooks and {% endif %}read-only tool lists cover editor MCP under any name{% if !mcp_walls_hooked %} (hooks not installed here){% endif %}.
 {% endif %}

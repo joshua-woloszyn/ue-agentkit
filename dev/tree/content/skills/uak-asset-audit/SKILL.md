@@ -1,6 +1,6 @@
 ---
 name: uak-asset-audit
-description: "Use when asked to audit Content assets - naming-convention violations (BP_, SM_, M_, MI_, T_ style prefixes), assets nothing references, or leftover redirectors - by querying the Asset Registry from editor Python (live over the AgentKitBridge link, or headless) or through the native editor toolsets. Read-only - never deletes, renames, moves or resaves assets without explicit human approval."
+description: "Use when auditing Content assets for naming prefixes, unreferenced orphans, and redirectors. Read-only."
 requires: [editor_link]
 ---
 # Asset audit (report-only)

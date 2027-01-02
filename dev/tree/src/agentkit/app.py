@@ -630,8 +630,13 @@ class Tab(object):
     # opening and closing ----------------------------------------------------------------------------------------
     def open(self, ovmod):
         """Acquire (or share) the project's overlay.lock, then create its Overlay."""
+        main_dir = hookrules.worktree_main_dir(self.project.dir)
         agentkit = os.path.join(self.project.dir, "AgentKit")
-        local = os.path.join(agentkit, ".local")
+        if not os.path.isdir(agentkit) and main_dir != os.path.abspath(self.project.dir):
+            alt_ak = os.path.join(main_dir, "AgentKit")
+            if os.path.isdir(alt_ak):
+                agentkit = alt_ak
+        local = hookrules.local_dir_for(self.project.dir)
         ok, why = self.app.acquire_project_lock(self.project, local)
         if not ok:
             self.why = why
@@ -1333,7 +1338,8 @@ class App(object):
             self.scan_label.configure(text="%s has no AgentKit/tools/uak.py: run setup first." % project.name)
             return
         page, inner = self.new_page()
-        run = OutputRun(self, page, inner, title, words, [self.ovmod.console_python(), uak] + uak_args, project.dir)
+        run = OutputRun(self, page, inner, title, words, [self.ovmod.console_python(), "-X", "utf8", uak] + uak_args,
+                        project.dir)
         self.output_run = run
         self.show_page(page)
         run.start()
@@ -1698,9 +1704,10 @@ class App(object):
         if tab not in self.tabs:
             return
         i = self.tabs.index(tab)
+        eff = tab.session or tab.effective_session()
         self.tabs.remove(tab)
-        if tab.session:
-            self.dismissed_sessions.setdefault(tab.project.key(), set()).add(tab.session)
+        if eff:
+            self.dismissed_sessions.setdefault(tab.project.key(), set()).add(eff)
         was = self.current is tab
         tab.close()
         self._remember_tabs()
@@ -3365,6 +3372,8 @@ class App(object):
                         except Exception:  # noqa: BLE001
                             pass
                 if req_session:
+                    if req_session in self.dismissed_sessions.get(p.key(), set()):
+                        return
                     self.open_tab(p, focus=(focus or select_only), session=req_session, raise_window=raise_win)
                     return
                 opened = self._check_concurrent_sessions(focus_new=focus, only_project=p, include_fresh=True)

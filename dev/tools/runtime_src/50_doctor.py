@@ -552,7 +552,7 @@ def _doctor_kit(checks, p):
     if any(f.startswith("antigravity") for f in found):
         _doctor_antigravity_hooks(checks, p)
     sh_hosts = []
-    for a, n in (("qwen", "Qwen Code"), ("factory", "Factory Droid"), ("goose", "Goose")):
+    for a, n in (("cursor", "Cursor"), ("qwen", "Qwen Code"), ("factory", "Factory Droid"), ("goose", "Goose")):
         if not any(f.startswith(a + " ") for f in found):
             continue
         if a == "qwen":
@@ -1036,7 +1036,9 @@ def _git_bash_found():
 # blocks.
 CLAUDE_AGENT_TYPE_VERSION = (2, 1, 69)
 CLAUDE_EXEC_FORM_VERSION = (2, 1, 139)
-CLAUDE_HOOK_TOOLS = ("Bash", "PowerShell", "Monitor", "Edit", "Write", "NotebookEdit")
+CLAUDE_HOOK_TOOLS = ("Bash", "PowerShell", "Monitor", "Edit", "Write", "NotebookEdit",
+                     "Agent", "Task", "SendMessage")
+CLAUDE_PRE_ONLY_TOOLS = ("EnterWorktree", "CronCreate", "RemoteTrigger", "ScheduleWakeup", "TaskStop")
 
 
 def claude_matcher_covers(matcher, tool):
@@ -1092,7 +1094,11 @@ def claude_roles_without_allowlist(p):
         if not text.startswith("---"):
             continue
         head = text.split("\n---", 1)[0]
-        if re.search(r"^disallowedTools:.*\bWrite\b", head, re.M) and not re.search(r"^tools:\s*\S", head, re.M):
+        dis_block = re.search(r"^disallowedTools:[ \t]*(.*?)(?=\n[A-Za-z_][\w-]*:|\Z)", head, re.M | re.S)
+        tools_block = re.search(r"^tools:[ \t]*(.*?)(?=\n[A-Za-z_][\w-]*:|\Z)", head, re.M | re.S)
+        has_write_deny = bool(dis_block and re.search(r"\bWrite\b", dis_block.group(1)))
+        has_tools = bool(tools_block and re.search(r"\S", tools_block.group(1)))
+        if has_write_deny and not has_tools:
             out.append(os.path.basename(path)[:-3])
     return out
 
@@ -1119,21 +1125,34 @@ def _doctor_claude_hooks(checks, p):
     handlers = claude_hook_handlers(p)
     if not handlers:
         return
-    missing = []
+    core_tools = ("Bash", "PowerShell", "Monitor", "Edit", "Write", "NotebookEdit")
+    missing_core = []
     for event in ("PreToolUse", "PostToolUse"):
-        for tool in CLAUDE_HOOK_TOOLS:
+        for tool in core_tools:
             if not any(e == event and claude_matcher_covers(m, tool) for _f, e, m, _h in handlers):
-                missing.append("%s %s" % (event, tool))
-    if missing:
+                missing_core.append("%s %s" % (event, tool))
+    missing_orch = []
+    for tool in ("Agent", "Task", "SendMessage") + CLAUDE_PRE_ONLY_TOOLS:
+        if not any(e == "PreToolUse" and claude_matcher_covers(m, tool) for _f, e, m, _h in handlers):
+            missing_orch.append("PreToolUse %s" % tool)
+    for tool in ("Agent", "Task", "SendMessage"):
+        if not any(e == "PostToolUse" and claude_matcher_covers(m, tool) for _f, e, m, _h in handlers):
+            missing_orch.append("PostToolUse %s" % tool)
+    if missing_core:
         _check(checks, "claude hooks", "warn", "the hook lines do not cover %s (made by an older AgentKit setup): "
                                                "commands Claude runs there skip the safety checks and the touched-"
-                                               "files log" % ", ".join(missing),
+                                               "files log" % ", ".join(missing_core),
                "Re-run AgentKit setup (Regenerate). On Windows, PowerShell is Claude Code's main shell.")
+    if missing_orch:
+        _check(checks, "claude hooks", "warn", "the hook lines do not cover %s (made by an older AgentKit setup): "
+                                               "subagent spawning, worktrees, or scheduled triggers can skip safety "
+                                               "checks" % ", ".join(missing_orch),
+               "Re-run AgentKit setup (Regenerate).")
     # the editor's MCP server under any name: the hook line for MCP tools, and the read-only roles' allowlist
     probe = "mcp__%s__call_tool" % EDITOR_PROXY_SERVER
     every_server = any(e == "PreToolUse" and claude_matcher_covers(m, probe) and
                        claude_matcher_covers(m, "mcp__any__tool") for _f, e, m, _h in handlers)
-    if not missing:
+    if not missing_core:
         _check(checks, "claude hooks", "ok", "cover edits and the shell tools (Bash, PowerShell, Monitor)%s"
                % (", and the tools of every MCP server" if every_server else ""))
     if not every_server:
@@ -1864,7 +1883,8 @@ class McpProxy(object):
 
     def dispatch(self, msg):
         if isinstance(msg, dict) and msg.get("method") == "initialize":
-            self.init_params = msg.get("params")
+            with self.state_lock:
+                self.init_params = msg.get("params")
             self.forward(msg, initialize=True)
             return
         if _request_ids(msg):
@@ -1888,9 +1908,10 @@ class McpProxy(object):
         with self.state_lock:
             self.client.session_id = None
             self.client.protocol_version = None
+            params = self.init_params or {}
         try:
             status, hdrs, msgs = self.client.post({"jsonrpc": "2.0", "id": rid, "method": "initialize",
-                                                   "params": self.init_params or {}}, expect_ids=[rid])
+                                                   "params": params}, expect_ids=[rid])
             resp = _find_response(msgs, rid)
             if resp is None or "error" in resp:
                 return False
@@ -1912,13 +1933,30 @@ class McpProxy(object):
                 answered.add(m.get("id"))
             self.emit(m)
 
-        with self.state_lock:
-            if initialize:
-                self.client.session_id = None
-                self.client.protocol_version = None
-            session_used = self.client.session_id
+        def _do_post():
+            with self.state_lock:
+                if initialize:
+                    self.client.session_id = None
+                    self.client.protocol_version = None
+                session_used_local = self.client.session_id
+            status_local, hdrs_local, msgs_local = self.client.post(msg, on_message=on_message, expect_ids=ids)
+            if initialize and 200 <= status_local < 300:
+                new_ver = None
+                for m in msgs_local:
+                    if _is_response(m) and isinstance(m.get("result"), dict):
+                        new_ver = m["result"].get("protocolVersion") or None
+                with self.state_lock:
+                    self.client.session_id = hdrs_local.get("mcp-session-id") or None
+                    if new_ver is not None:
+                        self.client.protocol_version = new_ver
+            return session_used_local, status_local, hdrs_local, msgs_local
+
         try:
-            status, hdrs, msgs = self.client.post(msg, on_message=on_message, expect_ids=ids)
+            if initialize:
+                with self.reinit_lock:
+                    session_used, status, hdrs, msgs = _do_post()
+            else:
+                session_used, status, hdrs, msgs = _do_post()
         except McpUnreachable as e:
             for rid in ids:
                 self._error(rid, -32000, "unreal-mcp: %s. Is the Unreal Editor running with its MCP server "
@@ -1929,18 +1967,11 @@ class McpProxy(object):
                 if rid not in answered:
                     self._error(rid, -32001, "unreal-mcp: %s" % e.message)
             return
-        if initialize and 200 <= status < 300:
-            new_ver = None
-            for m in msgs:
-                if _is_response(m) and isinstance(m.get("result"), dict):
-                    new_ver = m["result"].get("protocolVersion") or None
-            with self.state_lock:
-                self.client.session_id = hdrs.get("mcp-session-id") or None
-                if new_ver is not None:
-                    self.client.protocol_version = new_ver
         if status >= 300:
+            with self.state_lock:
+                has_init = self.init_params is not None
             if (status == 404 and session_used and not initialize and _retry
-                    and self.init_params is not None and self._reinitialize(session_used)):
+                    and has_init and self._reinitialize(session_used)):
                 return self.forward(msg, _retry=False)
             for m in msgs:
                 if _is_response(m):

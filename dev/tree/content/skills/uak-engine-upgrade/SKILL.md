@@ -1,6 +1,6 @@
 ---
 name: uak-engine-upgrade
-description: "Use when upgrading an Unreal project or plugin to a newer engine version (e.g., UE 5.4 to 5.8): pre-upgrade backup and VCS safety, updating EngineAssociation and Target.cs BuildSettings/IncludeOrderVersion, sweeping UE_DEPRECATED warnings against target headers, recompiling C++ and Blueprints, running Data Validation and cook smoke tests, and refreshing UE AgentKit setup."
+description: "Use when upgrading a UE project/plugin across versions: backups, Target.cs, deprecations, and validation."
 roles: [build-tools-engineer, systems-engineer, director]
 ---
 # Engine version upgrade and deprecation migration

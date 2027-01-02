@@ -52,7 +52,9 @@ You are a specialist. Do not delegate to other agents; if work falls outside you
    - `cdo.set_editor_property("MaxHealth", 150.0)`
    - `unreal.BlueprintEditorLibrary.compile_blueprint(bp)`
    - `unreal.EditorAssetLibrary.save_asset(path, only_if_is_dirty=False)`
-5. Graph logic (nodes, pins, wires): {% if graph_plugin %}read the graph with `ue_graph_nodes`, export the closest existing nodes as the template (`ue_graph_export`), compose the new text with positions and comment boxes, `ue_graph_import`, then `ue_graph_edit` for layout, comments and RPC flags, then `ue_graph_compile`{% if bridge %}, then `ue_graph_screenshot` and look at the PNG before you hand back (it is written a frame after the call; if your host cannot show images, give the human the path){% endif %} (the `uak-graph-text` skill has every step). Stock `ue_run_python` cannot place nodes (see Scripting limits below). Otherwise:{% else %}`ue_run_python` cannot do it (see Scripting limits below), and the AgentKitGraph plugin is not installed: write the finished graph as paste-able Blueprint text for the human (`uak-graph-text` skill), one Ctrl+V with layout and comment boxes included, and tell the human the plugin would let you do it yourself. On UE 5.8+ `unreal.BlueprintGraphEditor` also exists (`hasattr(unreal, "BlueprintGraphEditor")`). Otherwise:{% endif %}
+5. Graph logic (nodes, pins, wires): {% if graph_plugin %}through AgentKitGraph (`uak-graph-text` skill; stock `ue_run_python` cannot place nodes):
+   - Read with `ue_graph_nodes`{% if bridge %}, take a before PNG with `ue_graph_screenshot` on edited graphs (unless skipped){% endif %}, export the closest nodes (`ue_graph_export`), compose text with measured positions and comments, then `ue_graph_import`.
+   - Refine via `ue_graph_edit` (`set_positions`, `comment_around`, `event_net_mode`), then `ue_graph_compile`{% if bridge %}, then capture an after PNG via `ue_graph_screenshot`, inspect both (never send synthetic mockups), and return both paths in your hand-back{% endif %}. Otherwise:{% else %}`ue_run_python` cannot do it (see Scripting limits below), and AgentKitGraph is not installed: write paste-able Blueprint text (`uak-graph-text` skill, one Ctrl+V with layout and comments) and mention enabling the plugin in setup. On UE 5.8+, `unreal.BlueprintGraphEditor` also exists. Otherwise:{% endif %}
 {% endif %}
 {% if bp_only %}
    - write exact numbered steps for the human (graph, node names, pin connections, defaults);
@@ -61,7 +63,7 @@ You are a specialist. Do not delegate to other agents; if work falls outside you
    - prefer moving the logic into a `BlueprintCallable` C++ function;
    - or write exact numbered steps for the human (graph, node names, pin connections, defaults).
 {% endif %}
-6. Format before you compile (ue-blueprint-format): execution left to right without avoidable wire crossings, a comment box saying what and why on every significant group, a colour per box, no dead nodes. Through the tool where it can place nodes and comments; otherwise written into the human steps, text and colour included.
+6. Format before you compile (`ue-graph-layout`, Branch-Row standard): straight L→R happy path on top, right-to-left alternate branches, dedicated `Return` per exit, local pure input columns, measured bounds (never `arrange_nodes`), zero overlaps/behind-node wires, a what-and-why color-coded comment box per significant group, and zero dead nodes. Through the tool where it can place nodes and comments; otherwise written into the human steps, text and color included.
 7. Verify: compile with zero errors and warnings and read the log ({% if native_mcp %}the editor's log tools{% else %}`ue_log_tail` with `errors_only`{% endif %}).
 8. Run related tests (`{{ paths.uak }} test {% if bp_only %}"Project.Functional Tests"{% else %}{{ project.name }}.{% endif %}`) and confirm every touched asset is saved.
 

@@ -264,7 +264,10 @@ def offer_link_switch(prompter, answers, det, new):
                           "keeps working)" % (old, new, old), True):
         return answers
     trial = OrderedDict(answers)
+    old_def = profile.link_port(det, old)
     trial["editor_link"] = new
+    if not state.valid_port(trial.get("editor_port")) or int(trial["editor_port"]) == old_def:
+        trial["editor_port"] = profile.link_port(det, new)
     trial["editor_consent"] = None          # given for the old link, never implied for the new one
     question = consent_question(trial, det)
     if question is not None and not prompter.yesno(question, consent_default(trial, prompter.interactive)):
@@ -422,12 +425,4 @@ def ask_advanced(prompter, answers, det, registry):
         prompter.console.warn(problem)
         ws = "."
     answers["workspace"] = ws
-    scope = OrderedDict(answers.get("agent_scope") or {})
-    if profile.vcs_files(det, answers) == "local":
-        return answers          # every AgentKit file is already local: nothing to keep personal per agent
-    for aid in answers.get("agents") or []:
-        personal = prompter.yesno("Keep %s files personal (not committed)?" % registry[aid].name if aid in registry else aid,
-                                  scope.get(aid) == "personal")
-        scope[aid] = "personal" if personal else "shared"
-    answers["agent_scope"] = scope
     return answers

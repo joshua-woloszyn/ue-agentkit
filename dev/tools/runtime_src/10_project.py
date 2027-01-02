@@ -248,7 +248,25 @@ def locate_project_dir():
     here = os.path.dirname(os.path.abspath(__file__))
     if (os.path.basename(here).lower() == "tools"
             and os.path.basename(os.path.dirname(here)).lower() == "agentkit"):
-        return os.path.dirname(os.path.dirname(here))
+        from_file = os.path.dirname(os.path.dirname(here))
+        try:
+            cwd = os.getcwd()
+            wt_root, main_root = _git_worktree_main(cwd)
+            if wt_root and main_root:
+                ff_real = os.path.realpath(from_file)
+                ff_norm = os.path.normcase(ff_real)
+                wt_norm = os.path.normcase(wt_root).rstrip(os.sep)
+                main_norm = os.path.normcase(main_root).rstrip(os.sep)
+                in_wt = (ff_norm == wt_norm or ff_norm.startswith(wt_norm + os.sep))
+                in_main = (ff_norm == main_norm or ff_norm.startswith(main_norm + os.sep))
+                if in_main and not in_wt:
+                    rel_in_repo = os.path.relpath(ff_real, main_root)
+                    cand = os.path.normpath(os.path.join(wt_root, rel_in_repo))
+                    if os.path.isdir(cand):
+                        return os.path.abspath(cand)
+        except (OSError, ValueError):
+            pass
+        return from_file
     cur = os.path.abspath(os.getcwd())
     while True:
         if (os.path.isfile(os.path.join(cur, "AgentKit", "project.json"))
@@ -304,6 +322,30 @@ def _git_worktree_main(path):
             return None, None
         cur = parent
     return None, None
+
+
+def _worktree_main_project_dir(project_dir):
+    """Map a linked git worktree project dir back to its equivalent folder in the main repo, or return project_dir."""
+    pdir = os.path.abspath(project_dir)
+    wt_root, main_root = _git_worktree_main(pdir)
+    if wt_root and main_root:
+        try:
+            rel_wt = os.path.relpath(os.path.realpath(pdir), wt_root)
+            cand = os.path.normpath(os.path.join(main_root, rel_wt))
+            if os.path.isdir(cand):
+                return os.path.abspath(cand)
+        except (OSError, ValueError):
+            pass
+    return pdir
+
+
+def resolve_local_dir(project_dir):
+    """Unified AgentKit/.local path: maps linked git worktrees back to the main repo's AgentKit/.local when present."""
+    pdir = os.path.abspath(project_dir)
+    main_dir = _worktree_main_project_dir(pdir)
+    if main_dir != pdir and os.path.isdir(os.path.join(main_dir, "AgentKit")):
+        return os.path.join(main_dir, "AgentKit", ".local")
+    return os.path.join(pdir, "AgentKit", ".local")
 
 
 class Project(object):
@@ -961,12 +1003,45 @@ def list_editor_processes():
     return procs
 
 
+def _path_in_text(path_norm, text_norm):
+    """True when `path_norm` (forward-slashed, lowered) appears in `text_norm` at path/token boundaries."""
+    if not path_norm or not text_norm:
+        return False
+    return re.search(r'(?:^|[\s"\'=<>])%s(?=$|[\s"\'/\\,;:<>])' % re.escape(path_norm), text_norm) is not None
+
+
+def _cmdline_uproject_paths(cmdline_norm):
+    """Return explicit .uproject tokens that include a non-trivial directory component (forward-slashed, lowered)."""
+    paths = []
+    for m in re.finditer(r'(?:[^\s"\']+=)?"([^"]+)"|(?:[^\s"\']+=)?\'([^\']+)\'|(\S+)', cmdline_norm):
+        tok = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        if not tok:
+            continue
+        if m.group(3) and "=" in tok and not tok.startswith("/") and not re.match(r"^[a-z]:/", tok):
+            _, _, rhs = tok.partition("=")
+            tok = rhs.strip("\"'")
+        if tok.endswith(".uproject") and "/" in tok:
+            # './MyGame.uproject' has no real folder name; treat it like a bare filename
+            if tok.startswith("./") and "/" not in tok[2:]:
+                continue
+            paths.append(tok)
+    return paths
+
+
 def cmdline_mentions_project(cmdline, uproject):
     c = cmdline.replace("\\", "/").lower()
-    u = uproject.replace("\\", "/").lower()
-    if u in c:
+    u_raw = uproject.replace("\\", "/").lower()
+    u_norm = os.path.normpath(uproject).replace("\\", "/").lower()
+    if _path_in_text(u_raw, c) or (u_norm != u_raw and _path_in_text(u_norm, c)):
         return True
-    base = re.escape(os.path.basename(u))
+    explicit = _cmdline_uproject_paths(c)
+    if explicit:
+        for tok in explicit:
+            if tok == u_raw or os.path.normpath(tok).replace("\\", "/").lower() == u_norm:
+                return True
+        # Command line explicitly names another project's full .uproject path: never fall back to basename.
+        return False
+    base = re.escape(os.path.basename(u_norm))
     return re.search(r'(^|[\s"\'/=])%s(["\'\s]|$)' % base, c) is not None
 
 
@@ -1005,25 +1080,40 @@ _UNREAL_ALL_WIN_NAMES = (
 _WERFAULT_PID_RX = _rx(r"(?:^|\s)[/-]p\s+(\d+)\b", re.I)
 
 
+def _pid_start_time(pid):
+    """Best-effort Unix epoch start time of `pid` (Linux /proc; None when unavailable)."""
+    if IS_WINDOWS:
+        return None
+    try:
+        return float(os.stat("/proc/%d" % int(pid)).st_mtime)
+    except (OSError, ValueError):
+        return None
+
+
 def _list_all_unreal_processes():
-    """Return [{"pid", "ppid", "name", "cmdline"}] for Unreal Editor, commandlets, CrashReportClient, and WerFault."""
+    """Return [{"pid", "ppid", "name", "cmdline", "started"}] for Unreal Editor, commandlets, CrashReportClient, and WerFault."""
     rows = []
     if IS_WINDOWS:
         filt = " OR ".join("Name=''%s''" % n for n in _UNREAL_ALL_WIN_NAMES)
         script = ("Get-CimInstance -ClassName Win32_Process -Filter '%s' | "
-                  "ForEach-Object { [string]$_.ProcessId + '|' + [string]$_.ParentProcessId + '|' + "
-                  "[string]$_.Name + '|' + [string]$_.CommandLine }" % filt)
+                  "ForEach-Object { $s = if ($_.CreationDate) { "
+                  "[string][int64](New-TimeSpan -Start ([DateTime]'1970-01-01T00:00:00Z') "
+                  "-End $_.CreationDate.ToUniversalTime()).TotalSeconds } else { '' }; "
+                  "[string]$_.ProcessId + '|' + [string]$_.ParentProcessId + '|' + "
+                  "$s + '|' + [string]$_.Name + '|' + [string]$_.CommandLine }" % filt)
         rc, text = capture(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], timeout=30)
         if rc == 0:
             for line in text.splitlines():
-                parts = line.split("|", 3)
-                if len(parts) == 4 and parts[0].strip().isdigit():
+                parts = line.split("|", 4)
+                if len(parts) == 5 and parts[0].strip().isdigit():
                     ppid = int(parts[1].strip()) if parts[1].strip().isdigit() else 0
+                    started = float(parts[2].strip()) if parts[2].strip().isdigit() else None
                     rows.append({
                         "pid": int(parts[0].strip()),
                         "ppid": ppid,
-                        "name": parts[2].strip(),
-                        "cmdline": parts[3].strip(),
+                        "started": started,
+                        "name": parts[3].strip(),
+                        "cmdline": parts[4].strip(),
                     })
             return rows
         if which("wmic"):
@@ -1045,6 +1135,7 @@ def _list_all_unreal_processes():
                         cur["name"] = name
                         cur.setdefault("ppid", 0)
                         cur.setdefault("cmdline", "")
+                        cur.setdefault("started", None)
                 if cur.get("pid"):
                     rows.append(cur)
         return rows
@@ -1057,9 +1148,11 @@ def _list_all_unreal_processes():
         m = rx.search(parts[2].split(" -")[0])
         if not m:
             continue
+        pid = int(parts[0])
         rows.append({
-            "pid": int(parts[0]),
+            "pid": pid,
             "ppid": int(parts[1]) if parts[1].isdigit() else 0,
+            "started": _pid_start_time(pid),
             "name": m.group(1),
             "cmdline": parts[2].strip(),
         })
@@ -1067,40 +1160,43 @@ def _list_all_unreal_processes():
 
 
 def _crash_dir_matches_project(cmdline, project):
-    """True when a CrashReportClient command line points to a crash folder whose CrashContext belongs to `project`."""
+    """True when a CrashReportClient command line points to `project`'s full path or a crash folder whose
+    CrashContext.runtime-xml explicitly names `project`'s full path / .uproject (never bare project name alone)."""
     if not cmdline:
         return False
-    pdir = project.dir.replace("\\", "/").lower().rstrip("/")
-    pname = (project.name or "").lower()
-    if pdir and pdir in cmdline.replace("\\", "/").lower():
+    c_norm = cmdline.replace("\\", "/").lower()
+    pdir = os.path.normpath(project.dir).replace("\\", "/").lower().rstrip("/")
+    u_norm = os.path.normpath(project.uproject).replace("\\", "/").lower() if project.uproject else ""
+    if pdir and _path_in_text(pdir, c_norm):
         return True
-    if project.uproject and cmdline_mentions_project(cmdline, project.uproject):
-        return True
-    if pname and re.search(r'(?:^|[\s"\'/=:\\-])(?:ue-)?%s(?=["\'\s/\\,;.]|$)' % re.escape(pname),
-                           cmdline, re.I):
+    if u_norm and _path_in_text(u_norm, c_norm):
         return True
     # Check any crash folder path token on the command line for CrashContext.runtime-xml
-    for tok in re.findall(r'"([^"]+)"|(\S+)', cmdline):
-        cand = (tok[0] or tok[1] or "").strip().rstrip("\\/")
+    for m in re.finditer(r'(?:[^\s"\']+=)?"([^"]+)"|(?:[^\s"\']+=)?\'([^\']+)\'|(\S+)', cmdline):
+        cand = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        if m.group(3) and "=" in cand and not cand.startswith("/") and not re.match(r"^[A-Za-z]:[\\/]", cand):
+            _, _, rhs = cand.partition("=")
+            cand = rhs.strip("\"'")
+        cand = cand.rstrip("\\/")
         if not cand or cand.startswith("-"):
             continue
         xml = os.path.join(cand, "CrashContext.runtime-xml") if os.path.isdir(cand) else ""
         if xml and os.path.isfile(xml):
             try:
                 with open(xml, "rb") as f:
-                    raw = f.read(16384)
-                head = raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8", "replace").lower()
+                    raw = f.read(32768)
+                head = raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8", "replace")
             except Exception:  # noqa: BLE001
                 head = ""
-            if head and ((pname and (("<gamename>ue-%s<" % pname) in head or ("<gamename>%s<" % pname) in head or
-                                     ("<projectname>%s<" % pname) in head)) or
-                         (pdir and pdir in head.replace("\\", "/"))):
+            head_norm = head.replace("\\", "/").lower()
+            if head_norm and ((pdir and _path_in_text(pdir, head_norm)) or
+                              (u_norm and _path_in_text(u_norm, head_norm))):
                 return True
     return False
 
 
 def list_project_unreal_processes(project):
-    """Project-scoped Unreal processes: [{"pid", "ppid", "name", "role", "cmdline", "target_pid"}].
+    """Project-scoped Unreal processes: [{"pid", "ppid", "name", "role", "cmdline", "target_pid", "started"}].
     Roles: 'editor', 'headless', 'crash_reporter', 'werfault'. Strictly limited to `project`."""
     if not project.uproject:
         return []
@@ -1115,35 +1211,37 @@ def list_project_unreal_processes(project):
         cmd = str(row.get("cmdline") or "")
         pid = int(row.get("pid") or 0)
         ppid = int(row.get("ppid") or 0)
+        started = row.get("started")
         if not pid:
             continue
         if low.startswith(("unrealeditor-cmd", "ue4editor-cmd")):
             if cmdline_mentions_project(cmd, project.uproject):
                 out.append({"pid": pid, "ppid": ppid, "name": name, "role": "headless",
-                            "cmdline": cmd, "target_pid": None})
+                            "cmdline": cmd, "target_pid": None, "started": started})
                 project_pids.add(pid)
         elif low.startswith(("unrealeditor", "ue4editor")):
             if cmdline_mentions_project(cmd, project.uproject):
                 role = "headless" if _NON_INTERACTIVE_RX.search(cmd) else "editor"
                 out.append({"pid": pid, "ppid": ppid, "name": name, "role": role,
-                            "cmdline": cmd, "target_pid": None})
+                            "cmdline": cmd, "target_pid": None, "started": started})
                 project_pids.add(pid)
         elif low.startswith("crashreportclient"):
-            deferred_crash.append((pid, ppid, name, cmd))
+            deferred_crash.append((pid, ppid, name, cmd, started))
         elif low.startswith("werfault"):
-            deferred_wer.append((pid, ppid, name, cmd))
-    for pid, ppid, name, cmd in deferred_crash:
+            deferred_wer.append((pid, ppid, name, cmd, started))
+    for pid, ppid, name, cmd, started in deferred_crash:
         attached = ppid if ppid in project_pids else None
         if attached is not None or _crash_dir_matches_project(cmd, project):
             out.append({"pid": pid, "ppid": ppid, "name": name, "role": "crash_reporter",
-                        "cmdline": cmd, "target_pid": attached})
+                        "cmdline": cmd, "target_pid": attached, "started": started})
             project_pids.add(pid)
-    for pid, ppid, name, cmd in deferred_wer:
+    for pid, ppid, name, cmd, started in deferred_wer:
         m = _WERFAULT_PID_RX.search(cmd)
         target = int(m.group(1)) if m else None
         if (target and target in project_pids) or ppid in project_pids:
             out.append({"pid": pid, "ppid": ppid, "name": name, "role": "werfault",
-                        "cmdline": cmd, "target_pid": target or (ppid if ppid in project_pids else None)})
+                        "cmdline": cmd, "target_pid": target or (ppid if ppid in project_pids else None),
+                        "started": started})
     return out
 
 

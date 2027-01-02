@@ -16,11 +16,13 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import traceback
 
 import unreal
 
+from . import settings
 from .mcp_server import Tool, ToolError
 
 INSTRUCTIONS = (
@@ -327,7 +329,7 @@ def execute_console(command):
     unreal.SystemLibrary.execute_console_command(editor_world(), command)
 
 
-def flush_log():
+def _flush_log_now():
     if hasattr(unreal, "log_flush"):  # UE 5.x
         try:
             unreal.log_flush()
@@ -336,6 +338,22 @@ def flush_log():
             pass
     try:
         execute_console("FLUSHLOG")
+    except Exception:
+        pass
+
+
+def flush_log(bridge=None, on_game_thread=True, timeout=0.5):
+    """Flush Unreal's log buffer. Never touches `unreal` off the game thread: when called from the HTTP thread
+    (on_game_thread=False), marshals through bridge.dispatcher with a short timeout so a busy editor never stalls
+    ue_log_tail."""
+    if on_game_thread:
+        _flush_log_now()
+        return
+    disp = getattr(bridge, "dispatcher", None) if bridge is not None else None
+    if disp is None:
+        return
+    try:
+        disp.call(_flush_log_now, timeout)
     except Exception:
         pass
 
@@ -529,6 +547,8 @@ class _LogCapture(object):
         self.path = bridge.log_file()
         self.offset = 0
         if self.path:
+            # Flush buffered lines before recording offset so prior output does not leak into this capture.
+            flush_log()
             try:
                 self.offset = os.path.getsize(self.path)
             except OSError:
@@ -551,11 +571,12 @@ class BridgeContext(object):
     touched on the game thread.
     """
 
-    def __init__(self, bridge_version, host="127.0.0.1", port=0, mcp_path="/mcp"):
+    def __init__(self, bridge_version, host="127.0.0.1", port=0, mcp_path="/mcp", dispatcher=None):
         self.bridge_version = bridge_version
         self.host = host
         self.port = port
         self.mcp_path = mcp_path
+        self.dispatcher = dispatcher
         self.project_dir = project_dir()
         self.project_name = project_name()
         self.log_dir = project_log_dir()
@@ -912,7 +933,7 @@ def tool_log_tail(bridge, args, call):
             offset = int(offset)
         except (TypeError, ValueError):
             raise ToolError("'offset' must be an integer byte offset")
-        flush_log()
+        flush_log(bridge, on_game_thread=False)
         note = ""
         if errors_only:
             # everything after the offset is searched first (up to ERRORS_SCAN_BYTES), then cut to `count` lines of
@@ -1156,7 +1177,7 @@ _CAPTURE_QUEUE = []
 
 
 def screenshot_dir(bridge):
-    return os.path.join(bridge.project_dir, "AgentKit", ".local", "screenshots")
+    return os.path.join(settings.local_dir(bridge.project_dir), "screenshots")
 
 
 def _file_part(text, fallback):
@@ -1260,7 +1281,10 @@ class _GraphCapture(object):
         self.waited = 0.0
         self.handle = None
         self.started = 0.0
+        self.last_tick = 0.0
         self.done = False
+        self.error = ""
+        self.event = threading.Event()
 
     def focus(self):
         """FocusGraph: opens the graph's tab in front (and fits the view). Raises ToolError when it fails."""
@@ -1273,7 +1297,9 @@ class _GraphCapture(object):
         """Run now: focus the graph unless the tool call already did, then count ticks. Raises when it cannot."""
         if not self.focused:
             self.focus()
-        self.started = time.time()
+        now = time.time()
+        self.started = now
+        self.last_tick = now
         self.handle = unreal.register_slate_post_tick_callback(self.on_tick)
 
     def on_tick(self, delta_seconds):
@@ -1281,6 +1307,7 @@ class _GraphCapture(object):
             return
         try:
             self.ticks += 1
+            self.last_tick = time.time()
             try:
                 self.waited += max(0.0, float(delta_seconds))
             except (TypeError, ValueError):
@@ -1313,6 +1340,7 @@ class _GraphCapture(object):
         if self.done:
             return
         self.done = True
+        self.error = error or ""
         if self.handle is not None:
             try:
                 unreal.unregister_slate_post_tick_callback(self.handle)
@@ -1330,8 +1358,20 @@ class _GraphCapture(object):
                     handle.write("%s\n" % error)
             except (IOError, OSError):
                 pass
+        self.event.set()
         if start_next:
             _start_next_capture()
+
+
+_CAPTURE_EVENTS = {}
+
+
+def _remember_capture(path, capture):
+    _CAPTURE_EVENTS[path] = capture
+    if len(_CAPTURE_EVENTS) > 32:
+        for old_path in list(_CAPTURE_EVENTS.keys())[:-16]:
+            if _CAPTURE_EVENTS[old_path].done:
+                _CAPTURE_EVENTS.pop(old_path, None)
 
 
 def _start_next_capture():
@@ -1354,10 +1394,14 @@ def tool_graph_screenshot(bridge, args, call):
     bp = _load_blueprint(asset_path)
     zoom = args.get("zoom_to_fit")
     zoom = True if zoom is None else bool(zoom)
+    now = time.time()
     head = _CAPTURE_QUEUE[0] if _CAPTURE_QUEUE else None
-    if head is not None and head.ticks == 0 and head.started and time.time() - head.started > SCREENSHOT_STUCK_SECONDS:
-        head.finish("the editor never ran this capture's tick callback (%d s): take the screenshot again"
-                    % SCREENSHOT_STUCK_SECONDS)
+    if head is not None and head.started:
+        stuck_zero = (head.ticks == 0 and now - head.started > SCREENSHOT_STUCK_SECONDS)
+        stuck_stalled = (head.ticks > 0 and head.last_tick and now - head.last_tick > SCREENSHOT_STUCK_SECONDS)
+        if stuck_zero or stuck_stalled:
+            head.finish("the editor stopped ticking this capture (%d s): take the screenshot again"
+                        % SCREENSHOT_STUCK_SECONDS)
     if len(_CAPTURE_QUEUE) >= SCREENSHOT_MAX_QUEUED:
         raise ToolError("%d graph screenshots are already waiting to be captured; wait for their PNGs, then call "
                         "again." % len(_CAPTURE_QUEUE))
@@ -1382,11 +1426,13 @@ def tool_graph_screenshot(bridge, args, call):
         protected.update((item.path, _error_path(item.path)))
     _prune_screenshots(folder, protected, _screenshots_keep())
     _CAPTURE_QUEUE.append(capture)
+    _remember_capture(path, capture)
     if not ahead:
         try:
             capture.start()
         except Exception:
             _CAPTURE_QUEUE.remove(capture)
+            _CAPTURE_EVENTS.pop(path, None)
             raise
     if ahead:
         when = ("%d earlier screenshot%s %s still being captured, one at a time: the editor opens this graph and "
@@ -1440,6 +1486,41 @@ TOOL_TIMEOUTS = {
     "ue_run_python": 300.0,
     "ue_find_assets": 120.0,
     "ue_selected": 30.0,
+}
+
+
+def _after_graph_screenshot(args, is_error, text):
+    """HTTP-thread post-step: when wait=True, block on the capture's completion Event without blocking the game thread."""
+    if is_error or not args.get("wait"):
+        return is_error, text
+    try:
+        doc = json.loads(text)
+    except (TypeError, ValueError):
+        return is_error, text
+    path = doc.get("path") if isinstance(doc, dict) else ""
+    capture = _CAPTURE_EVENTS.get(path)
+    if capture is None:
+        return is_error, text
+    ahead = int(doc.get("queued") or 0)
+    wait_seconds = min(60.0, 15.0 + 5.0 * max(0, ahead))
+    capture.event.wait(wait_seconds)
+    if capture.done:
+        if capture.error:
+            doc["ok"] = False
+            doc["ready"] = False
+            doc["error"] = capture.error
+            doc["note"] = "Graph screenshot failed: %s" % capture.error
+            return True, json.dumps(doc, indent=2, ensure_ascii=False, default=str)
+        doc["ready"] = True
+        doc["note"] = ("PNG written at 'path'. Hosts that can read images (Claude Code's Read tool) can open the PNG "
+                       "and look at it; otherwise give the path to the human.")
+        return False, json.dumps(doc, indent=2, ensure_ascii=False, default=str)
+    doc["note"] = ("Capture did not finish within %.0fs; still queued. " % wait_seconds) + str(doc.get("note") or "")
+    return False, json.dumps(doc, indent=2, ensure_ascii=False, default=str)
+
+
+TOOL_AFTER_DISPATCH = {
+    "ue_graph_screenshot": _after_graph_screenshot,
 }
 
 TOOL_SPECS = (
@@ -1556,15 +1637,18 @@ TOOL_SPECS = (
     ("ue_graph_screenshot", "Screenshot a Blueprint graph",
      "Open the graph in the Blueprint editor (its window comes to the front), fit the view to all nodes, and save a "
      "PNG of the graph a few frames later under AgentKit/.local/screenshots/ (it keeps the newest %d files). "
-     "Returns at once with the PNG path and ready=false: the file appears within about a second, so poll for it. "
-     "Several calls are captured one at a time in call order, about a second each ('queued' says how many are "
-     "ahead). Hosts that can read images (Claude Code's Read tool) can open it; otherwise give the path to the "
-     "human. Needs the AgentKitGraph plugin and a visible editor window." % _screenshots_keep(),
+     "Returns at once with the PNG path and ready=false unless wait=true: the file appears within about a second, so "
+     "poll for it (or pass wait=true). Several calls are captured one at a time in call order, about a second each "
+     "('queued' says how many are ahead). Hosts that can read images (Claude Code's Read tool) can open it; otherwise "
+     "give the path to the human. Needs the AgentKitGraph plugin and a visible editor window." % _screenshots_keep(),
      _schema({"asset_path": {"type": "string", "description": "Blueprint asset, e.g. /Game/Characters/BP_Hero."},
               "graph": {"type": "string", "description": "Graph name from ue_graph_list (default: the first)."},
               "zoom_to_fit": {"type": "boolean", "default": True,
                               "description": "Fit the view to all nodes first (default true); false keeps the "
-                                             "current view."}},
+                                             "current view."},
+              "wait": {"type": "boolean", "default": False,
+                       "description": "Wait until the PNG is written (up to ~15s) and return ready=true "
+                                      "(default false returns immediately)."}},
              ["asset_path"]), tool_graph_screenshot, True, _ACTION),
     ("ue_run_tests", "Run automation tests",
      "Start Automation tests in the running editor ('Automation RunTests <filter>'). "
@@ -1589,5 +1673,6 @@ def build_tools(bridge):
             game_thread=game_thread,
             timeout=TOOL_TIMEOUTS.get(name),
             annotations=dict(annotations),
+            after_dispatch=TOOL_AFTER_DISPATCH.get(name),
         ))
     return tools

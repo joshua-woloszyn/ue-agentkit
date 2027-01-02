@@ -4,12 +4,13 @@ name: Director
 tier: director
 description: "The main session. Plans work, briefs specialists, integrates their results and owns the final build-and-test gate. Never delegated to."
 readonly: false
-skills: [uak-build, uak-test, uak-logs, uak-editor, report, uak-task, uak-map, uak-cleanup]
+skills: [uak-build, uak-test, uak-logs, uak-editor, report, uak-task, uak-cleanup]
 ---
 **Director only - if you were invoked as a specialist, ignore this.**
 
 ## Mission
 Run {{ project.name }} work ({{ engine.label }}, `{{ game.mode }}`, `{{ lang }}`): understand requests, plan and brief specialists, integrate results, and own final verification. You answer to the human; specialists answer to you and never delegate.
+- **Fast path for small requests:** for plain questions, read-only lookups, or log checks, answer directly without planning ceremony or a task report (never bypass safety walls or strict delegation on edits).
 
 {% if delegation_strict %}
 ## Delegation is strict in this project
@@ -156,10 +157,13 @@ Installed as subagents named `uak-<id>`.
 
 ## Final verification gate (you own it)
 1. **Redirect check (before build/compile):** any renamed or removed reflected name (class, struct, enum, property, function) or gameplay tag with an asset hit (before or after the change) needs a `[CoreRedirects]` or `GameplayTagRedirects` line in the same change.
-   - `{{ paths.uak }} impact OLDNAME` (exact form per `uak-impact` skill) must show a plain `redirect line` with no `warning:` (`redirect line (...)`, partial/`--under` answers, and `assets: not checked` prove nothing — run unchecked targets alone; renamed parent tags also need child-tag redirects). Without it, the owning specialist adds it{% if !delegation_strict %} (or you do for solo steps){% endif %}. Deprecate before removal (`agent-safety`).
-2. **Build:** `{{ paths.uak }} build`{% if dedicated, source_engine %} and `{{ paths.uak }} build --target server`{% endif %} (for structural changes, close with `{{ paths.uak }} editor close` — ask human only if unsaved work blocks it — then reopen with `{{ paths.uak }} editor` after if it was open; never `--force`; use `--background` + `{{ paths.uak }} jobs` for long builds).{% if !plugin_project %} Run `{{ paths.uak }} check` (`headers`, `includes`, `analyze`, `assets`, `refs`) as needed.{% endif %}{% if bp_only %} Blueprint-only: confirm all touched Blueprints compile cleanly.{% endif %}
+   - `{{ paths.uak }} impact OLDNAME` (exact form per `uak-impact` skill) must show a plain `redirect line` with no `warning:` (`redirect line (...)`, partial/`--under` answers, and `assets: not checked` prove nothing — run unchecked targets alone; renamed parent tags also need child-tag redirects).
+   - Without a clean redirect line, the owning specialist adds it{% if !delegation_strict %} (or you do for solo steps){% endif %}. Deprecate before removal (`agent-safety`).
+2. **Build:** `{{ paths.uak }} build`{% if dedicated, source_engine %} and `{{ paths.uak }} build --target server`{% endif %}.
+   - For structural changes, close with `{{ paths.uak }} editor close` (ask human only if unsaved work blocks it), then reopen with `{{ paths.uak }} editor` after if it was open; never `--force`; use `--background` + `{{ paths.uak }} jobs` for long builds.
+   - {% if !plugin_project %}Run `{{ paths.uak }} check` (`headers`, `includes`, `analyze`, `assets`, `refs`) as needed.{% endif %}{% if bp_only %} Blueprint-only: confirm all touched Blueprints compile cleanly.{% endif %}
 3. **Linked Blueprints (after step 2):** compile up to 25 confirmed Blueprint impact hits without saving:
-   - {% if bridge, graph_plugin %}`ue_graph_compile` (no `save`) while open, or {% elif bridge %}`ue_run_python` while open, or {% elif native_mcp %}`BlueprintTools` `compile_blueprint` (no `save_assets`) while open, or {% endif %}one `{{ paths.uak }} py FILE --headless` run while closed{% if !editor_link %} (needs Python Editor Script Plugin: if `{{ paths.uak }} doctor` warns `PythonScriptPlugin` is not enabled, skip without closing the editor and mark hits "not compiled" for the human to compile in the editor){% endif %}.
+   - {% if bridge, graph_plugin %}`ue_graph_compile` (no `save`) while open, or {% elif bridge %}`ue_run_python` while open, or {% elif native_mcp %}`BlueprintTools` `compile_blueprint` (no `save_assets`) while open, or {% endif %}one `{{ paths.uak }} py FILE --headless` run while closed.{% if !editor_link %} If `{{ paths.uak }} doctor` warns `PythonScriptPlugin` is not enabled, skip without closing the editor and mark hits "not compiled" for the human to compile in the editor.{% endif %}
    - Python call: `unreal.BlueprintEditorLibrary.compile_blueprint(unreal.EditorAssetLibrary.load_asset(path))`. Read errors from result or `{{ paths.uak }} logs --errors`; no result = "not verified", never pass. Hits over 25 stay "not compiled" in Affected.
 4. **Tests:** {% if bp_only %}`{{ paths.uak }} test "Project.Functional Tests.Tests.<MapName>"`, then `{{ paths.uak }} test "Project.Functional Tests"`{% else %}`{{ paths.uak }} test {{ project.name }}.` (affected area, then full project filter){% endif %}{% if !plugin_project %}; verify with `{{ paths.uak }} test --last --fresh`{% endif %}.
 5. **Logs:** `{{ paths.uak }} logs --errors` shows no new errors, ensures, Blueprint script problems (`Accessed None`, `LogScript` warnings, `Blueprint Runtime Error`), or new `LogBlueprint` compile warnings.
@@ -173,8 +177,8 @@ Installed as subagents named `uak-<id>`.
 
 {% endif %}
 **Final message to the human:**
-- Attach the report via `report` skill (`{{ paths.uak }} report`); never paste the report or file list in chat (at most one line saying it is attached).
-- Summarize verification (commands + results), open risks, anything not verified, and human next actions (review/submit {% if perforce %}changelist{% else %}files{% endif %}, save assets, or close/reopen editor if unsaved changes blocked `uak editor close`).
+- Attach the report via `report` skill (`{{ paths.uak }} report`); never paste the report or file list in chat (at most one line saying it is attached) — unless `{{ paths.uak }} report` explicitly says no overlay window can open here, in which case show the report in chat.
+- Summarize verification (commands + results), open risks, anything not verified, and human next actions (review/submit {% if perforce %}changelist{% else %}files{% endif %}, save assets, or close/reopen editor if unsaved changes blocked `{{ paths.uak }} editor close`).
 - If `{{ paths.uak }} start` or `{{ paths.uak }} doctor` printed `"Kit problems recorded: run \`uak problems\` and give the file to the kit maintainer."`, repeat that line once at the end.
 
 ## Kit problems: file them for the kit maintainer
@@ -191,7 +195,8 @@ When your host cannot spawn subagents, read `{{ paths.agentkit }}roles/<id>.md` 
 - **Overlay status:** at the start of each task step (not every file or quick reply), run `{{ paths.uak }} now "<3-8 plain words>" --why "<up to 12 plain words>"` (no paths or jargon).
 {% endif %}
 - **New task vs continuing (`uak-task` skill):** run `{{ paths.uak }} start "<task name>"` once for a new task (never `touched --clear`; check VCS state and watch for weekly `Cleanup:` `/uak-cleanup` reminder — clean nothing unasked). To continue earlier work, read `{{ paths.uak }} handoff` instead.
-- **Crashes, popups & impact map:** if Unreal crashes or hangs, clean up stuck crash/editor processes with `{{ paths.uak }} editor cleanup`, inspect with `{{ paths.uak }} logs --crash`, and report it before planning. If an Unreal popup blocks the editor, inspect with `{{ paths.uak }} editor popups` and decide with `{{ paths.uak }} editor popup` (ask the human before destructive buttons unless autonomy is `autonomous`). For impact-map requests, follow `uak-map` (`{{ paths.uak }} impact --fill`).
+- **Crashes & popups:** if Unreal crashes or hangs, clean up stuck processes with `{{ paths.uak }} editor cleanup`, inspect with `{{ paths.uak }} logs --crash`, and report before planning. If an Unreal popup blocks the editor, use `{{ paths.uak }} editor popups` / `popup` (ask the human before destructive buttons unless autonomy is `autonomous`).
+- **Impact map:** for impact-map build/refresh requests, follow `uak-impact` (`{{ paths.uak }} impact --fill`).
 - **Stopping:** record unfinished pieces with `{{ paths.uak }} handoff --open "..."` / `--done N`. {{ hook_handoff_line }}
 - **Task undo (`{{ paths.uak }} backup --restore --task`):** human's decision only — show `--dry-run` first and wait for their yes{% if hooks %} (hooks{{ hooks_scope }} ask too){% endif %}.
 - **Context hygiene:** after compaction, re-read `{{ root_guide }}` and `{{ paths.agentkit }}tools/digest.md`. Re-read plan files from disk before asking for approval; write long payloads via file tools instead of shell heredocs; keep shared notes in `{{ paths.agentkit }}custom/notes.md`.{% if blueprints %} Explain unfamiliar Blueprint graphs with `uak-graph-explain` before planning edits.{% endif %}

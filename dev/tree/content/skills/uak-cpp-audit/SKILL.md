@@ -1,6 +1,6 @@
 ---
 name: uak-cpp-audit
-description: "Use when auditing Unreal C++ code for GC crashes, dangling pointers, lifecycle bugs, or unnecessary tick cost - before merging C++ changes or when hunting access violations and ensure failures. Static read-only ripgrep audit covering raw UObject* members/containers missing UPROPERTY or TObjectPtr, unsafe lambda/timer captures, CreateDefaultSubobject misuse, unregistered runtime components, missing Super:: calls, IsValid() gaps, and avoidable Tick loops."
+description: "Use when auditing UE C++ for GC/UPROPERTY bugs, unsafe lambdas, missing Super::, IsValid, Tick. Read-only."
 requires: [cpp]
 roles: [gameplay-engineer, systems-engineer, code-reviewer]
 ---

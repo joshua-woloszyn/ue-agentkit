@@ -1,6 +1,6 @@
 ---
 name: uak-graph-text
-description: "Use when you must create, change, lay out or comment Blueprint graph nodes, pins and wires on an engine without a native graph toolset: read and write graphs as the editor's copy-paste text through the AgentKitGraph plugin (ue_graph_* tools or unreal.AgentKitGraphLibrary), or write a paste-able text file for the human when the plugin is not installed. Covers the text format, the workflow, and the import pitfalls."
+description: "Use when reading, editing, laying out, or commenting Blueprint graphs via AgentKitGraph or graph text."
 requires: [blueprints]
 roles: [blueprint-engineer, gameplay-engineer, ui-engineer, gas-engineer, ai-engineer, network-engineer, qa-engineer, world-builder, tech-artist]
 ---
@@ -19,25 +19,25 @@ Editor Python (`bp = unreal.EditorAssetLibrary.load_asset("/Game/...")`; every c
 {% endif %}
 Workflow:
 {% if bridge %}
-1. Read first: `ue_graph_list` for the graph names, `ue_graph_nodes` for positions, pins and links.
+1. Read first: `ue_graph_list` for the graph names, `ue_graph_nodes` for positions, pins and links; on an edited graph, take a before screenshot with `ue_graph_screenshot` (unless the user asked to skip screenshots).
 2. Get a template: `ue_graph_export` of the existing nodes closest to what you need (a similar call, event, branch, variable get). Never write node text from memory: pin GUIDs, `PinType` fields, `MemberParent` and `MemberGuid` must be real.
-3. Compose the new text from the template (section 2), with the final positions and the comment boxes already in it, or add the boxes afterwards with `ue_graph_edit` `comment_around`.
+3. Compose the new text from the template (section 2), with measured Branch-Row positions and comment boxes already in it, or add the boxes afterwards with `ue_graph_edit` `comment_around`.
 4. `ue_graph_import` at an offset that keeps clear of existing nodes. Check the returned nodes' pins: a call to a function the Blueprint cannot see imports with no pins; an event that already exists in the graph is renamed or disabled.
 5. Re-set net flags on imported custom events (`ue_graph_edit` `event_net_mode`): import drops them.
-6. Layout: `ue_graph_edit` `arrange` for a first pass (execution left to right, data above), then `set_positions` for what still crosses, then `comment_around` for every significant group with its text and colour (ue-blueprint-format).
+6. Layout (`ue-graph-layout`, Branch-Row): place nodes with `ue_graph_edit` `set_positions` using measured bounds (avoid auto-arrange staircases; straight L→R happy path on top, right-to-left alternate branches, dedicated `Return` per exit, local pure input columns left/below consumers), then `comment_around` for every significant group with its what/why text and color.
 7. `ue_graph_compile` with `save: true`; fix every error; read warnings.
 8. Look at it with `ue_graph_screenshot`:
    - Opens the graph in the editor, fits it to the view (`zoom_to_fit`, default true), and writes a PNG under `{{ paths.agentkit }}.local/screenshots/` (keeps the newest 40 files; `UAK_SCREENSHOTS_KEEP` changes that; copy elsewhere to keep).
    - Capture happens a frame or two after returning (`ready: false`), queued one at a time (~1 s each; `queued` shows how many are ahead). Poll for the returned `path` (if missing after ~1 s, check `error_path` or `ue_log_tail`).
-   - If your host can read images (Claude Code's Read tool can), inspect it and fix crossing wires, overlapping nodes, or boxes missing nodes, then compile and capture again; otherwise put the path in your hand-back. A large fitted graph shows layout, not readable node text.
+   - If your host can read images (Claude Code's Read tool can), inspect both before/after PNGs and fix overlaps, behind-node wires, or boxes missing nodes, then compile and capture again; return both real PNG paths in your hand-back (never send synthetic mockups or hijack active user tabs without asking). A large fitted graph shows layout, not readable node text.
 Undo: each import or edit is one editor transaction, so Ctrl+Z in the editor reverts it.
 {% else %}
 Each `{{ paths.uak }} py --headless` run is a fresh editor that saves nothing when it exits. Reading may be a run of its own, but steps 3 to 7 (import, net flags, layout, compile and save) go in one script, or the change is lost while the run still reports success.
 1. Read first: `list_graphs(bp)` for the graph names, `list_nodes(bp, graph)` for positions, pins and links.
 2. Get a template: `export_graph_text(bp, graph, guids)` of the existing nodes closest to what you need (a similar call, event, branch, variable get). Never write node text from memory: pin GUIDs, `PinType` fields, `MemberParent` and `MemberGuid` must be real.
-3. Compose the new text from the template (section 2), with the final positions and the comment boxes already in it, then `import_graph_text(bp, graph, text, dx, dy)` at an offset that keeps clear of existing nodes. Check the returned nodes' pins: a call to a function the Blueprint cannot see imports with no pins; an event that already exists in the graph is renamed or disabled.
+3. Compose the new text from the template (section 2), with measured Branch-Row positions and comment boxes already in it, then `import_graph_text(bp, graph, text, dx, dy)` at an offset that keeps clear of existing nodes. Check the returned nodes' pins: a call to a function the Blueprint cannot see imports with no pins; an event that already exists in the graph is renamed or disabled.
 4. Re-set net flags on imported custom events (`set_custom_event_net_mode`): import drops them.
-5. Layout: `arrange_graph` for a first pass (execution left to right, data above), then `set_node_positions` for what still crosses, then `add_comment_around_nodes` for every significant group with its text and colour (ue-blueprint-format).
+5. Layout (`ue-graph-layout`, Branch-Row): use `set_node_positions` with measured bounds (avoid auto-arrange staircases; straight L→R happy path on top, right-to-left alternate branches, dedicated `Return` per exit, local pure input columns left/below consumers), then `add_comment_around_nodes` for every significant group with its what/why text and color.
 6. `compile_blueprint(bp)`; print the result, fix every error, read warnings.
 7. Only when the compile result says `"ok": true`: `unreal.EditorAssetLibrary.save_asset(path, only_if_is_dirty=False)`, and print what it returns. `compile_blueprint` does not save.
 8. No screenshot here: `focus_graph` and `screenshot_graph` need the live editor window, which a headless run does not have. Name the graphs you changed in your hand-back so the human can look at them.

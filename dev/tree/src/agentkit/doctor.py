@@ -41,6 +41,7 @@ class Report(object):
 
 
 def check_outputs(workspace, entries, report):
+    seen_json = set()
     for e in entries:
         full = os.path.join(workspace, *e["path"].split("/"))
         if e["kind"] == "file":
@@ -54,26 +55,44 @@ def check_outputs(workspace, entries, report):
             if text is None or formats.find_block(text, e.get("style", "md"), e["id"]) is None:
                 report.warn("managed block '%s' missing from %s" % (e["id"], e["path"]))
         elif e["kind"] in ("json", "jsonlist"):
+            if e["path"] in seen_json:
+                continue
+            seen_json.add(e["path"])
             text = util.read_text(full)
             if text is None:
                 report.warn("missing %s" % e["path"])
                 continue
             try:
-                formats.JsonDoc(text)
+                is_claude_set = e["path"].endswith((".claude/settings.json", ".claude/settings.local.json"))
+                if is_claude_set:
+                    obj = json.loads(text)
+                    if not isinstance(obj, dict):
+                        raise ValueError("top-level JSON value is not an object")
+                else:
+                    formats.JsonDoc(text)
             except ValueError as exc:
                 report.fail("%s is not valid JSON: %s" % (e["path"], exc))
+    seen_size = set()
     for e in entries:
+        if e["path"] in seen_size:
+            continue
+        seen_size.add(e["path"])
         for rx, limit, why in SIZE_LIMITS:
             if rx.search(e["path"]):
                 full = os.path.join(workspace, *e["path"].split("/"))
                 size = os.path.getsize(full) if os.path.isfile(full) else 0
                 if size > limit:
                     report.warn("%s is %d bytes: %s" % (e["path"], size, why))
-    # 10.46: Antigravity aggregate always-on rules budget (20,000 tokens ~ 80,000 bytes across AGENTS.md + always_on rules)
+    # 10.46 / 10.55 (M35): Antigravity aggregate always-on rules budget (root AGENTS.md + always_on rules only;
+    # subfolder AGENTS.md files are directory-scoped, not always-on root rules)
     agy_always_bytes = 0
+    seen_agy = set()
     for e in entries:
         p = e["path"]
-        if re.search(r"(^|/)AGENTS\.md$", p) or p.startswith(".agents/rules/"):
+        if p in seen_agy:
+            continue
+        if p == "AGENTS.md" or p.startswith(".agents/rules/"):
+            seen_agy.add(p)
             full = os.path.join(workspace, *p.split("/"))
             if not os.path.isfile(full):
                 continue

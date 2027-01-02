@@ -1,6 +1,8 @@
 # Helper Script for Multi-Line UPROPERTY and Super:: Audit
 
-Save as `{{ paths.agentkit }}.local/scratch/cpp_audit_scan.py` and run `python3 {{ paths.agentkit }}.local/scratch/cpp_audit_scan.py {{ paths.project }}Source` (read-only; inspects `.h` and `.cpp` files without modifying anything).
+**Read-only roles (`code-reviewer`) write no files at all, scratch files included:** use the `rg`/`grep` commands in `SKILL.md` directly and inspect candidate headers/implementations in context instead of saving a script.
+
+For writable specialists (`gameplay-engineer`, `systems-engineer`) or the Director: save as `{{ paths.agentkit }}.local/scratch/cpp_audit_scan.py` and run `python3 {{ paths.agentkit }}.local/scratch/cpp_audit_scan.py {{ paths.project }}Source` (inspects `.h` and `.cpp` files without modifying project files).
 
 {% raw %}
 ```python

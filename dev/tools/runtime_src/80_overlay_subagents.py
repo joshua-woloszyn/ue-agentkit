@@ -16,7 +16,8 @@ OVERLAY_PYTHON_FILE = "overlay-python.txt"
 # the tools Claude Code's blocking pre-tool hook sees itself (adapters.py: its matcher). The background "activity"
 # hook leaves them to it, so one call is one line.
 _CLAUDE_SYNC_TOOLS = frozenset(("edit", "write", "notebookedit", "bash", "powershell", "monitor",
-                                "agent", "task", "sendmessage"))
+                                "agent", "task", "sendmessage", "enterworktree", "croncreate",
+                                "remotetrigger", "schedulewakeup", "taskstop"))
 
 
 def _write_small(path, text):
@@ -1285,10 +1286,16 @@ def describe_call(call, project):
     if low == "update_focus":
         focus = text("focus", "Focus")
         return {"kind": "think", "what": _plain(focus, 80), "detail": ""} if focus else None
-    if low in ("schedule", "create_trigger", "update_trigger", "delete_trigger", "run_workflow"):
+    if low in ("schedule", "create_trigger", "update_trigger", "delete_trigger", "run_workflow",
+               "croncreate", "remotetrigger", "schedulewakeup"):
         what = {"run_workflow": "Running a workflow", "update_trigger": "Updating a scheduled task",
-                "delete_trigger": "Deleting a scheduled task"}.get(low, "Scheduling a task")
+                "delete_trigger": "Deleting a scheduled task", "schedulewakeup": "Scheduling a wakeup"}.get(
+            low, "Scheduling a task")
         return {"kind": "delegate", "what": what, "detail": _plain(text("prompt", "workflow", "name", "trigger_id"), 70)}
+    if low == "enterworktree":
+        return {"kind": "vcs", "what": "Creating an isolated worktree", "detail": _plain(text("name", "branch"), 70)}
+    if low == "taskstop":
+        return {"kind": "shell", "what": "Stopping a background task", "detail": _plain(text("task_id", "taskId", "id"), 70)}
     if low in ("save_skill", "update_skill", "delete_skill"):
         what = {"save_skill": "Saving a skill", "update_skill": "Updating a skill",
                 "delete_skill": "Deleting a skill"}[low]
@@ -1335,19 +1342,23 @@ def describe_call(call, project):
             review = inp.get("PathsToReview") if isinstance(inp.get("PathsToReview"), list) else []
             plan_p = next((p for p in review if isinstance(p, str) and is_agent_plan_file(p)), "")
             if plan_p:
-                if _attach_plan_todos(out, plan_text({"path": plan_p}), project.dir):
+                if _attach_plan_todos(out, plan_text({"path": plan_p}, project=project), project.dir):
                     out["what"] = "Waiting for you to approve the plan"
             return out
         return {"kind": "think", "what": _plain(msg, 80) if msg.strip() else "Updating you", "detail": ""}
     if low == "exitplanmode":
         out = {"kind": "wait", "what": "Waiting for you to approve the plan", "detail": ""}
-        _attach_plan_todos(out, plan_text(inp), project.dir)
+        _attach_plan_todos(out, plan_text(inp, project=project), project.dir)
         return out
     if low in ("skill", "lookup_skill", "lookup_skills", "get_skill_resources"):
         detail = text("skill", "skill_name", "name")
         if not detail and isinstance(inp.get("skill_names"), list) and inp["skill_names"]:
             detail = ", ".join(str(x) for x in inp["skill_names"][:3] if x)
         return {"kind": "read", "what": "Opening a how-to guide", "detail": _plain(detail, 60)}
+    # 10.55 (M31): check editor MCP calls BEFORE generic grep/search/find substring regex so tools like
+    # ue_find_assets and search_symbols report as editor actions ("Looking for assets") instead of generic searches.
+    if call.kind == "editor" or (call.mcp_server and editor_server_name(call.mcp_server)):
+        return describe_editor(call.mcp_tool or "", inp)
     if low in ("webfetch", "websearch", "search_web", "read_url_content") or \
             re.search(r"web_?(?:fetch|search)|search_?web|read_url|browser|google", low):
         where = text("query", "Query", "url", "Url", "prompt")
@@ -1362,14 +1373,9 @@ def describe_call(call, project):
         return {"kind": "search", "what": ("Searching for “%s”" % _plain(pattern, 32)) if pattern else
                 "Searching the project", "detail": _plain(text("path", "glob", "SearchPath", "SearchDirectory"), 60)}
     if call.kind == "edit" and call.paths and all(is_agent_plan_file(x) for x in call.paths):
-        # 7.9: the agent's own plan file (Claude Code's plan mode writes ~/.claude/plans/<name>.md, Antigravity writes
-        # ~/.gemini/*/brain/.../implementation_plan.md): the plan, not a changed project file
-        out = {"kind": "plan", "what": "Writing the plan", "detail": _file_name(call.paths[0])}
-        raw_plan = next((inp[k] for k in ("Content", "CodeContent", "content", "plan")
-                         if isinstance(inp.get(k), str) and "\n" in inp[k]), "")
-        if raw_plan:
-            _attach_plan_todos(out, raw_plan, project.dir)
-        return out
+        # 7.9 / 10.55 (O7): the agent's own plan file (not a project edit); keep Markdown plan scraping out of hot
+        # PreToolUse Write/Edit paths (ExitPlanMode / notify_user / Antigravity PostToolUse parse the final plan).
+        return {"kind": "plan", "what": "Writing the plan", "detail": _file_name(call.paths[0])}
     if call.format == "antigravity" and call.kind == "edit" and call.paths and \
             all(is_antigravity_brain_file(x) for x in call.paths):
         # Antigravity internal brain artifacts (walkthrough.md, task.md, scratch/) are agent notes, not project edits
@@ -1385,8 +1391,6 @@ def describe_call(call, project):
         if got is None:
             return None
         return {"kind": got[0], "what": got[1], "detail": got[2]}
-    if call.kind == "editor" or (call.mcp_server and editor_server_name(call.mcp_server)):
-        return describe_editor(call.mcp_tool or "", inp)
     if call.mcp_server and _server_key(call.mcp_server) == "visualize":
         # a picture the agent draws in Claude Code's desktop app (7.8: the report is never one: it goes to the window)
         if str(call.mcp_tool or "").lower() != "show_widget":
@@ -1603,6 +1607,14 @@ def change_records(project, call, ts):
                 ipath = (ilow.get("file_path") or ilow.get("filepath") or ilow.get("targetfile") or
                          ilow.get("path") or "")
                 found = pairs_of(item, ipath) or found
+    if not found and str(call.tool or "").lower() in ("notebookedit", "notebook_edit"):
+        nb_mode = str(inp_low.get("edit_mode") or inp_low.get("editmode") or "replace").strip().lower()
+        nb_src = inp_low.get("new_source") if isinstance(inp_low.get("new_source"), str) else \
+            (inp_low.get("newsource") if isinstance(inp_low.get("newsource"), str) else None)
+        nb_cell = inp_low.get("cell_id") or inp_low.get("cell_number") or inp_low.get("cellid") or ""
+        if nb_mode == "delete" or isinstance(nb_src, str):
+            jobs.setdefault(full(""), []).append(("notebook", nb_mode, nb_src or "", str(nb_cell)))
+            found = True
     if not found:
         is_append = bool(inp_low.get("append") is True)
         for key in _CHANGE_WHOLE + ("code_content", "filetext", "newcontent"):
@@ -1640,6 +1652,16 @@ def change_records(project, call, ts):
         text = before
         lines = []
         for job in todo:
+            if job[0] == "notebook":
+                _k, nb_mode, nb_src, nb_cell = job
+                cell_lbl = ("cell %s" % nb_cell) if nb_cell else "notebook cell"
+                if nb_mode == "delete":
+                    rec["note"] = "deleted %s" % cell_lbl
+                else:
+                    rec["note"] = "%s %s" % ("inserted" if nb_mode == "insert" else "updated", cell_lbl)
+                    for idx_ln, ln in enumerate(nb_src.replace("\r\n", "\n").splitlines()[:CHANGE_MAX_LINES], 1):
+                        lines.append(["+", None, idx_ln, _change_clip(ln)])
+                continue
             if job[0] == "whole":
                 after = (before + job[1]) if (len(job) > 2 and job[2] and before is not None) else job[1]
                 got, note = change_whole(before, after)
@@ -1762,8 +1784,9 @@ def note_activity(project, call, decision="allow", reason="", extra=None):
             entry.update(d)
         if isinstance(extra, dict):
             entry.update(extra)
-        if d.get("kind") == "edit" and decision != "deny":
-            # 9.8: what this edit changes, kept for the window under the same time as its line
+        if d.get("kind") == "edit" and decision != "deny" and not (isinstance(extra, dict) and extra.get("async_wait")):
+            # 9.8 / 10.55 (M31): what this edit changes, kept under the same ts; skip async_wait (PermissionRequest)
+            # so we do not duplicate the diff already written by PreToolUse.
             entry["ts"] = round(time.time(), 2)
             note_changes(project, call, entry["ts"])
         append_activity(project, entry)
@@ -1805,7 +1828,8 @@ def notice_line(project, call):
     if kind not in ("permission_prompt", "elicitation_dialog", "elicitation_url_dialog"):
         return
     try:
-        last = _last_log_line(activity_path(project), session=call.session or None)
+        my_actor = _norm_actor_id(call.actor_id) or _activity_who(call)
+        last = _last_log_line(activity_path(project), session=call.session or None, actor=my_actor)
         if isinstance(last, dict) and last.get("kind") == "wait" and last.get("session") == call.session and \
                 time.time() - float(last.get("ts") or 0) < 30:
             return
@@ -1828,7 +1852,8 @@ def activity_event(project, call):
         return
     if name == "PermissionRequest" or (call.format == "codex" and not name):
         try:
-            last = _last_log_line(activity_path(project), session=call.session or None)
+            my_actor = _norm_actor_id(call.actor_id) or _activity_who(call)
+            last = _last_log_line(activity_path(project), session=call.session or None, actor=my_actor)
             if isinstance(last, dict) and last.get("session") == call.session:
                 age = time.time() - float(last.get("ts") or 0)
                 if last.get("kind") == "wait" and age < 30:
@@ -2010,7 +2035,7 @@ _PLAN_TEXT_KEYS = ("plan", "planContent", "plan_content", "content", "Content", 
 _PLAN_PATH_KEYS = ("planFilePath", "filePath", "plan_file_path", "planPath", "file_path", "path", "Path", "TargetFile")
 
 
-def plan_text(inp):
+def plan_text(inp, project=None):
     """7.9: the plan the agent hands over for the owner's yes (ExitPlanMode): its text, else its file, else "".
     7.99: Claude Code writes the plan to a file and puts the plan and the file's path into the hook's input itself
     (code.claude.com/docs/en/hooks: "Claude Code injects the plan content and file path"; the field names are not
@@ -2024,7 +2049,7 @@ def plan_text(inp):
     if not path and isinstance(inp.get("plan"), str) and inp["plan"].strip():
         return inp["plan"][:REPORT_MAX]     # a plan of one line
     if not path:
-        path = _newest_plan_file()          # 7.98: a call that names neither: the plan file written just now
+        path = _newest_plan_file(project=project)  # 7.98 / 10.55 (M31): scoped to this project
     if path:
         try:
             with open(path, "rb") as f:
@@ -2034,28 +2059,78 @@ def plan_text(inp):
     return ""
 
 
-def _newest_plan_file(max_age=900):
-    """7.98: the newest plan file in Claude Code's plan folder (~/.claude/plans/, also below CLAUDE_CONFIG_DIR),
-    written in the last `max_age` seconds, or "". For an ExitPlanMode call that carries neither the plan's text nor
-    its file (the PLAN box stayed empty)."""
+def _plan_matches_project(text, project):
+    """Score how well a plan file's text belongs to `project`: >0 matches this project, <0 explicitly names another
+    project's absolute path with no match here, 0 is neutral (generic/relative plan)."""
+    if project is None or not text:
+        return 0
+    low = text.lower()
+    pdir = os.path.realpath(getattr(project, "dir", "") or "").replace("\\", "/").rstrip("/")
+    pname = str(getattr(project, "name", "") or "").strip()
+    base = os.path.basename(pdir) if pdir else ""
+    if pdir and pdir.lower() in low:
+        return 3
+    if pname and len(pname) >= 3 and re.search(r"\b" + re.escape(pname) + r"\b", text, re.I):
+        return 2
+    if base and len(base) >= 3 and re.search(r"\b" + re.escape(base) + r"\b", text, re.I):
+        return 2
+    if pdir:
+        for m in re.finditer(r"`?([A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})`?", text):
+            rel = m.group(1).lstrip("/")
+            if os.path.exists(os.path.join(pdir, rel)):
+                return 2
+        # Check if the plan names an absolute path clearly pointing at a DIFFERENT project root
+        for m in re.finditer(r"(?:[A-Za-z]:[/\\]|/(?:home|Users|mnt|srv|opt|workspace|projects)/)[^\s`\"'<>()]{4,}", text):
+            cand = m.group(0).replace("\\", "/").rstrip("/.,;:")
+            if pdir.lower() not in cand.lower():
+                return -1
+    return 0
+
+
+def _newest_plan_file(max_age=900, project=None):
+    """7.98 / 10.55 (M31): the newest plan file in Claude Code's plan folder (~/.claude/plans/, also below
+    CLAUDE_CONFIG_DIR), written in the last `max_age` seconds, scoped to `project` when provided."""
     folders = [os.path.join(os.path.expanduser("~"), ".claude", "plans")]
     if os.environ.get("CLAUDE_CONFIG_DIR"):
         folders.insert(0, os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "plans"))
-    best, best_t = "", time.time() - max_age
+    cutoff = time.time() - max_age
+    cands = []
     for folder in folders:
         try:
             names = os.listdir(folder)
         except OSError:
             continue
         for name in names:
+            if not name.lower().endswith(".md"):
+                continue
             full = os.path.join(folder, name)
             try:
                 t = os.path.getmtime(full)
             except OSError:
                 continue
-            if name.lower().endswith(".md") and t > best_t and os.path.isfile(full):
-                best, best_t = full, t
-    return best
+            if t > cutoff and os.path.isfile(full):
+                cands.append((t, full))
+    if not cands:
+        return ""
+    cands.sort(reverse=True)
+    if project is None:
+        return cands[0][1]
+    best_match = None
+    best_neutral = None
+    for t, full in cands[:12]:
+        try:
+            with open(full, "rb") as f:
+                sample = f.read(16384).decode("utf-8", "replace")
+        except OSError:
+            continue
+        score = _plan_matches_project(sample, project)
+        if score > 0 and (best_match is None or (score, t) > best_match[0]):
+            best_match = ((score, t), full)
+        elif score == 0 and best_neutral is None:
+            best_neutral = full
+    if best_match is not None:
+        return best_match[1]
+    return best_neutral or ""
 
 
 def _plan_clean(line):
@@ -2399,20 +2474,21 @@ def attach_plan_options(project, options, agent="", session="", dedupe=False):
     if not norm:
         return 0.0
     path = os.path.join(project.local_dir, PLANNED_REPORT_FILE_NAME)
-    if dedupe:
-        try:
-            doc = read_json(path)
-            if isinstance(doc, dict) and doc.get("session") == session and doc.get("options") == norm:
-                return float(doc.get("ts") or 0.0)
-        except (OSError, IOError, ValueError, TypeError, AttributeError):
-            pass
-    ts = round(time.time(), 2)
-    di = _default_option_index(norm)
-    task_started = load_session(project).get("task_started") or ""
-    write_json_atomic(path, {
-        "ts": ts, "format": "report", "body": norm[di]["body"], "agent": agent, "session": session,
-        "task_started": task_started, "planned": True, "options": norm,
-    })
+    with _LocalLock(os.path.join(project.local_dir, "report.lock"), timeout=5.0, best_effort=True):
+        if dedupe:
+            try:
+                doc = read_json(path)
+                if isinstance(doc, dict) and doc.get("session") == session and doc.get("options") == norm:
+                    return float(doc.get("ts") or 0.0)
+            except (OSError, IOError, ValueError, TypeError, AttributeError):
+                pass
+        ts = round(time.time(), 2)
+        di = _default_option_index(norm)
+        task_started = load_session(project).get("task_started") or ""
+        write_json_atomic(path, {
+            "ts": ts, "format": "report", "body": norm[di]["body"], "agent": agent, "session": session,
+            "task_started": task_started, "planned": True, "options": norm,
+        })
     inline_ok = sum(len(o["body"]) for o in norm) <= REPORT_INLINE * 2
     ev_opts = []
     for o in norm:
@@ -2440,7 +2516,7 @@ def plan_approved(project, call):
             return
         resp = call.payload.get("tool_response")
         resp = resp if isinstance(resp, dict) else {}
-        text = plan_text(resp) or plan_text(call.input)
+        text = plan_text(resp, project=project) or plan_text(call.input, project=project)
         task_name = load_session(project).get("task_name") or ""
         opts = plan_options(text, project.dir, task_name) if text else []
         line = {"kind": "approved", "what": "The plan was approved", "agent": call.agent, "session": call.session}
@@ -2482,7 +2558,7 @@ def plan_report(project, call, dedupe=False):
     try:
         if not overlay_on(project):
             return
-        raw = plan_text(call.input)
+        raw = plan_text(call.input, project=project)
         task_name = load_session(project).get("task_name") or ""
         opts = plan_options(raw, project.dir, task_name) if raw else []
         if opts:
@@ -2536,30 +2612,31 @@ def attach_report(project, body, planned=False, agent="", session="", option=Non
     opt_label = _plain(option, 24) if (planned and option) else ""
     if opt_label:
         path = os.path.join(project.local_dir, PLANNED_REPORT_FILE_NAME)
-        prev = load_json_or(path, None)
-        fin = load_json_or(os.path.join(project.local_dir, REPORT_FILE_NAME), None)
-        fin_ts = float(fin.get("ts") or 0.0) if isinstance(fin, dict) else 0.0
-        options = []
-        if isinstance(prev, dict) and prev.get("session") == session and \
-                (prev.get("task_started") or "") == task_started and float(prev.get("ts") or 0.0) >= fin_ts and \
-                isinstance(prev.get("options"), list):
-            options = [dict(o) for o in prev["options"] if isinstance(o, dict) and o.get("label")]
         first_line = body.split("\n", 1)[0]
         title = _report_title(body, opt_label)
         rec = bool(re.search(r"\brecommended\b", first_line + " " + opt_label, re.I))
         steps = report_steps(body)
         entry = {"label": opt_label, "title": title, "recommended": rec, "steps": steps, "body": body}
-        idx = next((i for i, o in enumerate(options) if str(o.get("label") or "").lower() == opt_label.lower()), None)
-        if idx is not None:
-            options[idx] = entry
-        elif len(options) < PLAN_OPTIONS_MAX:
-            options.append(entry)
-        else:
-            options[-1] = entry
-        write_json_atomic(path, {
-            "ts": ts, "format": "report", "body": body, "agent": agent, "session": session,
-            "task_started": task_started, "planned": True, "options": options,
-        })
+        with _LocalLock(os.path.join(project.local_dir, "report.lock"), timeout=5.0, best_effort=True):
+            prev = load_json_or(path, None)
+            fin = load_json_or(os.path.join(project.local_dir, REPORT_FILE_NAME), None)
+            fin_ts = float(fin.get("ts") or 0.0) if isinstance(fin, dict) else 0.0
+            options = []
+            if isinstance(prev, dict) and prev.get("session") == session and \
+                    (prev.get("task_started") or "") == task_started and float(prev.get("ts") or 0.0) >= fin_ts and \
+                    isinstance(prev.get("options"), list):
+                options = [dict(o) for o in prev["options"] if isinstance(o, dict) and o.get("label")]
+            idx = next((i for i, o in enumerate(options) if str(o.get("label") or "").lower() == opt_label.lower()), None)
+            if idx is not None:
+                options[idx] = entry
+            elif len(options) < PLAN_OPTIONS_MAX:
+                options.append(entry)
+            else:
+                options[-1] = entry
+            write_json_atomic(path, {
+                "ts": ts, "format": "report", "body": body, "agent": agent, "session": session,
+                "task_started": task_started, "planned": True, "options": options,
+            })
         line = {"kind": "report", "ts": ts, "planned": True, "agent": agent, "session": session,
                 "option": opt_label, "option_title": title, "recommended": rec}
         if steps:
@@ -2589,8 +2666,12 @@ def _read_report_input(a):
     """The report's text: the file --file names, else stdin (bytes, so a Windows console's code page does not decide
     how it is read). UTF-8, with a BOM or UTF-16 from PowerShell taken as they come."""
     if a.file:
-        with open(a.file, "rb") as f:
-            raw = f.read(REPORT_MAX * 4 + 1)
+        path = norm_user_path(a.file)
+        try:
+            with open(path, "rb") as f:
+                raw = f.read(REPORT_MAX * 4 + 1)
+        except (OSError, IOError) as exc:
+            raise UakError("cannot read report file %s: %s" % (a.file, exc), EXIT_USAGE)
     else:
         stream = getattr(sys.stdin, "buffer", None)
         if stream is None or (hasattr(sys.stdin, "isatty") and sys.stdin.isatty()):
@@ -2644,27 +2725,104 @@ def report_facts(ctx, project, as_json=False):
         OUT.result({"ok": True, "task_name": name or None, "task_started": since,
                     "task_cl": session.get("task_cl"), "summary": summary,
                     "files": sorted(files.values(), key=lambda x: x["path"]),
-                    "vcs_commands": commands, "blocked": blocked, "vcs": vcs or None, "vcs_compare": vcs_hint})
+                    "vcs_commands": commands, "blocked": blocked, "vcs": vcs or None, "vcs_compare": vcs_hint,
+                    "note": "Files written indirectly by scripts (e.g. Python/build scripts) may not appear in the "
+                            "hook log; compare with version control status."})
         return EXIT_OK
     OUT.text("Task: %s (started %s)" % (name or "no name: `uak start \"<task name>\"` names it",
                                         session.get("task_started") or "unknown"))
-    if session.get("task_cl"):
-        OUT.text("Task changelist: %s" % session["task_cl"])
+    cl = session.get("task_cl")
+    if isinstance(cl, dict) and cl.get("number"):
+        desc = (" (%s)" % cl["description"]) if cl.get("description") else ""
+        OUT.text("Task changelist: %s%s" % (cl["number"], desc))
+    elif cl:
+        OUT.text("Task changelist: %s" % cl)
     args = argparse.Namespace(since=None, session=None, clear=False, summary=True, new_task=False, task=True,
                               all=False, json=False)
     cmd_touched(ctx, args)
     OUT.text("")
-    OUT.text("Files the hooks logged in this task (agents without hooks are not in it):")
+    OUT.text("Files the hooks logged in this task (agents without hooks and files written indirectly by scripts may not be listed):")
     cmd_touched(ctx, argparse.Namespace(**dict(vars(args), summary=False)))
     OUT.text("")
     OUT.text("Compare with version control: %s" % vcs_hint)
     return EXIT_OK
 
 
+def _is_wsl():
+    """True when running inside Windows Subsystem for Linux (where the Windows desktop app or WSLg can show windows)."""
+    if IS_WINDOWS or sys.platform == "darwin":
+        return False
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    try:
+        return "microsoft" in read_text("/proc/version").lower()
+    except (OSError, IOError):
+        return False
+
+
+def _can_show_overlay_window(project):
+    """(can_show, reason): whether the human has a way to see the overlay window (or desktop app / phone companion)
+    for this project. When False, `uak report` tells the agent it may show the report in chat."""
+    if not overlay_on(project):
+        return False, "overlay is switched off in this project"
+    if overlay_running(project) or app_running():
+        return True, "running"
+    if not IS_WINDOWS and sys.platform != "darwin" and not _is_wsl() and not has_screen():
+        return False, "no display is available in this session"
+    if app_command():
+        return True, "app available"
+    try:
+        import importlib.util
+        if importlib.util.find_spec("tkinter") is not None:
+            return True, "available"
+    except (ImportError, ValueError, AttributeError):
+        pass
+    if overlay_python(project):
+        return True, "available"
+    return False, "no Python with tkinter is available"
+
+
+def _autofill_report_header(project, body, planned=False):
+    """O10: if a finished report starts with a bare `Task: <title>` (no ` | ` metadata fields), auto-fill the standard
+    VCS branch/changelist, `finished`, elapsed time, and specialist runs from project state. Already-formatted headers
+    and planned reports stay byte-identical."""
+    if planned or not body:
+        return body
+    lines = body.split("\n", 1)
+    first = lines[0]
+    if " | " in first:
+        return body
+    session = load_session(project)
+    vcs = project_vcs_kind(project)
+    if vcs == "perforce":
+        cl = session.get("task_cl") if isinstance(session.get("task_cl"), dict) else None
+        vcs_part = ("changelist %s" % cl["number"]) if (cl and cl.get("number")) else "no changelist"
+    elif vcs == "git":
+        rc, out = capture(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=project.dir, timeout=5)
+        br = (out or "").strip().splitlines()[0] if rc == 0 and (out or "").strip() else ""
+        vcs_part = ("branch %s" % br) if (br and br != "HEAD") else "no branch"
+    elif vcs == "plastic":
+        vcs_part = "no branch"
+    else:
+        vcs_part = "no version control"
+    parts = [first.rstrip(), vcs_part, "finished"]
+    since = session.get("task_started")
+    if since:
+        entries = [e for e in read_touched(project) if str(e.get("t", "")) >= since and e.get("event") != "trimmed"]
+        summary = touched_summary(project, entries, since=since)
+        if summary.get("elapsed"):
+            parts.append(summary["elapsed"])
+        runs = summary.get("runs") or {}
+        if runs:
+            parts.append("runs: " + ", ".join("%s %d" % (k, v) for k, v in sorted(runs.items())))
+    new_first = " | ".join(parts)
+    return new_first + ("\n" + lines[1] if len(lines) > 1 else "")
+
+
 def cmd_report(ctx, a):
-    """7.8: the report of the task (the `report` skill), attached to the task in the overlay window, never written into
-    the chat: `uak report` reads it from stdin or --file (`--plan`: the planned report, `--option`: one plan option);
-    `--facts` prints what it is built from; `--show` prints the last one."""
+    """7.8 / 10.55 (M15, O10): the report of the task (the `report` skill), attached to the task in the overlay window
+    (or allowed in chat when no overlay window can open): `uak report` reads it from stdin or --file (`--plan`: the
+    planned report, `--option`: one plan option); `--facts` prints what it is built from; `--show` prints the last."""
     p = ctx.project()
     opt = _plain(getattr(a, "option", None) or "", 24)
     if opt and not a.plan:
@@ -2673,14 +2831,17 @@ def cmd_report(ctx, a):
         return report_facts(ctx, p, as_json=bool(a.json))
     if a.show:
         doc = load_json_or(os.path.join(p.local_dir, PLANNED_REPORT_FILE_NAME if a.plan else REPORT_FILE_NAME), None)
-        if not isinstance(doc, dict) or not (isinstance(doc.get("body"), str) or isinstance(doc.get("options"), list)):
+        opts = [o for o in (doc.get("options") if isinstance(doc, dict) and isinstance(doc.get("options"), list) else [])
+                if isinstance(o, dict)]
+        has_body = isinstance(doc, dict) and isinstance(doc.get("body"), str)
+        if not isinstance(doc, dict) or (not has_body and not opts):
             if a.json:
                 OUT.result({"ok": True, "plan": bool(a.plan), "present": False, "body": None,
                             "option": opt or None, "options": []})
             else:
                 OUT.text("No %s attached yet." % ("planned report" if a.plan else "report"))
             return EXIT_OK
-        opts = [o for o in (doc.get("options") if isinstance(doc.get("options"), list) else []) if isinstance(o, dict)]
+        doc_time = doc.get("time") if doc.get("time") is not None else doc.get("ts")
         if opt:
             hit = next((o for o in opts if str(o.get("label") or "").lower() == opt.lower()), None)
             if not hit:
@@ -2694,13 +2855,13 @@ def cmd_report(ctx, a):
                 OUT.result({"ok": True, "plan": True, "present": True, "option": hit.get("label"),
                             "title": hit.get("title"), "recommended": bool(hit.get("recommended")),
                             "body": hit.get("body"), "steps": hit.get("steps") or [],
-                            "time": doc.get("time"), "session": doc.get("session")})
+                            "time": doc_time, "ts": doc.get("ts"), "session": doc.get("session")})
             else:
                 OUT.text(hit.get("body") or "")
             return EXIT_OK
         if a.json:
             OUT.result({"ok": True, "plan": bool(a.plan), "present": True, "body": doc.get("body"),
-                        "options": opts, "time": doc.get("time"), "session": doc.get("session")})
+                        "options": opts, "time": doc_time, "ts": doc.get("ts"), "session": doc.get("session")})
         elif opts:
             parts = []
             for o in opts:
@@ -2708,7 +2869,7 @@ def cmd_report(ctx, a):
                 parts.append(hdr + "\n" + str(o.get("body") or "").strip())
             OUT.text("\n\n".join(parts))
         else:
-            OUT.text(doc["body"])
+            OUT.text(doc.get("body") or "")
         return EXIT_OK
     body = _read_report_input(a)
     what = ("planned report (%s)" % opt) if opt else ("planned report" if a.plan else "report")
@@ -2720,6 +2881,7 @@ def cmd_report(ctx, a):
     if not _REPORT_HEAD_RX.match(body.split("\n", 1)[0]):
         raise UakError("this is not a %s: its first line is the \"Task: ...\" line of the `report` skill's template; "
                        "nothing was attached" % what, EXIT_USAGE)
+    body = _autofill_report_header(p, body, planned=bool(a.plan))
     if OUT.dry_run:
         if a.json:
             OUT.result({"ok": True, "dry_run": True, "plan": bool(a.plan), "option": opt or None,
@@ -2728,14 +2890,18 @@ def cmd_report(ctx, a):
             OUT.text("would attach the %s (%d lines) to the task in the overlay window" % (what, body.count("\n") + 1))
         return EXIT_OK
     attach_report(p, body, planned=a.plan, session=os.environ.get(SESSION_ENV, ""), option=opt or None)
+    win_ok, win_why = _can_show_overlay_window(p)
     if a.json:
         OUT.result({"ok": True, "plan": bool(a.plan), "option": opt or None, "attached": True,
-                    "lines": body.count("\n") + 1, "overlay_on": bool(overlay_on(p))})
+                    "lines": body.count("\n") + 1, "overlay_on": bool(overlay_on(p)),
+                    "window_available": win_ok, "show_in_chat": not win_ok, "window_reason": win_why})
         return EXIT_OK
-    OUT.text("The %s is attached to the task in the overlay window. Do not repeat it in the chat." % what)
-    if not overlay_on(p):
-        OUT.text("(The overlay is switched off in this project: `uak report --show%s` prints it.)" % (
-            " --plan" if a.plan else ""))
+    if win_ok:
+        OUT.text("The %s is attached to the task in the overlay window. Do not repeat it in the chat." % what)
+    else:
+        OUT.text("The %s was saved, but no overlay window can open here (%s). Show the %s in the chat so the human "
+                 "can see it." % (what, win_why, what))
+        OUT.text("(Run `AgentKit/tools/uak report --show%s` to print it later.)" % (" --plan" if a.plan else ""))
     return EXIT_OK
 
 
@@ -3736,23 +3902,41 @@ def _register_child_in_doc(project, doc, cid, root_id, parent_id, tname, role_lb
         label = _short_subagent_label(role_lbl) if role_lbl else ""
     elif is_static and same_active:
         ephemeral = True
+        base_lbl = role_plain(who)[4:]
+        base_lbl = (base_lbl[:1].upper() + base_lbl[1:]) if base_lbl else ""
+        used_labels = set((children[sk].get("label") or "").lower() for sk in same_active if children[sk].get("label"))
         # Promote already-running static sibling(s) to ephemeral badges so parallel instances are distinct
-        for idx, sk in enumerate(same_active, 1):
+        for sk in same_active:
             sv = children[sk]
             if not sv.get("ephemeral"):
                 sv["ephemeral"] = True
                 if not sv.get("label"):
-                    sv["label"] = _short_subagent_label("%s #%d" % (role_plain(who)[4:].capitalize(), idx))
+                    n = 1
+                    while True:
+                        cand_p = _short_subagent_label("%s #%d" % (base_lbl, n))
+                        if cand_p.lower() not in used_labels:
+                            sv["label"] = cand_p
+                            used_labels.add(cand_p.lower())
+                            break
+                        n += 1
                 promoted.append(dict(sv, id=sk))
-        used_labels = set((children[sk].get("label") or "").lower() for sk in same_active)
         cand = _short_subagent_label(role_lbl) if role_lbl else ""
         if not cand or cand.lower() in used_labels:
-            cand = _short_subagent_label("%s #%d" % (role_plain(who)[4:].capitalize(), len(same_active) + 1))
+            n = 1
+            while True:
+                cand = _short_subagent_label("%s #%d" % (base_lbl, n))
+                if cand.lower() not in used_labels:
+                    break
+                n += 1
         label = cand
     else:
         ephemeral = True
         label = short_role or _short_subagent_label(who, "Helper")
-    defined = doc["defined"].get(tname_clean) or doc["defined"].get(tname_clean.lower()) or {}
+    defined = doc["defined"].get(tname_clean.lower()) or doc["defined"].get(tname_clean)
+    if not isinstance(defined, dict):
+        low_t = tname_clean.lower()
+        defined = next((v for k, v in doc["defined"].items()
+                        if str(k).lower() == low_t and isinstance(v, dict)), {})
     readonly = False
     defined_write = False
     if tname_clean.lower() == "research":
@@ -3935,7 +4119,10 @@ def _record_defined_subagent(project, call):
     if not name or name.lower().startswith(SPECIALIST_PREFIX):
         return
     def _mut(doc):
-        doc["defined"][name] = {
+        low = name.lower()
+        for k in [k for k in list(doc["defined"]) if str(k).lower() == low and k != low]:
+            doc["defined"].pop(k, None)
+        doc["defined"][low] = {
             "enable_write_tools": bool(inp.get("enable_write_tools") is True),
             "enable_mcp_tools": bool(inp.get("enable_mcp_tools") is True),
             "ts": round(time.time(), 2),
@@ -4097,14 +4284,21 @@ def _emit_sub_event(project, kind, rec, agent, session):
 
 
 def _post_tool_subagents(project, call):
-    """10.46: correlate Antigravity invoke_subagent, send_message, and manage_subagents PostToolUse events."""
+    """10.46 / 10.55: correlate Antigravity define_subagent, invoke_subagent, send_message, and manage_subagents
+    PostToolUse events."""
     low = str(call.tool or "").lower()
     inp = call.input if isinstance(call.input, dict) else {}
+    if low == "define_subagent":
+        _record_defined_subagent(project, call)
+        return
     if low in ("invoke_subagent", "start_subagent"):
         subs = inp.get("Subagents") if isinstance(inp.get("Subagents"), list) and inp.get("Subagents") else [inp]
         subs = [s for s in subs if isinstance(s, dict)]
         ids = _extract_subagent_ids(call.payload, call)
-        if not subs or not ids:
+        if not subs:
+            return
+        if not ids:
+            _record_antigravity_pending(project, call)
             return
         pairs = list(zip(ids, subs))
         parent_id = call.conversation_id or call.session
@@ -4325,7 +4519,6 @@ def name_subagent(project, call):
                 call.actor_label = str(rec.get("label") or "").strip()
                 call.actor_ephemeral = bool(rec.get("ephemeral"))
                 call.subagent_readonly = bool(rec.get("readonly"))
-                call.subagent_defined_write = bool(rec.get("defined_write"))
                 call.parent_id = str(rec.get("parent") or call.root_conversation_id or "")
                 now_ts = time.time()
                 if call.event in ("pre-tool", "post-tool") and (
@@ -4377,16 +4570,18 @@ def name_subagent(project, call):
                     who_match = raw_type or fallback_who
                     if not matched_any and not existing:
                         who_low = who_match.strip().lower()
+                        who_norm = "" if who_low in ("", "general-purpose") else who_low
                         for idx, item in enumerate(pend):
                             item_who_low = str(item.get("who") or "").strip().lower()
+                            item_norm = "" if item_who_low in ("", "general-purpose") else item_who_low
                             if item.get("format", "claude") == call.format and \
                                     item.get("session") == call.session and not item.get("resume") and (
-                                    (who_low and item_who_low == who_low) or (not who_low and not item_who_low)):
+                                    (who_norm and item_norm == who_norm) or (not who_norm and not item_norm)):
                                 matched_label = str(item.get("label") or "")
                                 matched_any = True
                                 pend.pop(idx)
                                 break
-                        if not matched_any and not who_low:
+                        if not matched_any and not who_norm:
                             cands = [idx for idx, item in enumerate(pend)
                                      if item.get("format", "claude") == call.format and
                                      item.get("session") == call.session and not item.get("resume")]
@@ -4417,6 +4612,47 @@ def name_subagent(project, call):
                 return
             doc = _read_subagents(project)
             rec = _find_child(doc, aid)
+            if not raw_type and not rec:
+                # 10.55 (M31): a resumed specialist whose record was pruned from subagents.json (or raced ahead of
+                # SubagentStart): recover its uak-* role from pending resume entries or recent activity.jsonl tail.
+                rec_who_fb = ""
+                rec_lbl_fb = ""
+                for item in reversed(doc.get("claude_pending") or []):
+                    if isinstance(item, dict) and item.get("format", "claude") == call.format and \
+                            item.get("resume") == aid and item.get("who"):
+                        rec_who_fb = str(item.get("who") or "").strip()
+                        rec_lbl_fb = str(item.get("label") or "").strip()
+                        break
+                if not rec_who_fb:
+                    apath = activity_path(project)
+                    try:
+                        if os.path.isfile(apath):
+                            with open(apath, "rb") as af:
+                                af.seek(0, os.SEEK_END)
+                                af.seek(max(0, af.tell() - 65536))
+                                tail_lines = af.read().decode("utf-8", "replace").splitlines()
+                            for ln in reversed(tail_lines):
+                                if aid not in ln:
+                                    continue
+                                try:
+                                    ev = json.loads(ln)
+                                except (ValueError, TypeError):
+                                    continue
+                                if isinstance(ev, dict) and _norm_actor_id(ev.get("id") or "") == aid:
+                                    w = str(ev.get("who") or "").strip()
+                                    if re.match(r"^uak-[a-z0-9][a-z0-9-]*$", w.lower()):
+                                        rec_who_fb = w.lower()
+                                        rec_lbl_fb = str(ev.get("label") or "").strip()
+                                        break
+                    except (OSError, IOError):
+                        pass
+                if rec_who_fb:
+                    now = round(time.time(), 2)
+                    def _restore_pruned(d):
+                        crec, _p = _register_child_in_doc(project, d, aid, call.session, call.session,
+                                                          rec_who_fb, rec_lbl_fb, now)
+                        return bool(crec), crec
+                    rec = _update_subagents(project, _restore_pruned) or {"who": rec_who_fb, "label": rec_lbl_fb}
             if raw_type:
                 # Host explicitly supplied agent_type: trust it and keep subagents.json in sync for future resumed turns
                 raw_low = raw_type.lower()
@@ -4538,13 +4774,124 @@ def _plain_answer(call):
         print("{}")
 
 
+def _tool_call_failed(call):
+    """True when a PostToolUse payload reports that the tool call failed or was interrupted."""
+    if call.format == "antigravity" and isinstance(call.payload.get("error"), str) and call.payload["error"].strip():
+        return True
+    for k in ("exit_code", "exitCode", "returnCode", "returncode"):
+        rc = call.payload.get(k)
+        if isinstance(rc, int) and not isinstance(rc, bool) and rc != 0:
+            return True
+        if isinstance(rc, str) and rc.strip().lstrip("-").isdigit() and int(rc.strip()) != 0:
+            return True
+    for k in ("tool_response", "tool_result", "toolResult"):
+        resp = call.payload.get(k)
+        if not isinstance(resp, dict):
+            continue
+        if resp.get("is_error") is True or resp.get("isError") is True or resp.get("interrupted") is True or \
+                resp.get("success") is False:
+            return True
+        if isinstance(resp.get("error"), str) and resp["error"].strip():
+            return True
+        for ek in ("exit_code", "exitCode", "returnCode", "returncode"):
+            rc = resp.get(ek)
+            if isinstance(rc, int) and not isinstance(rc, bool) and rc != 0:
+                return True
+            if isinstance(rc, str) and rc.strip().lstrip("-").isdigit() and int(rc.strip()) != 0:
+                return True
+    return False
+
+
+def _shell_touched_paths(policy, call):
+    """Project/workspace file paths created, modified, moved, or deleted by a shell command (`M24`).
+    Filters out null devices, wildcards/unexpanded variables, out-of-workspace files, and AgentKit/.local/."""
+    if not call.command:
+        return []
+    ps = _is_powershell_call(call)
+    raw = []
+    for _verb, target in shell_write_targets(call.command, cwd=call.cwd, powershell=ps, include_also=False):
+        if target:
+            raw.append(target)
+    prefix = ""
+    for _sep, seg in shell_segments(call.command, ps):
+        words, _redirs, _quoted = _shell_words(seg, ps)
+        rest = _command_words(words)
+        if not rest:
+            continue
+        v = os.path.basename(rest[0].replace("\\", "/")).lower()
+        v = v[:-4] if v.endswith(".exe") else v
+        if v in ("cd", "chdir", "set-location", "sl", "pushd", "push-location"):
+            ops = [t for t in rest[1:] if not t.startswith("-")]
+            if ops and not ops[0].startswith(("$", "%", "~")) and ops[0] != "-":
+                prefix = ops[0] if os.path.isabs(ops[0]) else (os.path.join(prefix, ops[0]) if prefix else ops[0])
+            continue
+        if v == "git":
+            i = 1
+            git_dir = prefix
+            while i < len(rest) and rest[i].startswith("-"):
+                if rest[i] in ("-C", "-c", "--git-dir", "--work-tree") and i + 1 < len(rest):
+                    if rest[i] == "-C":
+                        cdir = rest[i + 1]
+                        git_dir = cdir if os.path.isabs(cdir) else (os.path.join(git_dir, cdir) if git_dir else cdir)
+                    i += 2
+                else:
+                    i += 1
+            if i < len(rest) and rest[i] in ("rm", "mv"):
+                sub = rest[i]
+                ops = [t for t in rest[i + 1:] if t and not t.startswith("-") and t != "--"]
+                if sub == "mv" and len(ops) >= 2:
+                    dest = ops[-1]
+                    dest_joined = os.path.join(git_dir, dest) if (
+                        git_dir and not os.path.isabs(dest) and not re.match(r"^[A-Za-z]:", dest)) else dest
+                    dest_full = policy._abs(_expand_home(dest_joined), call.cwd)
+                    if os.path.isdir(dest_full) or dest.endswith(("/", "\\")):
+                        for src in ops[:-1]:
+                            s_j = os.path.join(git_dir, src) if (
+                                git_dir and not os.path.isabs(src) and not re.match(r"^[A-Za-z]:", src)) else src
+                            raw.append(s_j)
+                            raw.append(dest_joined.rstrip("/\\") + "/" + os.path.basename(src.rstrip("/\\")))
+                        ops = []
+                for o in ops:
+                    if git_dir and not os.path.isabs(o) and not re.match(r"^[A-Za-z]:", o):
+                        o = os.path.join(git_dir, o)
+                    raw.append(o)
+    for pp in (getattr(call, "shell_patch_paths", None) or ()):
+        if pp:
+            raw.append(pp)
+    out = []
+    seen = set()
+    null_low = {n.lower() for n in _NULL_TARGETS}
+    for target in raw:
+        t = str(target).strip()
+        if not t or t.lower() in null_low or t == "$_":
+            continue
+        if any(ch in t for ch in ("$", "`", "*", "?", "[")) or (t.startswith("%") and "%" in t[1:]):
+            continue
+        full = policy._abs(_expand_home(t), call.cwd)
+        if not (policy._under(full, policy.project_dir) or policy._under(full, policy.workspace)):
+            continue
+        rel = policy.rel(full)
+        if not rel or rel == ".":
+            continue
+        low = rel.lower()
+        if low == "agentkit/.local" or low.startswith("agentkit/.local/"):
+            continue
+        key = os.path.normcase(rel)
+        if key not in seen:
+            seen.add(key)
+            out.append(rel)
+    return out
+
+
 def cmd_hook(ctx, a):
     event = a.event
     if event not in HOOK_EVENTS:
         # fail open: a non-zero exit would block (Claude's SubagentStop treats exit 2 as "do not stop") when a
         # newer settings file meets an older uak
         sys.stderr.write("uak hook: unknown event %r ignored (known: %s)\n" % (event, ", ".join(HOOK_EVENTS)))
-        if (HOOK_AGENTS.get(a.agent) or {}).get("format") in EMPTY_JSON_FORMATS:
+        if a.agent == "cursor" and event == "prompt":
+            print('{"continue": true}')
+        elif (HOOK_AGENTS.get(a.agent) or {}).get("format") in EMPTY_JSON_FORMATS:
             print("{}")
         return EXIT_OK
     try:
@@ -4553,9 +4900,11 @@ def cmd_hook(ctx, a):
         sys.stderr.write("uak hook: %s\n" % err.message)
         if a.agent == "antigravity":
             _hook_failed_answer(a.agent, event, err.message)
+        elif a.agent == "cursor" and event == "prompt":
+            print('{"continue": true}')
         elif (HOOK_AGENTS.get(a.agent) or {}).get("format") in EMPTY_JSON_FORMATS:
             print("{}")
-        return EXIT_OK          # fail open for other hosts when misplaced; Antigravity still receives valid JSON
+        return EXIT_OK          # fail open for other hosts when misplaced; Antigravity/Cursor still receive valid JSON
     answered = False
     try:
         payload = _hook_payload(a)
@@ -4631,8 +4980,23 @@ def cmd_hook(ctx, a):
             if str(call.payload.get("source") or "").lower() == "compact":
                 # the conversation was just summarized: the must-follow rules and the task state again, not news
                 _session_answer(call, compaction_context(p, session, found))
+                answered = True
+                sys.stdout.flush()
+                if overlay_on(p):
+                    session_env(call)
+                now = iso_now()
+
+                def _compact_seen(s):
+                    seen = s.get("hooks_seen") if isinstance(s.get("hooks_seen"), dict) else {}
+                    seen[str(call.agent)] = {"t": now, "cwd": call.cwd or ""}
+                    s["hooks_seen"] = seen
+                    s["host"] = call.agent
+                    return True
+
+                _update_session(p, _compact_seen, timeout=1.5, best_effort=True)
                 return EXIT_OK
             _session_answer(call, _session_context(p, session, found, cwd=call.cwd))
+            answered = True
             sys.stdout.flush()
             if overlay_on(p):
                 session_env(call)
@@ -4714,15 +5078,16 @@ def cmd_hook(ctx, a):
                                 v["active"] = False
                         return True, None
                     _update_subagents(p, _mark_turn_idle)
-            if overlay_on(p) and event in ("stop", "interrupt", "session-end") and not call.subagent and \
+            if overlay_on(p) and event in ("stop", "interrupt", "stop-failure", "session-end") and not call.subagent and \
                     not _activity_who(call):
                 try:
-                    append_activity(p, {"kind": "stop" if event in ("stop", "interrupt") else "idle",
+                    append_activity(p, {"kind": "stop" if event in ("stop", "interrupt", "stop-failure") else "idle",
                                         "agent": call.agent, "session": call.session})
                 except Exception as exc:  # noqa: BLE001 - never worth a failed hook
                     hooks_log(p, "activity not written: %s: %s" % (type(exc).__name__, exc))
             try:
-                write_handoff(p, "%s hook (%s)" % (event, call.agent), fast=(event in ("interrupt", "session-end")))
+                write_handoff(p, "%s hook (%s)" % (event, call.agent),
+                              fast=(event in ("interrupt", "stop-failure", "session-end")))
             except (OSError, IOError, ValueError) as exc:
                 hooks_log(p, "handoff not written: %s" % exc)
             if call.format in EMPTY_JSON_FORMATS:
@@ -4750,6 +5115,18 @@ def cmd_hook(ctx, a):
             if call.format in EMPTY_JSON_FORMATS:
                 print("{}")
             return EXIT_OK
+        if event == "post-tool-failure":
+            if overlay_on(p):
+                my_actor = _norm_actor_id(call.actor_id) or _activity_who(call)
+                last = _last_log_line(activity_path(p), session=call.session or None, actor=my_actor)
+                if isinstance(last, dict) and last.get("kind") == "wait":
+                    append_activity(p, dict({"kind": "after", "agent": call.agent, "session": call.session},
+                                            **({"who": _activity_who(call)} if _activity_who(call) else {}),
+                                            **({"id": _norm_actor_id(call.actor_id)} if _norm_actor_id(call.actor_id)
+                                               else {})))
+            if call.format in EMPTY_JSON_FORMATS:
+                print("{}")
+            return EXIT_OK
         if event == "pre-tool":
             limit = hook_time_limit()
             clock = {"open": True}
@@ -4768,12 +5145,13 @@ def cmd_hook(ctx, a):
             finally:
                 clock["open"] = False
                 stop()
-            decision, reason, overridden = _resolve_ask(call, decision, reason)
+            is_ro = bool(policy.readonly_role(call)) if policy.on("role-limits") else False
+            decision, reason, overridden = _resolve_ask(call, decision, reason, readonly=is_ro)
             # the answer goes out before anything that could fail: a logging error must never swallow a decision
             _hook_answer(call, decision, reason, event)
             answered = True
             sys.stdout.flush()
-            if decision != "deny":
+            if decision == "allow":
                 _record_defined_subagent(p, call)
                 _record_antigravity_pending(p, call)
                 _record_claude_pending(p, call)
@@ -4816,7 +5194,7 @@ def cmd_hook(ctx, a):
                 except (OSError, IOError, ValueError) as exc:     # ValueError: a name the log cannot encode
                     hooks_log(p, "touched log not writable: %s" % exc)
             return EXIT_OK
-        policy = HookPolicy(p)
+        policy = HookPolicy(p, light=True)
         # 10.3: the rule files changed and the human has not accepted it (a command the hook could not read, a
         # project-wide replace, a branch switch): said once per change, in the log, the touched-files log and the
         # overlay. The change cannot make the rules looser (effective_rules), so this is news, not an alarm
@@ -4824,10 +5202,8 @@ def cmd_hook(ctx, a):
             note_rules_change(p, call, policy.rules)
         except Exception as exc:  # noqa: BLE001 - never worth a failed hook
             hooks_log(p, "rules change not noted: %s: %s" % (type(exc).__name__, exc))
-        # post-tool: the touched-files log. Antigravity runs PostToolUse after a failed tool call too, with the error
-        # text in the input ("error": empty when the call worked): a failed edit or command changed nothing
-        failed = call.format == "antigravity" and isinstance(call.payload.get("error"), str) and \
-            call.payload["error"].strip()
+        # post-tool: the touched-files log. Skip when the tool call failed or was interrupted.
+        failed = _tool_call_failed(call)
         if overlay_on(p):
             my_actor = _norm_actor_id(call.actor_id) or _activity_who(call)
             last = _last_log_line(activity_path(p), session=call.session or None, actor=my_actor)
@@ -4848,14 +5224,43 @@ def cmd_hook(ctx, a):
                         call.kind == "edit" and call.paths and all(is_agent_plan_file(x) for x in call.paths):
                     plan_report(p, call, dedupe=True)
             if call.kind == "edit" and call.paths:
-                append_touched(p, {"t": iso_now(), "event": "post-tool", "agent": call.agent, "who": _who(call),
-                                   "tool": call.tool, "kind": "edit",
-                                   "paths": [policy.rel(policy._abs(x, call.cwd)) for x in call.paths],
-                                   "session": call.session})
-            elif call.kind == "shell" and call.command and _VCS_LOG_RX.search(call.command):
-                append_touched(p, {"t": iso_now(), "event": "post-tool", "agent": call.agent, "who": _who(call),
-                                   "tool": call.tool, "kind": "vcs", "command": call.command[:300],
-                                   "session": call.session})
+                rec_root = os.path.realpath(p.dir)
+                rec_wt = os.path.normcase(os.path.realpath(getattr(p, "main_dir", p.dir))) != os.path.normcase(rec_root)
+                if not rec_wt and call.paths:
+                    raw0 = call.paths[0]
+                    if not os.path.isabs(raw0):
+                        raw0 = os.path.join(call.cwd if call.cwd and (os.path.isdir(call.cwd) or os.path.isabs(call.cwd)) else p.dir, raw0)
+                    wt_r, m_r = _git_worktree_main(raw0)
+                    if wt_r and m_r:
+                        rec_root = wt_r
+                        rec_wt = True
+                entry = {"t": iso_now(), "event": "post-tool", "agent": call.agent, "who": _who(call),
+                         "tool": call.tool, "kind": "edit",
+                         "paths": [policy.rel(policy._abs(x, call.cwd)) for x in call.paths],
+                         "session": call.session, "project_root": rec_root}
+                if rec_wt:
+                    entry["worktree"] = True
+                append_touched(p, entry)
+            elif call.kind == "shell" and call.command:
+                shell_paths = _shell_touched_paths(policy, call)
+                if shell_paths:
+                    rec_root = os.path.realpath(p.dir)
+                    rec_wt = os.path.normcase(os.path.realpath(getattr(p, "main_dir", p.dir))) != os.path.normcase(rec_root)
+                    if not rec_wt and call.cwd:
+                        wt_r, m_r = _git_worktree_main(call.cwd)
+                        if wt_r and m_r:
+                            rec_root = wt_r
+                            rec_wt = True
+                    entry = {"t": iso_now(), "event": "post-tool", "agent": call.agent, "who": _who(call),
+                             "tool": call.tool, "kind": "edit", "paths": shell_paths,
+                             "command": call.command[:300], "session": call.session, "project_root": rec_root}
+                    if rec_wt:
+                        entry["worktree"] = True
+                    append_touched(p, entry)
+                if _VCS_LOG_RX.search(call.command):
+                    append_touched(p, {"t": iso_now(), "event": "post-tool", "agent": call.agent, "who": _who(call),
+                                       "tool": call.tool, "kind": "vcs", "command": call.command[:300],
+                                       "session": call.session})
         if call.format in EMPTY_JSON_FORMATS:
             print("{}")
         return EXIT_OK

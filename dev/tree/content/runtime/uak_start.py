@@ -32,10 +32,54 @@ def _key(program):
                        os.path.normcase(os.path.abspath(program)).encode("utf-8", "surrogateescape")))
 
 
+def _local_dir(program):
+    ak = os.path.dirname(os.path.dirname(os.path.abspath(program)))
+    local = os.path.join(ak, ".local")
+    if os.path.isdir(local):
+        return local
+    proj = os.path.dirname(ak)
+    try:
+        cur = os.path.realpath(proj)
+        for _ in range(40):
+            dg = os.path.join(cur, ".git")
+            if os.path.isdir(dg):
+                break
+            if os.path.isfile(dg):
+                with open(dg, "r", encoding="utf-8", errors="replace") as f:
+                    line = (f.readline() or "").strip()
+                if line.lower().startswith("gitdir:"):
+                    gd = line.split(":", 1)[1].strip()
+                    if not os.path.isabs(gd):
+                        gd = os.path.join(cur, gd)
+                    gd = os.path.realpath(os.path.normpath(gd))
+                    cm = os.path.join(gd, "commondir")
+                    mg = ""
+                    if os.path.isfile(cm):
+                        with open(cm, "r", encoding="utf-8", errors="replace") as cf:
+                            c = cf.read().strip()
+                        mg = os.path.realpath(os.path.normpath(c if os.path.isabs(c) else os.path.join(gd, c)))
+                    elif os.path.basename(os.path.dirname(gd)).lower() == "worktrees":
+                        mg = os.path.dirname(os.path.dirname(gd))
+                    if mg and os.path.isdir(mg):
+                        mr = os.path.dirname(mg)
+                        rel = os.path.relpath(os.path.realpath(proj), cur)
+                        cand = os.path.normpath(os.path.join(mr, rel, "AgentKit", ".local"))
+                        if os.path.isdir(cand):
+                            return cand
+                break
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    except (OSError, IOError, ValueError):
+        pass
+    return local
+
+
 def _kept_path(program):
     tag = getattr(sys.implementation, "cache_tag", None) or "py%d%d" % sys.version_info[:2]
     tag = "".join(ch if (ch.isalnum() or ch in "-_.") else "_" for ch in str(tag))
-    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(program))), ".local", "uak-code-%s.bin" % tag)
+    return os.path.join(_local_dir(program), "uak-code-%s.bin" % tag)
 
 
 def _load(program, source):
@@ -114,14 +158,15 @@ def _start():
         sys.stderr.write("uak: %s is missing or cannot be read (%s). Re-run AgentKit setup.\n" % (program, exc))
         sys.exit(3)
     code = None
-    if not os.environ.get("UAK_NO_CODE_CACHE"):
+    no_cache = os.environ.get("UAK_NO_CODE_CACHE", "").strip().lower() not in ("", "0", "false", "no")
+    if not no_cache:
         try:
             code = _load(program, source)
         except Exception:  # noqa: BLE001 - a kept file that cannot be used is no reason to fail
             code = None
     if code is None:
         code = compile(source, program, "exec")         # an error in the program shows as it always did
-        if not os.environ.get("UAK_NO_CODE_CACHE"):
+        if not no_cache:
             try:
                 _keep(program, source, code)
             except Exception:  # noqa: BLE001

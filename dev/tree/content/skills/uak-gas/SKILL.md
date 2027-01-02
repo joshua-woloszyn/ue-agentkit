@@ -1,6 +1,6 @@
 ---
 name: uak-gas
-description: "Use when implementing or auditing Gameplay Ability System features: ASC placement and dual-side InitAbilityActorInfo, AttributeSet clamping, UE 5.3+ UGameplayEffectComponent setup, UE 5.5+ GetAssetTags and InstancedPerActor rules, AbilityTasks (PlayMontageAndWait), Gameplay Cues, ExecutionCalculation vs MMC, prediction keys, and read-only GAS audits."
+description: "Use when implementing/auditing GAS: ASC placement, AttributeSets, GameplayEffects, AbilityTasks, Cues."
 requires: ["features:gas"]
 roles: [gas-engineer, code-reviewer]
 ---

@@ -16,7 +16,7 @@
 {% endif %}
 {% endif %}
 {% if readonly_shell %}
-- Python in your shell: a line that only reads (it opens files to read, prints, uses `json`, `re`, `glob`, or starts a command that only reads) runs without a question to the human. Keep such checks that simple. A line that writes, deletes, goes to the network, runs code the hook cannot read or imports the project's own Python files is put to the human first, and you change nothing with Python.
+- Python in your shell: keep checks simple and strictly read-only (reading files, printing, `json`, `re`, `glob`, or read-only commands); your agent's own permission prompt may still ask, and AgentKit asks before any write, delete, network call, unknown import, or code it cannot verify. Never change files with Python.
 {% endif %}
 {% if editor_link, readonly_shell %}
 - Live editor: {% if native_mcp, readonly_editor_meta %}only Epic's read-only discovery tools of the MCP server `{{ readonly_editor_server }}` ({{ editor.url }}) that your tool list names: {{ readonly_editor_tools }} (`call_tool` and every other editor tool are withheld){% elif native_mcp %}none for you: every tool of the editor's MCP server can change the editor or the project, whatever the server is called (`unreal-mcp`, `unreal-mcp-proxy` or another name){% else %}only the read-only tools of the MCP server `unreal-mcp` ({{ editor.url }}); if the editor's server has another name (`unreal-mcp-proxy`, for example), you have none of its tools{% endif %}. You have no tools of any other MCP server{% if readonly_mcp_list %} but those named below{% endif %}. You never start the editor or run `{{ paths.uak }} editor` or `{{ paths.uak }} py`: when you need the editor and it is closed, say so in your hand-back to the Director.

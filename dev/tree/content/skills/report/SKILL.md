@@ -1,6 +1,6 @@
 ---
 name: report
-description: "Use when the reporting rule calls for the report (the end of a finished editing task) or the planned report (with a plan): gathers the facts (`uak report --facts`, the version-control state, the specialists' hand-backs), writes the report in the exact template and attaches it to the task in the owner's overlay window with `uak report` (`--plan` for the planned report). The report is never written into the chat."
+description: "Use when writing a finished or planned report with the exact template for uak report (overlay or chat)."
 ---
 # The report: exact template
 
@@ -11,9 +11,9 @@ exactly; change only the parts in CAPITALS and the repeated entries.
 Commands below use the POSIX launcher; cmd/PowerShell users run `{{ paths.uak_cmd }}` with the same arguments.
 
 ## 1. Basics
-- **Only in the overlay window:** the report is attached to the task in the owner's overlay window with
-  `{{ paths.uak }} report`. Never write the report, or its list of files, into the chat. In the chat, at most one
-  short line says it is attached ("The report is in the overlay window.").
+- **Overlay window (chat fallback only when headless):** attach the report with `{{ paths.uak }} report`.
+  Never write the report, or its list of files, into the chat (at most one short line: "The report is in the overlay window.") —
+  **unless** `{{ paths.uak }} report` explicitly tells you no overlay window can open here, in which case show the report in the chat so the human can see it.
 - **Who:** only the Director makes the report. Specialists end their hand-back with every file they touched instead.
 - **Cumulative:** the report covers the whole task: every step and file at its current state, plus any mistakes made
   during the task (also ones from messages that had no report).
@@ -34,7 +34,7 @@ Before writing, check the workspace yourself; a specialist's hand-back alone is 
   hand-backs below.
 {% endif %}
 - The version-control state: {% if perforce %}`p4 opened` (files opened for edit, add or delete in Perforce){% elif plastic %}`cm status` (files checked out or changed in Plastic){% elif git %}`git status --short` (files modified or staged in git){% else %}none detected: compare file timestamps{% endif %}.
-  It decides which files are checked out and catches files that no tool logged.
+  It decides which files are checked out and catches files that no tool logged (including files written indirectly by scripts).
 - The specialists' hand-backs: each ends with the files it touched, split into project and helper files.
 
 List any file the {% if hooks %}log or {% endif %}version control shows that no hand-back mentioned. Sort each file into project or helper
@@ -60,8 +60,8 @@ STATUS | PATH | HOW IT IS LINKED
 Mistakes
 level N | WHAT HAPPENED, AND WHAT WAS DONE ABOUT IT
 ```
-- **First line:** it starts with `Task:`; `{{ paths.uak }} report` refuses anything else. The parts are separated by
-  ` | `: the task name, {% if perforce %}the task changelist from `{{ paths.uak }} cl` ("changelist 1234", or "no changelist"){% elif plastic %}the Plastic branch (or "no branch"){% elif git %}the git branch (or "no branch"){% else %}"no version control"{% endif %}, "finished", the time{% if hooks_runs %} and the runs{% endif %} from `--facts` (`14 min`{% if hooks_runs %}, `runs: blueprint-engineer 2, qa-engineer 1`{% endif %}). {% if hooks_runs %}Nothing else from its summary line goes in the header (the counts are for your own check), and leave the runs out when it says none were recorded.{% elif hooks %}No runs are recorded here (the hooks{{ hooks_scope }} have no event for a specialist's start), so the header has the time only.{% else %}Without hooks no runs are recorded, so the header has the time only.{% endif %} If `{{ paths.uak }} start` was not run when this task started, the time is not this task's: leave it out rather than guess.
+- **First line:** starts with `Task:`; `{{ paths.uak }} report` refuses anything else. For finished reports, if you
+  give only `Task: TASK NAME` (no ` | ` parts), `{{ paths.uak }} report` auto-fills the {% if perforce %}changelist{% elif plastic %}branch{% elif git %}branch{% else %}VCS{% endif %}, `finished`, elapsed time{% if hooks_runs %}, and runs{% endif %} from project state; otherwise supply ` | `-separated parts from `--facts` (`14 min`{% if hooks_runs %}, `runs: blueprint-engineer 2, qa-engineer 1`{% endif %}). {% if hooks_runs %}Nothing else from its summary line goes in the header, and leave runs out when none were recorded.{% elif hooks %}No runs are recorded here (the hooks{{ hooks_scope }} have no event for a specialist's start), so the header has the time only.{% else %}Without hooks no runs are recorded, so the header has the time only.{% endif %} If `{{ paths.uak }} start` was not run when this task started, leave time out rather than guess.
 - **Headings:** exactly as above, each on a line of its own. A group with no files has the one line `none`. Leave out
   "Affected" when the rule does (it is in the finished report only when the plan had one), and "Mistakes" when there
   were none.
@@ -81,7 +81,9 @@ level N | WHAT HAPPENED, AND WHAT WAS DONE ABOUT IT
 - **Wording:** short and plain; no tool names or internal ids.
 
 ## 4. Attach it
-In Bash, zsh or Git Bash:
+Prefer writing the report to `{{ paths.agentkit }}.local/scratch/report.txt` with a file tool and running
+`{{ paths.uak }} report --file {{ paths.agentkit }}.local/scratch/report.txt` (avoids quoting/shell issues on long reports).
+Or pipe via stdin in Bash, zsh or Git Bash:
 ```
 {{ paths.uak }} report <<'REPORT'
 Task: ...
@@ -95,9 +97,9 @@ Task: ...
 ...
 '@ | {{ paths.uak_cmd }} report
 ```
-Where neither works, write the report into `{{ paths.agentkit }}.local/scratch/report.txt` (inside the kit's scratch folder, never outside the project) and run
-`{{ paths.uak }} report --file {{ paths.agentkit }}.local/scratch/report.txt`. `uak report` answers that the report is attached; then end the message with at
-most one line saying so. When it refuses (not a report, empty, too long), fix the text and run it again.
+Check the answer from `{{ paths.uak }} report`: if it says the report is attached in the overlay window, end the chat
+message with at most one short line saying so; if it says no overlay window can open here, show the report in the chat.
+When it refuses (not a report, empty, too long), fix the text and run it again.
 
 ## 5. Planned report (with a plan)
 Attach the planned report with `{{ paths.uak }} report --plan` first (the files the plan will touch and who will touch

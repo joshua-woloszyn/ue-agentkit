@@ -111,6 +111,13 @@ def write_bytes(path, data):
             os.chmod(tmp, stat.S_IMODE(os.stat(target).st_mode))
         except OSError:
             pass                    # a new file: the usual permissions
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    try:
         os.replace(tmp, target)
         return
     except OSError:
@@ -118,6 +125,8 @@ def write_bytes(path, data):
             os.remove(tmp)
         except OSError:
             pass
+        if not IS_WINDOWS and os.path.exists(target):
+            raise
     with open(target, "wb") as f:
         f.write(data)
 
@@ -187,21 +196,21 @@ def size_text(count):
 def rmtree_force(path):
     """shutil.rmtree that also removes read-only files (synced Perforce workspaces, Windows)."""
     def onerror(func, p, _exc):
+        if os.path.islink(p):
+            return
         try:
-            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+            mode = stat.S_IWRITE | stat.S_IREAD | (stat.S_IXUSR if os.path.isdir(p) else 0)
+            os.chmod(p, mode)
             func(p)
         except OSError:
             pass
-    if os.path.isdir(path):
+    if os.path.isdir(path) and not os.path.islink(path):
         shutil.rmtree(path, onerror=onerror)
 
 
 def resolve_path(path):
     """Absolute, normalized, symlink- and junction-resolved path (also for paths that do not exist yet)."""
-    path = os.path.abspath(path)
-    if not IS_WINDOWS or sys.version_info >= (3, 8):
-        return os.path.realpath(path)
-    return _resolve_windows37(path)
+    return os.path.realpath(os.path.abspath(path))
 
 
 def file_identity(path):
@@ -217,41 +226,6 @@ def file_identity(path):
     except (OSError, ValueError):
         pass
     return ("path", os.path.normcase(resolve_path(path)))
-
-
-def _strip_long_prefix(path):
-    if path.startswith("\\\\?\\UNC\\"):
-        return "\\\\" + path[8:]
-    if path.startswith("\\\\?\\"):
-        return path[4:]
-    return path
-
-
-def _resolve_windows37(path, hops=0):
-    """os.path.realpath on Windows before 3.8 ignores symlinks and junctions: resolve the longest existing prefix
-    with GetFinalPathNameByHandle, follow a dangling symlink by hand, and append the parts that do not exist yet."""
-    try:
-        import nt
-        final = nt._getfinalpathname
-    except (ImportError, AttributeError):
-        return os.path.normpath(path)
-    head, tail = os.path.normpath(path), []
-    while True:
-        if os.path.exists(head):
-            try:
-                head = _strip_long_prefix(final(head))
-            except OSError:
-                pass
-            break
-        if os.path.islink(head) and hops < 40:     # dangling symlink: where would a write through it land?
-            target = os.path.join(os.path.dirname(head), _strip_long_prefix(os.readlink(head)))
-            return _resolve_windows37(os.path.join(target, *tail), hops + 1)
-        parent = os.path.dirname(head)
-        if parent == head:
-            break
-        tail.insert(0, os.path.basename(head))
-        head = parent
-    return os.path.normpath(os.path.join(head, *tail))
 
 
 _DRIVE = re.compile(r"^[A-Za-z]:")
@@ -355,8 +329,7 @@ def home():
     return os.path.expanduser("~")
 
 
-def glob_to_regex(pattern):
-    """Gitignore-ish glob -> regex for posix relative paths. Supports **, *, ?, {a,b}."""
+def _glob_body(pattern):
     i, out = 0, []
     while i < len(pattern):
         c = pattern[i]
@@ -373,18 +346,43 @@ def glob_to_regex(pattern):
         elif c == "?":
             out.append("[^/]")
         elif c == "{":
-            end = pattern.find("}", i)
-            if end == -1:
+            depth, end = 1, i + 1
+            while end < len(pattern) and depth:
+                if pattern[end] == "{":
+                    depth += 1
+                elif pattern[end] == "}":
+                    depth -= 1
+                end += 1
+            if depth:
                 out.append(re.escape(c))
             else:
-                alts = pattern[i + 1:end].split(",")
-                out.append("(?:" + "|".join(re.escape(a) for a in alts) + ")")
-                i = end + 1
+                inner = pattern[i + 1:end - 1]
+                alts, buf, bd = [], [], 0
+                for ch in inner:
+                    if ch == "{":
+                        bd += 1
+                        buf.append(ch)
+                    elif ch == "}":
+                        bd -= 1
+                        buf.append(ch)
+                    elif ch == "," and bd == 0:
+                        alts.append("".join(buf))
+                        buf = []
+                    else:
+                        buf.append(ch)
+                alts.append("".join(buf))
+                out.append("(?:" + "|".join(_glob_body(a) for a in alts) + ")")
+                i = end
                 continue
         else:
             out.append(re.escape(c))
         i += 1
-    return re.compile("^" + "".join(out) + "$")
+    return "".join(out)
+
+
+def glob_to_regex(pattern):
+    """Gitignore-ish glob -> regex for posix relative paths. Supports **, *, ?, {a,b} (including wildcards in braces)."""
+    return re.compile("^" + _glob_body(pattern) + "$")
 
 
 class Console(object):

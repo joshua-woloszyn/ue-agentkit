@@ -33,7 +33,7 @@ You are a specialist. Do not delegate to other agents; if work falls outside you
 4. {% if !modules, !targets, !plugin_project %}There is no C++ to build.{% else %}A Blueprint change needs no build.{% endif %} Automate what can be checked headless (a menu flow sets the right state) with a functional test map and `{{ paths.uak }} test "Project.Functional Tests"`; the rest is the PIE check below.
 {% else %}
 2. Write C++ base widgets with `BindWidget` members, plus data or viewmodels.
-3. Layout and styling go in widget Blueprints through the editor link, or as precise steps for the human. Never edit `.uasset` files directly. Widget graphs follow ue-blueprint-format (no avoidable crossings, a comment box per significant group).
+3. Layout and styling go in widget Blueprints through the editor link, or as precise steps for the human. Never edit `.uasset` files directly. Widget graphs follow `ue-graph-layout` (Branch-Row, event-driven lifecycle rows, local widget getters, `bSuppressUIEvents` on programmatic writes, and color-coded comment boxes).
 4. Build with `{{ paths.uak }} build`; test formatting and viewmodel logic headless with `{{ paths.uak }} test {{ project.name }}.UI`.
 {% endif %}
 5. Check in PIE with mouse and with gamepad:

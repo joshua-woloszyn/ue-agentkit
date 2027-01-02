@@ -58,8 +58,8 @@ def record_uak_error(exc, command=None):
         project_dir = locate_project_dir()
         if not project_dir:
             return
-        local = os.path.join(project_dir, "AgentKit", ".local")
-        if not os.path.isdir(os.path.join(project_dir, "AgentKit")):
+        local = resolve_local_dir(project_dir)
+        if not os.path.isdir(os.path.join(project_dir, "AgentKit")) and not os.path.isdir(os.path.dirname(local)):
             return
         ensure_dir(local)
         path = os.path.join(local, ERRORS_FILE)
@@ -583,19 +583,44 @@ def tidy_survey(project):
           "housekeeper",
           [{"path": f[0], "bytes": f[1]} for f in mem[:40]])
     # 3. scratch files
-    scratch = _tidy_files(os.path.join(agentkit, ".local", "scratch"))
+    scratch = _tidy_files(os.path.join(project.local_dir, "scratch"))
     old = [f for f in scratch if now - f[2] > TIDY_SCRATCH_OLD_DAYS * 86400]
     sc_findings = (["%d older than %d days" % (len(old), TIDY_SCRATCH_OLD_DAYS)] if old else [])
     sc_total = sum(f[1] for f in scratch)
     if sc_total > TIDY_SCRATCH_BIG:
         sc_findings.append("%s total in scratch (over 25 MB)" % human_size(sc_total))
+    def _sc_rel(fp):
+        try:
+            return os.path.relpath(fp, project.dir).replace(os.sep, "/")
+        except ValueError:
+            return fp.replace(os.sep, "/")
     group("scratch", "Scratch files (AgentKit/.local/scratch/)", scratch, sc_findings,
           "The Housekeeper deletes the ones the human picks (all, or those older than %d days)."
           % TIDY_SCRATCH_OLD_DAYS, "housekeeper",
-          [{"path": os.path.relpath(f[0], project.dir).replace(os.sep, "/"), "bytes": f[1],
+          [{"path": _sc_rel(f[0]), "bytes": f[1],
             "days": int((now - f[2]) // 86400)} for f in sorted(scratch, key=lambda f: f[2])[:40]])
-    # 4. setup's copies next to files the owner changed
+    # 4. setup's copies next to files the owner changed (also inside AgentKitBridge/AgentKitGraph Content/Python)
     new = [f for f in _tidy_files(workspace) if f[0].endswith(".agentkit-new")]
+    seen_new = set(os.path.normcase(os.path.realpath(f[0])) for f in new)
+    for plug in ("AgentKitBridge", "AgentKitGraph"):
+        pdir = os.path.join(project.dir, "Plugins", plug)
+        if not os.path.isdir(pdir):
+            continue
+        for cur, dirs, files in os.walk(pdir):
+            dirs[:] = [x for x in dirs if x.lower() not in ("binaries", "intermediate", "saved", "deriveddatacache", ".git")]
+            for name in files:
+                if not name.endswith(".agentkit-new"):
+                    continue
+                full = os.path.join(cur, name)
+                real = os.path.normcase(os.path.realpath(full))
+                if real in seen_new:
+                    continue
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                seen_new.add(real)
+                new.append((full, st.st_size, st.st_mtime))
     group("agentkit_new", "Setup's newer copies (*.agentkit-new, next to files you changed)", new,
           ["%d waiting" % len(new)] if new else [],
           "For each: keep your file (the Housekeeper deletes the .agentkit-new copy) or take setup's (you merge or "
@@ -848,7 +873,7 @@ def cleanup_findings(project):
             out.append("Claude Code's memory index (MEMORY.md) is %d lines" % lines)
             break
     now = time.time()
-    scratch = _tidy_files(os.path.join(project.dir, "AgentKit", ".local", "scratch"))
+    scratch = _tidy_files(os.path.join(project.local_dir, "scratch"))
     old = [f for f in scratch if now - f[2] > TIDY_SCRATCH_OLD_DAYS * 86400]
     if len(old) >= TIDY_REMIND_SCRATCH:
         out.append("%d scratch files are older than %d days" % (len(old), TIDY_SCRATCH_OLD_DAYS))
@@ -1161,6 +1186,8 @@ def build_parser(json_errors=False):
                         "popups (inspect dialogs), or popup (act on a popup)")
     p.add_argument("--map", default=None)
     p.add_argument("--no-mcp", action="store_true", help="do not start the native MCP server")
+    p.add_argument("--focus", action="store_true",
+                   help="open: bring an already-running Unreal Editor window to the front")
     p.add_argument("--save", action="store_true",
                    help="close/restart: back up and save unsaved editor assets/maps first (`uak save`)")
     p.add_argument("--timeout", type=int, default=None,
@@ -1249,6 +1276,8 @@ def build_parser(json_errors=False):
                         "other LogScript script errors, Blueprint Runtime Error, LogBlueprint compile warnings); "
                         "repeats folded, errors first, --tail lines of whole messages")
     p.add_argument("--crash", action="store_true")
+    p.add_argument("--no-mark", action="store_true",
+                   help="with --crash, inspect new crashes without marking them seen")
     p.add_argument("--name", default=None)
 
     p = add("jobs", cmd_jobs, "list background jobs, or show one (uak jobs ID)")
@@ -1407,7 +1436,7 @@ def main(argv=None):
     ctx = Context(args)
     try:
         rc = int(args.func(ctx, args) or 0)
-        if args.command == "build" and not getattr(args, "background", False):
+        if args.command == "build" and not getattr(args, "background", False) and rc in (EXIT_OK, EXIT_FAIL):
             try:
                 note_result(ctx.project(), "build", ok=rc == EXIT_OK)
             except UakError:

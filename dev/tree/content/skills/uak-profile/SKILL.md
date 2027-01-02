@@ -1,6 +1,6 @@
 ---
 name: uak-profile
-description: "Use when investigating performance or memory - low FPS, hitches, slow ticks, render or GPU bottlenecks, high memory or leaks, slow loading, or network bandwidth in multiplayer - with stat commands, Unreal Insights traces, the CSV profiler and memreport, and when naming your own code in a trace (C++ trace scopes, Blueprint named events) so a change can be measured before and after."
+description: "Use when investigating UE performance or memory with stat commands, Unreal Insights, CSV, memreport."
 ---
 # Profile {{ project.name }} ({{ engine.label }})
 

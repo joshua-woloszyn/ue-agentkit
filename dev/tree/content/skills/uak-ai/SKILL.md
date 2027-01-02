@@ -1,6 +1,6 @@
 ---
 name: uak-ai
-description: "Use when implementing or debugging Unreal NPC AI: StateTree tasks/conditions/evaluators/schemas, Behavior Tree tasks and Blackboard key selectors (avoiding node instancing traps), AI Perception and team attitudes, NavMesh and Navigation Invokers, EQS queries, Smart Objects, and verifying behavior with Visual Logger and Gameplay Debugger."
+description: "Use when building UE AI: StateTree, Behavior Trees, Blackboards, Perception, NavMesh, EQS, Smart Objects."
 requires: ["features:ai"]
 roles: [ai-engineer]
 ---

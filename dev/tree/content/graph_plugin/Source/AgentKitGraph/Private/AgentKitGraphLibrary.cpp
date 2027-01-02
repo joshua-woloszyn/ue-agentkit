@@ -322,11 +322,11 @@ namespace
 		return true;
 	}
 
-	// The PNG encoder moved: UE5 has PNGCompressImageArray (64-bit arrays); UE4's CompressImageArray writes the same
-	// PNG (it swaps FColor's BGRA order itself). Both live in the Engine module.
+	// The PNG encoder moved in UE 5.1: UE 5.1+ has PNGCompressImageArray (64-bit arrays); UE 4.x and UE 5.0 use
+	// CompressImageArray (it swaps FColor's BGRA order itself). Both live in the Engine module.
 	bool SavePng(const TArray<FColor>& Pixels, int32 Width, int32 Height, const FString& Path)
 	{
-#if ENGINE_MAJOR_VERSION >= 5
+#if ENGINE_MAJOR_VERSION > 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 1)
 		TArray64<uint8> Png;
 		FImageUtils::PNGCompressImageArray(Width, Height, Pixels, Png);
 #else
@@ -757,9 +757,10 @@ FString UAgentKitGraphLibrary::ArrangeGraph(UBlueprint* Blueprint, FName GraphNa
 				{
 					continue;
 				}
+				UEdGraphNode* Target = Linked->GetOwningNode();
 				PinLinked = true;
-				const int32 TargetRow = Branch == 0 ? RowIndex : ++NextRow;
-				Walk(Linked->GetOwningNode(), Col + 1, TargetRow);
+				const int32 TargetRow = (Branch == 0 || Visited.Contains(Target)) ? RowIndex : ++NextRow;
+				Walk(Target, Col + 1, TargetRow);
 			}
 			if (PinLinked)
 			{
@@ -776,10 +777,32 @@ FString UAgentKitGraphLibrary::ArrangeGraph(UBlueprint* Blueprint, FName GraphNa
 		}
 	}
 
-	// 2. Pure data nodes: one column left of the first node that consumes them, stacked above its row.
+	// Track occupied Y coordinates per column so pure data nodes never overlap exec nodes or sibling pure chains.
+	TMap<int32, TArray<int32>> OccupiedY;
+	for (UEdGraphNode* Node : Visited)
+	{
+		OccupiedY.FindOrAdd(Column.FindRef(Node)).Add(Row.FindRef(Node) * RowStep);
+	}
+
+	// 2. Pure data nodes: one column left of the first node that consumes them, stacked above its row without overlap.
 	// Iterate until a fixed point so chained pure nodes (A -> B -> Exec) walk upstream column by column.
 	TMap<UEdGraphNode*, int32> StackAbove;
 	TMap<UEdGraphNode*, int32> PureOffsetY;
+	const int32 PureMinGap = FMath::Max(64, RowStep / 2);
+	auto IsSlotFree = [&](int32 ColIdx, int32 CandY) -> bool
+	{
+		if (const TArray<int32>* Used = OccupiedY.Find(ColIdx))
+		{
+			for (int32 ExistingY : *Used)
+			{
+				if (FMath::Abs(ExistingY - CandY) < PureMinGap)
+				{
+					return false;
+				}
+			}
+		}
+		return true;
+	};
 	bool PlacedAny = true;
 	for (int32 Pass = 0; PlacedAny && Pass < Nodes.Num(); ++Pass)
 	{
@@ -814,9 +837,17 @@ FString UAgentKitGraphLibrary::ArrangeGraph(UBlueprint* Blueprint, FName GraphNa
 			{
 				const int32 Depth = StackAbove.FindRef(Consumer) + 1;
 				StackAbove.Add(Consumer, Depth);
-				Column.Add(Node, Column.FindRef(Consumer) - 1);
-				Row.Add(Node, Row.FindRef(Consumer));
-				PureOffsetY.Add(Node, PureOffsetY.FindRef(Consumer) - Depth * (RowStep / 2));
+				const int32 PureCol = Column.FindRef(Consumer) - 1;
+				const int32 ConsumerY = Row.FindRef(Consumer) * RowStep + PureOffsetY.FindRef(Consumer);
+				int32 TargetY = ConsumerY - Depth * PureMinGap;
+				while (!IsSlotFree(PureCol, TargetY))
+				{
+					TargetY -= PureMinGap;
+				}
+				OccupiedY.FindOrAdd(PureCol).Add(TargetY);
+				Column.Add(Node, PureCol);
+				Row.Add(Node, 0);
+				PureOffsetY.Add(Node, TargetY);
 				Visited.Add(Node);
 				PlacedAny = true;
 			}

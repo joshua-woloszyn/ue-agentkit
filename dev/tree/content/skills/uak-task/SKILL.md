@@ -1,6 +1,6 @@
 ---
 name: uak-task
-description: "Use when you start a new task, continue earlier work, stop for the day or end a session, undo a whole task, need the task's Perforce changelist, or notice that the conversation was summarized: the exact uak start, uak cl, uak handoff and uak backup --restore --task commands, what each one does and what stays the human's decision."
+description: "Use when starting, continuing, handing off, or undoing a task via uak start, cl, handoff, backup --restore."
 ---
 # Start, hand off and undo a task
 

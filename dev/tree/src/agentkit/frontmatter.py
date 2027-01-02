@@ -52,9 +52,15 @@ def parse(head):
 
 
 def _strip_comment(value):
-    out, quote = [], None
-    for i, ch in enumerate(value):
+    out, quote, i, n = [], None, 0, len(value)
+    while i < n:
+        ch = value[i]
         if quote:
+            if quote == '"' and ch == "\\" and i + 1 < n:
+                out.append(ch)
+                out.append(value[i + 1])
+                i += 2
+                continue
             if ch == quote:
                 quote = None
         elif ch in "\"'":
@@ -62,6 +68,7 @@ def _strip_comment(value):
         elif ch == "#" and (i == 0 or value[i - 1].isspace()):
             break
         out.append(ch)
+        i += 1
     return "".join(out)
 
 
@@ -72,9 +79,15 @@ def _value(value):
 
 
 def _split_inline(inner):
-    items, buf, quote = [], [], None
-    for ch in inner:
+    items, buf, quote, i, n = [], [], None, 0, len(inner)
+    while i < n:
+        ch = inner[i]
         if quote:
+            if quote == '"' and ch == "\\" and i + 1 < n:
+                buf.append(ch)
+                buf.append(inner[i + 1])
+                i += 2
+                continue
             buf.append(ch)
             if ch == quote:
                 quote = None
@@ -86,17 +99,21 @@ def _split_inline(inner):
             buf = []
         else:
             buf.append(ch)
+        i += 1
     if "".join(buf).strip():
         items.append("".join(buf).strip())
     return [i for i in items if i != ""]
+
+
+_DQ_UNESCAPE = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
 
 
 def _scalar(value):
     if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
         inner = value[1:-1]
         if value[0] == '"':
-            inner = inner.replace('\\"', '"').replace("\\\\", "\\")
-        return inner
+            return re.sub(r'\\([nrt"\\])', lambda m: _DQ_UNESCAPE[m.group(1)], inner)
+        return inner.replace("''", "'")
     low = value.lower()
     if low == "true":
         return True
@@ -109,11 +126,12 @@ def _scalar(value):
     return value
 
 
-# "@" may not start a plain YAML scalar (reserved indicator), so a leading "@" is quoted
-_PLAIN_SAFE = re.compile(r"^[A-Za-z0-9_./()+-][A-Za-z0-9 _./@()+,'-]*$")
+# "@" may not start a plain YAML scalar (reserved indicator); inside inline flow lists, "," must also be quoted
+_PLAIN_SAFE = re.compile(r"^[A-Za-z0-9_./()+-][A-Za-z0-9 _./@()+'-]*$")
+_PLAIN_SAFE_SCALAR = re.compile(r"^[A-Za-z0-9_./()+-][A-Za-z0-9 _./@()+,'-]*$")
 
 
-def quote(value):
+def quote(value, in_list=False):
     """Serialize a scalar for YAML output (also valid for most agents' frontmatter parsers)."""
     if value is True:
         return "true"
@@ -124,10 +142,13 @@ def quote(value):
     if isinstance(value, int):
         return str(value)
     text = str(value)
-    if _PLAIN_SAFE.match(text) and text.lower() not in ("true", "false", "null", "yes", "no", "on", "off") \
+    pat = _PLAIN_SAFE if in_list else _PLAIN_SAFE_SCALAR
+    if pat.match(text) and text.lower() not in ("true", "false", "null", "yes", "no", "on", "off") \
             and not re.match(r"^-?\d", text) and not text.endswith(" ") and text != "-" and not text.startswith("- "):
         return text
-    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    esc = (text.replace("\\", "\\\\").replace('"', '\\"')
+           .replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t"))
+    return '"' + esc + '"'
 
 
 def dump(meta):
@@ -137,7 +158,7 @@ def dump(meta):
         if value is None:
             continue
         if isinstance(value, (list, tuple)):
-            lines.append("%s: [%s]" % (key, ", ".join(quote(v) for v in value)))
+            lines.append("%s: [%s]" % (key, ", ".join(quote(v, in_list=True) for v in value)))
         else:
             lines.append("%s: %s" % (key, quote(value)))
     lines.append("---")

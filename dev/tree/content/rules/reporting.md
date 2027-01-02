@@ -8,8 +8,8 @@ applies_to: ["**"]
 ---
 ## Essentials
 - Keep messages brief and plain: result first, then only what the owner needs to know or decide. Ask one decision at a time (options + recommendation) unless choices are independent.
-- The report goes to the owner's overlay window, never into the chat: after any editing task, attach it with the `report` skill (`{{ paths.uak }} report`). Not mid-task, not for questions, not when nothing was edited. Cumulative per task.
-- With a plan, attach the planned report first (`{{ paths.uak }} report --plan`), then present the plan (for plan mode, see details). In chat, at most one short line says a report is attached; never list its files or mistakes there.
+- The report goes to the owner's overlay window, never into the chat (unless `{{ paths.uak }} report` says no overlay window can open here — then show it in chat): after any editing task, attach it with the `report` skill (`{{ paths.uak }} report`). Not mid-task, not for questions, not when nothing was edited. Cumulative per task.
+- With a plan, attach the planned report first (`{{ paths.uak }} report --plan`), then present the plan (for plan mode, see details). In chat, at most one short line says a report is attached (unless no overlay window can open); never list its files or mistakes there otherwise.
 - Always use the `report` skill; never improvise. Start each "what I did and why" line with who did it (`blueprint-engineer`, `Director`).
 - Keep it true: check the workspace (`{{ paths.uak }} report --facts`{% if hooks %}, from the hook-written log{% if hooks_some %}; agents without hooks are not in it{% endif %}{% endif %}, vs {% if perforce %}`p4 opened`{% elif plastic %}`cm status`{% elif git %}`git status`{% else %}file timestamps and read-only bit{% endif %}), never a hand-back alone.
 - Specialists end their hand-back with every file created/edited/deleted/touched (project vs helper files, {% if perforce %}opened{% else %}checkout{% endif %} state, one line of what and why).

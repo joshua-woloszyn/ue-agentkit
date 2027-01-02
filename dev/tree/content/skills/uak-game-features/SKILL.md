@@ -1,6 +1,6 @@
 ---
 name: uak-game-features
-description: "Use when building or auditing modular Game Feature plugins (Lyra pattern): GameFeaturePlugin layout and .uplugin metadata, UGameFeatureAction activation/deactivation symmetry, UGameFrameworkComponentManager receivers and IGameFrameworkInitStateInterface init-state chains, and enforcing one-way dependencies from Game Features to core modules."
+description: "Use when building modular Game Feature plugins (Lyra pattern), actions, init-state chains, dependencies."
 requires: ["features:game_features"]
 roles: [systems-engineer, gameplay-engineer]
 ---

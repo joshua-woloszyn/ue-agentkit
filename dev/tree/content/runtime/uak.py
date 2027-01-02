@@ -94,7 +94,7 @@ except ImportError:  # pragma: no cover
     def _html_unescape(s):
         return s
 
-UAK_VERSION = "10.54"
+UAK_VERSION = "10.55"
 # The newest Unreal Engine this kit was checked against (the same value as CHECKED_ENGINE in setup's
 # agentkit/__init__.py). On a newer engine everything still runs, but what the kit says about the editor link (how its
 # MCP server starts, tool names, Python) describes this version: `uak doctor` and setup say so.
@@ -516,6 +516,30 @@ def _popen(cmd, **kw):
     return subprocess.Popen(cmd, **_quiet(kw))
 
 
+def _posix_descendants(root_pid):
+    """Best-effort descendant PIDs of `root_pid` via `ps` (POSIX only; never includes our own PID or parent)."""
+    rc, out = capture(["ps", "-ax", "-o", "pid=,ppid="], timeout=5)
+    if rc != 0 or not out:
+        return []
+    children = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    seen = set()
+    order = []
+    stack = list(children.get(int(root_pid), ()))
+    protected = {os.getpid(), os.getppid(), int(root_pid)}
+    while stack:
+        pid = stack.pop()
+        if pid in seen or pid in protected:
+            continue
+        seen.add(pid)
+        order.append(pid)
+        stack.extend(children.get(pid, ()))
+    return order
+
+
 def kill_tree(proc):
     if proc.poll() is not None:
         return
@@ -524,13 +548,39 @@ def kill_tree(proc):
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_quiet({}))
     else:
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            for _ in range(50):
-                if proc.poll() is not None:
-                    return
-                time.sleep(0.1)
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            pgid = os.getpgid(proc.pid)
+            my_pgid = os.getpgrp()
+            if pgid > 0 and pgid != my_pgid:
+                os.killpg(pgid, signal.SIGTERM)
+                for _ in range(50):
+                    if proc.poll() is not None:
+                        return
+                    time.sleep(0.1)
+                os.killpg(pgid, signal.SIGKILL)
+                return
         except (OSError, AttributeError):
+            pass
+        # Child shares our process group (e.g. run_foreground): NEVER killpg our own group.
+        desc = _posix_descendants(proc.pid)
+        for pid in desc:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        for _ in range(50):
+            if proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        for pid in desc + _posix_descendants(proc.pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        if proc.poll() is None:
             try:
                 proc.kill()
             except OSError:
@@ -620,12 +670,26 @@ def run_logged(cmd, log_path, cwd=None, echo=None, timeout=None):
     else:
         kw["start_new_session"] = True
     logf = open(log_path, "wb")
+    run_marker = None
     try:
         try:
             proc = _popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           stdin=subprocess.DEVNULL, **kw)
         except OSError as e:
             raise UakError("could not start %s: %s" % (cmd[0], e), EXIT_ENV)
+
+        # Record live foreground child PID under AgentKit/.local/active-runs/ so `uak editor cleanup --include-headless`
+        # never kills a running foreground `uak test` / `uak py --headless` / `uak check` process.
+        try:
+            log_dir = os.path.dirname(os.path.abspath(log_path))
+            local_parent = os.path.dirname(log_dir)
+            if os.path.basename(log_dir) == "logs" and os.path.basename(local_parent) == ".local":
+                runs_dir = os.path.join(local_parent, "active-runs")
+                ensure_dir(runs_dir)
+                run_marker = os.path.join(runs_dir, "%d.json" % proc.pid)
+                write_json_atomic(run_marker, {"pid": proc.pid, "runner_pid": os.getpid(), "started": time.time()})
+        except OSError:
+            run_marker = None
 
         def pump():
             for raw in iter(proc.stdout.readline, b""):
@@ -658,6 +722,11 @@ def run_logged(cmd, log_path, cwd=None, echo=None, timeout=None):
         reader.join(10)
         return proc.returncode, timed_out
     finally:
+        if run_marker:
+            try:
+                os.remove(run_marker)
+            except OSError:
+                pass
         logf.close()
 
 
@@ -759,31 +828,56 @@ def pid_alive(pid):
 
 
 class _LocalLock(object):
-    """Cross-platform binary advisory file lock under AgentKit/.local/ (never unlinks the lockfile)."""
+    """Cross-platform binary advisory file lock under AgentKit/.local/ (never unlinks unless cleanup=True)."""
 
-    def __init__(self, path, timeout=10.0, best_effort=False):
+    def __init__(self, path, timeout=10.0, best_effort=False, cleanup=False):
         self.path = path
         self.timeout = float(timeout)
         self.best_effort = bool(best_effort)
+        self.cleanup = bool(cleanup)
         self.fp = None
         self.locked = False
 
-    def __enter__(self):
+    def _open_file(self):
+        ensure_dir(os.path.dirname(self.path))
+        fp = open(self.path, "a+b")
+        fp.seek(0, os.SEEK_END)
+        if fp.tell() == 0:
+            fp.write(b"\0")
+            fp.flush()
+        return fp
+
+    def _unlock_close(self, fp, unlock=False):
+        if fp is None:
+            return
+        if unlock:
+            try:
+                if IS_WINDOWS:
+                    import msvcrt
+                    fp.seek(0)
+                    msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+            except (OSError, IOError):
+                pass
         try:
-            ensure_dir(os.path.dirname(self.path))
-            self.fp = open(self.path, "a+b")
-            self.fp.seek(0, os.SEEK_END)
-            if self.fp.tell() == 0:
-                self.fp.write(b"\0")
-                self.fp.flush()
+            fp.close()
         except (OSError, IOError):
-            self.fp = None
-            if self.best_effort:
-                return self
-            raise
+            pass
+
+    def __enter__(self):
         deadline = time.time() + self.timeout
         step = 0
         while True:
+            if self.fp is None:
+                try:
+                    self.fp = self._open_file()
+                except (OSError, IOError):
+                    self.fp = None
+                    if self.best_effort:
+                        return self
+                    raise
             try:
                 if IS_WINDOWS:
                     import msvcrt
@@ -792,14 +886,27 @@ class _LocalLock(object):
                 else:
                     import fcntl
                     fcntl.flock(self.fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if self.cleanup:
+                        # Verify the locked fd is still the directory entry at self.path (prevents unlink races).
+                        try:
+                            st_fd = os.fstat(self.fp.fileno())
+                            st_p = os.stat(self.path)
+                            same = (st_fd.st_ino == st_p.st_ino and st_fd.st_dev == st_p.st_dev)
+                        except OSError:
+                            same = False
+                        if not same:
+                            self._unlock_close(self.fp, unlock=True)
+                            self.fp = None
+                            if time.time() >= deadline:
+                                if self.best_effort:
+                                    return self
+                                raise UakError("timed out waiting for lock %s" % self.path, EXIT_ENV)
+                            continue
                 self.locked = True
                 return self
             except (OSError, IOError):
                 if time.time() >= deadline:
-                    try:
-                        self.fp.close()
-                    except (OSError, IOError):
-                        pass
+                    self._unlock_close(self.fp, unlock=False)
                     self.fp = None
                     if self.best_effort:
                         return self
@@ -809,23 +916,20 @@ class _LocalLock(object):
 
     def __exit__(self, _et, _ev, _tb):
         if self.fp is not None:
-            if self.locked:
+            was_locked = self.locked
+            if was_locked and self.cleanup and not IS_WINDOWS:
                 try:
-                    if IS_WINDOWS:
-                        import msvcrt
-                        self.fp.seek(0)
-                        msvcrt.locking(self.fp.fileno(), msvcrt.LK_UNLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(self.fp.fileno(), fcntl.LOCK_UN)
-                except (OSError, IOError):
+                    os.remove(self.path)
+                except OSError:
                     pass
-                self.locked = False
-            try:
-                self.fp.close()
-            except (OSError, IOError):
-                pass
+            self._unlock_close(self.fp, unlock=was_locked)
+            self.locked = False
             self.fp = None
+            if was_locked and self.cleanup and IS_WINDOWS:
+                try:
+                    os.remove(self.path)
+                except OSError:
+                    pass
 
 
 LOCAL_TEST_REPORTS_KEEP = 20
@@ -1236,7 +1340,25 @@ def locate_project_dir():
     here = os.path.dirname(os.path.abspath(__file__))
     if (os.path.basename(here).lower() == "tools"
             and os.path.basename(os.path.dirname(here)).lower() == "agentkit"):
-        return os.path.dirname(os.path.dirname(here))
+        from_file = os.path.dirname(os.path.dirname(here))
+        try:
+            cwd = os.getcwd()
+            wt_root, main_root = _git_worktree_main(cwd)
+            if wt_root and main_root:
+                ff_real = os.path.realpath(from_file)
+                ff_norm = os.path.normcase(ff_real)
+                wt_norm = os.path.normcase(wt_root).rstrip(os.sep)
+                main_norm = os.path.normcase(main_root).rstrip(os.sep)
+                in_wt = (ff_norm == wt_norm or ff_norm.startswith(wt_norm + os.sep))
+                in_main = (ff_norm == main_norm or ff_norm.startswith(main_norm + os.sep))
+                if in_main and not in_wt:
+                    rel_in_repo = os.path.relpath(ff_real, main_root)
+                    cand = os.path.normpath(os.path.join(wt_root, rel_in_repo))
+                    if os.path.isdir(cand):
+                        return os.path.abspath(cand)
+        except (OSError, ValueError):
+            pass
+        return from_file
     cur = os.path.abspath(os.getcwd())
     while True:
         if (os.path.isfile(os.path.join(cur, "AgentKit", "project.json"))
@@ -1292,6 +1414,30 @@ def _git_worktree_main(path):
             return None, None
         cur = parent
     return None, None
+
+
+def _worktree_main_project_dir(project_dir):
+    """Map a linked git worktree project dir back to its equivalent folder in the main repo, or return project_dir."""
+    pdir = os.path.abspath(project_dir)
+    wt_root, main_root = _git_worktree_main(pdir)
+    if wt_root and main_root:
+        try:
+            rel_wt = os.path.relpath(os.path.realpath(pdir), wt_root)
+            cand = os.path.normpath(os.path.join(main_root, rel_wt))
+            if os.path.isdir(cand):
+                return os.path.abspath(cand)
+        except (OSError, ValueError):
+            pass
+    return pdir
+
+
+def resolve_local_dir(project_dir):
+    """Unified AgentKit/.local path: maps linked git worktrees back to the main repo's AgentKit/.local when present."""
+    pdir = os.path.abspath(project_dir)
+    main_dir = _worktree_main_project_dir(pdir)
+    if main_dir != pdir and os.path.isdir(os.path.join(main_dir, "AgentKit")):
+        return os.path.join(main_dir, "AgentKit", ".local")
+    return os.path.join(pdir, "AgentKit", ".local")
 
 
 class Project(object):
@@ -1949,12 +2095,45 @@ def list_editor_processes():
     return procs
 
 
+def _path_in_text(path_norm, text_norm):
+    """True when `path_norm` (forward-slashed, lowered) appears in `text_norm` at path/token boundaries."""
+    if not path_norm or not text_norm:
+        return False
+    return re.search(r'(?:^|[\s"\'=<>])%s(?=$|[\s"\'/\\,;:<>])' % re.escape(path_norm), text_norm) is not None
+
+
+def _cmdline_uproject_paths(cmdline_norm):
+    """Return explicit .uproject tokens that include a non-trivial directory component (forward-slashed, lowered)."""
+    paths = []
+    for m in re.finditer(r'(?:[^\s"\']+=)?"([^"]+)"|(?:[^\s"\']+=)?\'([^\']+)\'|(\S+)', cmdline_norm):
+        tok = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        if not tok:
+            continue
+        if m.group(3) and "=" in tok and not tok.startswith("/") and not re.match(r"^[a-z]:/", tok):
+            _, _, rhs = tok.partition("=")
+            tok = rhs.strip("\"'")
+        if tok.endswith(".uproject") and "/" in tok:
+            # './MyGame.uproject' has no real folder name; treat it like a bare filename
+            if tok.startswith("./") and "/" not in tok[2:]:
+                continue
+            paths.append(tok)
+    return paths
+
+
 def cmdline_mentions_project(cmdline, uproject):
     c = cmdline.replace("\\", "/").lower()
-    u = uproject.replace("\\", "/").lower()
-    if u in c:
+    u_raw = uproject.replace("\\", "/").lower()
+    u_norm = os.path.normpath(uproject).replace("\\", "/").lower()
+    if _path_in_text(u_raw, c) or (u_norm != u_raw and _path_in_text(u_norm, c)):
         return True
-    base = re.escape(os.path.basename(u))
+    explicit = _cmdline_uproject_paths(c)
+    if explicit:
+        for tok in explicit:
+            if tok == u_raw or os.path.normpath(tok).replace("\\", "/").lower() == u_norm:
+                return True
+        # Command line explicitly names another project's full .uproject path: never fall back to basename.
+        return False
+    base = re.escape(os.path.basename(u_norm))
     return re.search(r'(^|[\s"\'/=])%s(["\'\s]|$)' % base, c) is not None
 
 
@@ -1993,25 +2172,40 @@ _UNREAL_ALL_WIN_NAMES = (
 _WERFAULT_PID_RX = _rx(r"(?:^|\s)[/-]p\s+(\d+)\b", re.I)
 
 
+def _pid_start_time(pid):
+    """Best-effort Unix epoch start time of `pid` (Linux /proc; None when unavailable)."""
+    if IS_WINDOWS:
+        return None
+    try:
+        return float(os.stat("/proc/%d" % int(pid)).st_mtime)
+    except (OSError, ValueError):
+        return None
+
+
 def _list_all_unreal_processes():
-    """Return [{"pid", "ppid", "name", "cmdline"}] for Unreal Editor, commandlets, CrashReportClient, and WerFault."""
+    """Return [{"pid", "ppid", "name", "cmdline", "started"}] for Unreal Editor, commandlets, CrashReportClient, and WerFault."""
     rows = []
     if IS_WINDOWS:
         filt = " OR ".join("Name=''%s''" % n for n in _UNREAL_ALL_WIN_NAMES)
         script = ("Get-CimInstance -ClassName Win32_Process -Filter '%s' | "
-                  "ForEach-Object { [string]$_.ProcessId + '|' + [string]$_.ParentProcessId + '|' + "
-                  "[string]$_.Name + '|' + [string]$_.CommandLine }" % filt)
+                  "ForEach-Object { $s = if ($_.CreationDate) { "
+                  "[string][int64](New-TimeSpan -Start ([DateTime]'1970-01-01T00:00:00Z') "
+                  "-End $_.CreationDate.ToUniversalTime()).TotalSeconds } else { '' }; "
+                  "[string]$_.ProcessId + '|' + [string]$_.ParentProcessId + '|' + "
+                  "$s + '|' + [string]$_.Name + '|' + [string]$_.CommandLine }" % filt)
         rc, text = capture(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], timeout=30)
         if rc == 0:
             for line in text.splitlines():
-                parts = line.split("|", 3)
-                if len(parts) == 4 and parts[0].strip().isdigit():
+                parts = line.split("|", 4)
+                if len(parts) == 5 and parts[0].strip().isdigit():
                     ppid = int(parts[1].strip()) if parts[1].strip().isdigit() else 0
+                    started = float(parts[2].strip()) if parts[2].strip().isdigit() else None
                     rows.append({
                         "pid": int(parts[0].strip()),
                         "ppid": ppid,
-                        "name": parts[2].strip(),
-                        "cmdline": parts[3].strip(),
+                        "started": started,
+                        "name": parts[3].strip(),
+                        "cmdline": parts[4].strip(),
                     })
             return rows
         if which("wmic"):
@@ -2033,6 +2227,7 @@ def _list_all_unreal_processes():
                         cur["name"] = name
                         cur.setdefault("ppid", 0)
                         cur.setdefault("cmdline", "")
+                        cur.setdefault("started", None)
                 if cur.get("pid"):
                     rows.append(cur)
         return rows
@@ -2045,9 +2240,11 @@ def _list_all_unreal_processes():
         m = rx.search(parts[2].split(" -")[0])
         if not m:
             continue
+        pid = int(parts[0])
         rows.append({
-            "pid": int(parts[0]),
+            "pid": pid,
             "ppid": int(parts[1]) if parts[1].isdigit() else 0,
+            "started": _pid_start_time(pid),
             "name": m.group(1),
             "cmdline": parts[2].strip(),
         })
@@ -2055,40 +2252,43 @@ def _list_all_unreal_processes():
 
 
 def _crash_dir_matches_project(cmdline, project):
-    """True when a CrashReportClient command line points to a crash folder whose CrashContext belongs to `project`."""
+    """True when a CrashReportClient command line points to `project`'s full path or a crash folder whose
+    CrashContext.runtime-xml explicitly names `project`'s full path / .uproject (never bare project name alone)."""
     if not cmdline:
         return False
-    pdir = project.dir.replace("\\", "/").lower().rstrip("/")
-    pname = (project.name or "").lower()
-    if pdir and pdir in cmdline.replace("\\", "/").lower():
+    c_norm = cmdline.replace("\\", "/").lower()
+    pdir = os.path.normpath(project.dir).replace("\\", "/").lower().rstrip("/")
+    u_norm = os.path.normpath(project.uproject).replace("\\", "/").lower() if project.uproject else ""
+    if pdir and _path_in_text(pdir, c_norm):
         return True
-    if project.uproject and cmdline_mentions_project(cmdline, project.uproject):
-        return True
-    if pname and re.search(r'(?:^|[\s"\'/=:\\-])(?:ue-)?%s(?=["\'\s/\\,;.]|$)' % re.escape(pname),
-                           cmdline, re.I):
+    if u_norm and _path_in_text(u_norm, c_norm):
         return True
     # Check any crash folder path token on the command line for CrashContext.runtime-xml
-    for tok in re.findall(r'"([^"]+)"|(\S+)', cmdline):
-        cand = (tok[0] or tok[1] or "").strip().rstrip("\\/")
+    for m in re.finditer(r'(?:[^\s"\']+=)?"([^"]+)"|(?:[^\s"\']+=)?\'([^\']+)\'|(\S+)', cmdline):
+        cand = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        if m.group(3) and "=" in cand and not cand.startswith("/") and not re.match(r"^[A-Za-z]:[\\/]", cand):
+            _, _, rhs = cand.partition("=")
+            cand = rhs.strip("\"'")
+        cand = cand.rstrip("\\/")
         if not cand or cand.startswith("-"):
             continue
         xml = os.path.join(cand, "CrashContext.runtime-xml") if os.path.isdir(cand) else ""
         if xml and os.path.isfile(xml):
             try:
                 with open(xml, "rb") as f:
-                    raw = f.read(16384)
-                head = raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8", "replace").lower()
+                    raw = f.read(32768)
+                head = raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8", "replace")
             except Exception:  # noqa: BLE001
                 head = ""
-            if head and ((pname and (("<gamename>ue-%s<" % pname) in head or ("<gamename>%s<" % pname) in head or
-                                     ("<projectname>%s<" % pname) in head)) or
-                         (pdir and pdir in head.replace("\\", "/"))):
+            head_norm = head.replace("\\", "/").lower()
+            if head_norm and ((pdir and _path_in_text(pdir, head_norm)) or
+                              (u_norm and _path_in_text(u_norm, head_norm))):
                 return True
     return False
 
 
 def list_project_unreal_processes(project):
-    """Project-scoped Unreal processes: [{"pid", "ppid", "name", "role", "cmdline", "target_pid"}].
+    """Project-scoped Unreal processes: [{"pid", "ppid", "name", "role", "cmdline", "target_pid", "started"}].
     Roles: 'editor', 'headless', 'crash_reporter', 'werfault'. Strictly limited to `project`."""
     if not project.uproject:
         return []
@@ -2103,35 +2303,37 @@ def list_project_unreal_processes(project):
         cmd = str(row.get("cmdline") or "")
         pid = int(row.get("pid") or 0)
         ppid = int(row.get("ppid") or 0)
+        started = row.get("started")
         if not pid:
             continue
         if low.startswith(("unrealeditor-cmd", "ue4editor-cmd")):
             if cmdline_mentions_project(cmd, project.uproject):
                 out.append({"pid": pid, "ppid": ppid, "name": name, "role": "headless",
-                            "cmdline": cmd, "target_pid": None})
+                            "cmdline": cmd, "target_pid": None, "started": started})
                 project_pids.add(pid)
         elif low.startswith(("unrealeditor", "ue4editor")):
             if cmdline_mentions_project(cmd, project.uproject):
                 role = "headless" if _NON_INTERACTIVE_RX.search(cmd) else "editor"
                 out.append({"pid": pid, "ppid": ppid, "name": name, "role": role,
-                            "cmdline": cmd, "target_pid": None})
+                            "cmdline": cmd, "target_pid": None, "started": started})
                 project_pids.add(pid)
         elif low.startswith("crashreportclient"):
-            deferred_crash.append((pid, ppid, name, cmd))
+            deferred_crash.append((pid, ppid, name, cmd, started))
         elif low.startswith("werfault"):
-            deferred_wer.append((pid, ppid, name, cmd))
-    for pid, ppid, name, cmd in deferred_crash:
+            deferred_wer.append((pid, ppid, name, cmd, started))
+    for pid, ppid, name, cmd, started in deferred_crash:
         attached = ppid if ppid in project_pids else None
         if attached is not None or _crash_dir_matches_project(cmd, project):
             out.append({"pid": pid, "ppid": ppid, "name": name, "role": "crash_reporter",
-                        "cmdline": cmd, "target_pid": attached})
+                        "cmdline": cmd, "target_pid": attached, "started": started})
             project_pids.add(pid)
-    for pid, ppid, name, cmd in deferred_wer:
+    for pid, ppid, name, cmd, started in deferred_wer:
         m = _WERFAULT_PID_RX.search(cmd)
         target = int(m.group(1)) if m else None
         if (target and target in project_pids) or ppid in project_pids:
             out.append({"pid": pid, "ppid": ppid, "name": name, "role": "werfault",
-                        "cmdline": cmd, "target_pid": target or (ppid if ppid in project_pids else None)})
+                        "cmdline": cmd, "target_pid": target or (ppid if ppid in project_pids else None),
+                        "started": started})
     return out
 
 
@@ -3354,13 +3556,34 @@ def cmd_build(ctx, a):
     return EXIT_OK
 
 
+_PLUGIN_WALK_SKIP = frozenset(("binaries", "intermediate", "saved", "content", "deriveddatacache", ".git", "node_modules"))
+
+
+def _iter_plugin_build_cs(project):
+    """Yield (plugin_name, module_name, build_cs_path) for every *.Build.cs under Plugins/**/Source/<Module>/."""
+    proot = os.path.join(project.dir, "Plugins")
+    if not os.path.isdir(proot):
+        return
+    for cur, dirs, files in os.walk(proot):
+        dirs[:] = sorted(d for d in dirs if d.lower() not in _PLUGIN_WALK_SKIP)
+        parent = os.path.dirname(cur)
+        if os.path.basename(parent).lower() != "source":
+            continue
+        plugin_dir = os.path.dirname(parent)
+        if os.path.normcase(os.path.abspath(plugin_dir)) == os.path.normcase(os.path.abspath(proot)):
+            continue
+        plugin_name = os.path.basename(plugin_dir)
+        for fn in sorted(files):
+            if fn.endswith(".Build.cs"):
+                yield plugin_name, fn[:-len(".Build.cs")], os.path.join(cur, fn)
+
+
 def code_plugins(project):
-    """Names of project plugins that have C++ modules (Plugins/<Name>/Source/<Module>/*.Build.cs)."""
+    """Names of project plugins that have C++ modules (including nested Plugins/<Cat>/<Plugin>/Source/<Mod>/*.Build.cs)."""
     out = []
-    for build_cs in glob_in(os.path.join(project.dir, "Plugins"), "*", "Source", "*", "*.Build.cs"):
-        name = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(build_cs))))
-        if name not in out:
-            out.append(name)
+    for plugin_name, _mod, _path in _iter_plugin_build_cs(project):
+        if plugin_name and plugin_name not in out:
+            out.append(plugin_name)
     return out
 
 
@@ -3894,27 +4117,69 @@ def _test_in_editor_native(ctx, a, p, st):
             pass
     finally:
         client.close()
-    blob = "\n".join([summary or "", status or ""])
-    low = blob.lower()
-    def count(words):
+    primary_blob = "\n".join([summary or "", status or ""])
+    full_blob = "\n".join([primary_blob, results or ""])
+
+    def _count_in(text, words):
         for w in words:
-            m = re.search(r'"?%s"?\s*[:=]\s*(\d+)' % w, blob, re.I)
+            m = re.search(r'"?%s"?\s*[:=]\s*(\d+)' % w, text, re.I)
             if m:
                 return int(m.group(1))
         return None
-    failed = count(("failed", "failures", "numfailed", "fail"))
-    passed = count(("passed", "succeeded", "numpassed", "success"))
-    if failed is None and re.search(r"\bfail", low):
+
+    failed = _count_in(primary_blob, ("failed", "failures", "numfailed", "fail"))
+    passed = _count_in(primary_blob, ("passed", "succeeded", "numpassed", "success"))
+    if failed is None:
+        failed = _count_in(results or "", ("failed", "failures", "numfailed", "fail"))
+    if passed is None:
+        passed = _count_in(results or "", ("passed", "succeeded", "numpassed", "success"))
+    if (failed is None or passed is None) and (results or "").strip():
+        try:
+            rdata = json.loads(results)
+            items = rdata if isinstance(rdata, list) else (
+                rdata.get("tests") or rdata.get("results") if isinstance(rdata, dict) else None)
+            if isinstance(items, list) and items:
+                p_cnt, f_cnt, seen = 0, 0, 0
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    if isinstance(item.get("passed"), bool):
+                        seen += 1
+                        p_cnt += 1 if item["passed"] else 0
+                        f_cnt += 0 if item["passed"] else 1
+                    elif isinstance(item.get("succeeded"), bool):
+                        seen += 1
+                        p_cnt += 1 if item["succeeded"] else 0
+                        f_cnt += 0 if item["succeeded"] else 1
+                    else:
+                        st_val = str(item.get("state") or item.get("status") or item.get("result") or "").lower()
+                        if st_val in ("success", "succeeded", "passed", "pass"):
+                            seen += 1
+                            p_cnt += 1
+                        elif st_val in ("fail", "failed", "failure", "error"):
+                            seen += 1
+                            f_cnt += 1
+                if seen:
+                    if passed is None:
+                        passed = p_cnt
+                    if failed is None:
+                        failed = f_cnt
+        except (ValueError, TypeError, AttributeError):
+            pass
+    low = full_blob.lower()
+    if failed is None and re.search(r"\bfail(?:ed|ure|ures)?\b", low):
         failed = -1              # failures mentioned, count unknown
     result = {"filter": filt, "mode": "editor-native", "editor_url": p.editor_url, "tests": chosen,
               "total": len(chosen), "failed": failed, "succeeded": passed, "summary": summary[:4000],
               "status": status[:2000], "results": results[:20000]}
     if failed is None and passed is None:
-        code, reason = EXIT_OK, "the run finished; uak could not read the counts, read the results below"
+        code, reason = EXIT_FAIL, "the run finished, but uak could not verify test pass/fail counts; read the results below"
     elif failed:
         code, reason = EXIT_FAIL, ("%d test(s) failed" % failed) if failed > 0 else "failures reported"
+    elif not passed:
+        code, reason = EXIT_FAIL, "0 tests passed (no verified test passes)"
     else:
-        code, reason = EXIT_OK, "all tests passed"
+        code, reason = EXIT_OK, "%d test(s) passed" % passed
     result["ok"] = code == EXIT_OK
     result["exit_code"] = code
     result["reason"] = reason
@@ -4467,11 +4732,13 @@ def _check_last(p, a):
 
 
 def project_modules(project):
-    """Names of the C++ modules of the project and of its plugins (their *.Build.cs files)."""
+    """Names of the C++ modules of the project and of its plugins (their *.Build.cs files, including nested plugins)."""
     out = []
-    for build_cs in (glob_in(os.path.join(project.dir, "Source"), "*", "*.Build.cs") +
-                     glob_in(os.path.join(project.dir, "Plugins"), "*", "Source", "*", "*.Build.cs")):
+    for build_cs in glob_in(os.path.join(project.dir, "Source"), "*", "*.Build.cs"):
         name = os.path.basename(build_cs)[:-len(".Build.cs")]
+        if name and name not in out:
+            out.append(name)
+    for _plugin, name, _build_cs in _iter_plugin_build_cs(project):
         if name and name not in out:
             out.append(name)
     return out
@@ -5768,12 +6035,15 @@ def _editor_close(ctx, a, p, quiet_if_closed=False):
     # 1. If a live editor Python tool is reachable (Bridge or UE 5.9 PythonScriptingTools), atomically check PIE and
     #    dirty packages on the game thread before closing.
     py_spec_found = False
+    close_invoked = False
+    before_fatal = log_fatal_line(p, include_headless=False)
     if p.editor_link in ("bridge", "native"):
         client = McpClient(p.editor_url, timeout=15, handshake_timeout=5.0)
         try:
             spec = resolve_editor_tool(client, "python")
             if spec is not None:
                 py_spec_found = True
+                close_invoked = True
                 res = invoke_editor_tool(client, spec, editor_tool_args(spec, "python", _EDITOR_SAFE_CLOSE_PY),
                                          timeout=15)
                 text = unwrap_return_value(tool_result_text(res))
@@ -5829,8 +6099,25 @@ def _editor_close(ctx, a, p, quiet_if_closed=False):
                            "may be blocking it)", EXIT_USAGE,
                            hint="Inspect open popups with `uak editor popups` (or clean up a crashed/hung editor with "
                                 "`uak editor cleanup`), or ask the human to finish the dialog and save.")
-        except McpUnreachable:
+        except McpUnreachable as exc:
             if py_spec_found:
+                # quit_editor() can close the Bridge HTTP server before the response flushes (McpDropped).
+                # If the editor PID exits promptly with no new crash, treat it as a clean python_quit.
+                if close_invoked and isinstance(exc, McpDropped) and st.pids:
+                    drop_wait = min(a.timeout or 30, 15)
+                    outcome = _wait_editor_exit(st.pids, drop_wait)
+                    if outcome == "closed":
+                        after_fatal = log_fatal_line(p, include_headless=False)
+                        new_fatal = bool(after_fatal and (before_fatal is None or after_fatal[1] != before_fatal[1]))
+                        has_crash = any(pr.get("role") in ("crash_reporter", "werfault")
+                                        for pr in list_project_unreal_processes(p))
+                        if not new_fatal and not has_crash:
+                            OUT.info("Editor closed cleanly.")
+                            res_doc = {"ok": True, "action": "close", "already_closed": False, "closed": True,
+                                       "method": "python_quit", "pids": list(st.pids), "map": "", "exit_code": EXIT_OK}
+                            if save_info is not None:
+                                res_doc["save"] = save_info
+                            return EXIT_OK, res_doc
                 raise UakError("editor MCP disconnected while checking for unsaved changes", EXIT_ENV,
                                hint="Check the editor state (`uak info`) or run `uak editor cleanup` if it crashed.")
             # MCP server is not listening: fall through to polite Windows WM_CLOSE fallback below
@@ -5880,12 +6167,40 @@ def _editor_close(ctx, a, p, quiet_if_closed=False):
                    hint="Inspect with `uak editor popups` or run `uak editor cleanup` if the editor is hung/crashed.")
 
 
-def _editor_launch(ctx, a, p, map_override=None, action="open", close_info=None):
+def _editor_focus_running(p, pids):
+    """Best-effort focus of an already-running Unreal Editor main window for project `p` (Windows Win32)."""
+    if not IS_WINDOWS or not pids:
+        return False
+    procs = [{"pid": int(pid), "name": "UnrealEditor.exe", "role": "editor"} for pid in pids]
+    try:
+        wins = _inspect_project_windows(procs, project_name=p.name)
+    except Exception:  # noqa: BLE001
+        return False
+    main_windows = wins.get("main_windows") or {}
+    for pid in pids:
+        info = main_windows.get(int(pid))
+        hwnd = info.get("hwnd") if isinstance(info, dict) else 0
+        if hwnd:
+            try:
+                if _win_focus_hwnd(hwnd):
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+    return False
+
+
+def _editor_launch(ctx, a, p, map_override=None, action="open", close_info=None, extra_json=None):
     e = ctx.engine()
     if action == "open":
         st = editor_state(p)
         if st.running and st.certain and not OUT.dry_run:
-            OUT.info("The editor is already running for this project (pid %s)." % ", ".join(str(x) for x in st.pids))
+            want_focus = bool(getattr(a, "focus", False))
+            focused = _editor_focus_running(p, st.pids) if want_focus else False
+            if focused:
+                OUT.info("Brought the running Unreal Editor window to the front (pid %s)."
+                         % ", ".join(str(x) for x in st.pids))
+            else:
+                OUT.info("The editor is already running for this project (pid %s)." % ", ".join(str(x) for x in st.pids))
             if p.editor_link != "none":
                 OUT.info("Editor MCP: %s" % p.editor_url)
             if p.editor_link == "native":
@@ -5894,8 +6209,11 @@ def _editor_launch(ctx, a, p, map_override=None, action="open", close_info=None)
                          "Server on, Server Port Number %d) and restart the editor."
                          % (p.editor_port, mcp_settings_place(project_engine_version(p)), p.editor_port))
             if a.json:
-                OUT.result({"ok": True, "already_running": True, "pids": list(st.pids),
-                            "editor_link": p.editor_link, "editor_url": p.editor_url, "exit_code": EXIT_OK})
+                doc = {"ok": True, "already_running": True, "pids": list(st.pids),
+                       "editor_link": p.editor_link, "editor_url": p.editor_url, "exit_code": EXIT_OK}
+                if want_focus:
+                    doc["focused"] = focused
+                OUT.result(doc)
             return EXIT_OK
     editor = e.require(e.editor(), "Editor binary")
     cmd = [editor, p.uproject]
@@ -5920,6 +6238,9 @@ def _editor_launch(ctx, a, p, map_override=None, action="open", close_info=None)
             doc["map"] = m or ""
             if (close_info or {}).get("save") is not None:
                 doc["save"] = close_info["save"]
+        if extra_json:
+            for k, v in extra_json.items():
+                doc.setdefault(k, v)
         OUT.result(doc)
     return EXIT_OK
 
@@ -6144,6 +6465,111 @@ def _win_uia_invoke(hwnd, button_label):
     return rc == 0 and "INVOKED" in out
 
 
+_POPUP_TITLE_RX = _rx(
+    r"\b(?:missing\s+.*modules?|restore\s+packages?|package\s+recovery|save\s+content|"
+    r"confirm\s+delete|warning|error|message|alert|confirm|assertion\s+failed|crash\s+reporter|"
+    r"failed\s+to\s+(?:load|open|compile)|recompile|rebuild\s+.*now|plugin.*missing|"
+    r"convert\s+project|open\s+project|unreal\s+project\s+browser|check\s+out\s+files?|"
+    r"source\s+control|unsaved\s+changes?)\b", re.I)
+_WS_THICKFRAME = 0x00040000
+
+
+def _window_size(w):
+    rc = w.get("rect") or [0, 0, 0, 0]
+    return max(0, int(rc[2]) - int(rc[0])), max(0, int(rc[3]) - int(rc[1]))
+
+
+def _is_dialog_title(title):
+    t = str(title or "")
+    return bool(_POPUP_TITLE_RX.search(t) or _SAVE_DIALOG_RX.search(t) or _DELETE_DIALOG_RX.search(t))
+
+
+def _is_floating_asset_editor(w, main):
+    """True for large, resizable, unowned, responsive non-dialog top-level windows (e.g. Blueprint, Material,
+    Animation, or docked-out Output Log / Content Browser windows) open alongside an enabled main editor."""
+    if main is None or not main.get("enabled"):
+        return False
+    if w.get("owner_hwnd") or w.get("hung") or w.get("class_name") == "#32770":
+        return False
+    if _is_dialog_title(w.get("title")):
+        return False
+    width, height = _window_size(w)
+    style = w.get("style")
+    if style is not None:
+        return bool(style & _WS_THICKFRAME) and width >= 500 and height >= 350
+    return width >= 640 and height >= 420
+
+
+def _classify_project_windows(raw_wins, proc_by_pid, project_name="", inspect_children=None):
+    """Pure window classifier for `_win_list_project_windows`: elects main Unreal Editor windows (never mistaking
+    a lone startup dialog for the main editor), excludes floating non-modal Blueprint/Material/Asset editors while
+    keeping modal/owned/startup/dialog-titled Slate popups, and tags Win32/CrashReportClient/hung windows."""
+    proj_low = (project_name or "").lower()
+    main_windows = {}
+    by_pid = {}
+    for w in raw_wins:
+        by_pid.setdefault(w["pid"], []).append(w)
+
+    for pid, wins in by_pid.items():
+        pr = proc_by_pid.get(pid)
+        if not pr or pr.get("role") != "editor":
+            continue
+        top = []
+        for w in wins:
+            if w.get("owner_hwnd") or w.get("class_name") == "#32770":
+                continue
+            if _is_dialog_title(w.get("title")):
+                continue
+            width, height = _window_size(w)
+            low = (w.get("title") or "").lower()
+            if (width >= 640 and height >= 400) or ("unreal editor" in low and width >= 400 and height >= 300):
+                top.append(w)
+        if not top:
+            continue
+
+        def _score(w):
+            low = (w.get("title") or "").lower()
+            width, height = _window_size(w)
+            area = width * height
+            hit = 2 if ("unreal editor" in low or (proj_low and proj_low in low)) else (1 if low else 0)
+            return (hit, area, len(w.get("title") or ""))
+
+        main_windows[pid] = max(top, key=_score)
+
+    popups = []
+    popups_by_pid = {}
+    for w in raw_wins:
+        pid = w["pid"]
+        main = main_windows.get(pid)
+        is_main = main is not None and main["hwnd"] == w["hwnd"]
+        if w["role"] in ("crash_reporter", "werfault") or "crash reporter" in (w.get("title") or "").lower():
+            kind = "crash_reporter"
+        elif w["class_name"] == "#32770":
+            kind = "win32_dialog"
+        elif is_main:
+            if w["hung"]:
+                kind = "hung_editor"
+            else:
+                continue
+        elif _is_floating_asset_editor(w, main):
+            continue
+        else:
+            kind = "slate_popup"
+        if inspect_children is not None:
+            texts, btns = inspect_children(w, kind)
+        else:
+            texts, btns = [], []
+        item = dict(w, kind=kind, text=texts, buttons=btns)
+        popups.append(item)
+        popups_by_pid.setdefault(pid, []).append(item)
+
+    for pid, main in main_windows.items():
+        if not main["enabled"] and not main["hung"] and not popups_by_pid.get(pid):
+            popups.append(dict(main, kind="modal_blocked", text=[], buttons=[]))
+
+    return {"popups": popups, "main_windows": main_windows}
+
+
 def _win_list_project_windows(procs, project_name=""):
     """Windows only: inspect visible top-level windows & popups for `procs`.
     Returns {"popups": [...], "main_windows": {pid: {...}}}."""
@@ -6251,6 +6677,7 @@ def _win_list_project_windows(procs, project_name=""):
             "owner_hwnd": int(owner) if owner else 0,
             "enabled": bool(u32.IsWindowEnabled(hwnd)),
             "hung": bool(u32.IsHungAppWindow(hwnd)),
+            "style": int(u32.GetWindowLongW(hwnd, -16)) & 0xFFFFFFFF,
             "rect": rect,
         })
         return 1
@@ -6258,45 +6685,7 @@ def _win_list_project_windows(procs, project_name=""):
     cb = enum_cb_t(_cb)
     u32.EnumWindows(cb, 0)
 
-    proj_low = (project_name or "").lower()
-    main_windows = {}
-    by_pid = {}
-    for w in raw_wins:
-        by_pid.setdefault(w["pid"], []).append(w)
-
-    for pid, wins in by_pid.items():
-        pr = proc_by_pid[pid]
-        if pr["role"] != "editor":
-            continue
-        top = [w for w in wins if not w["owner_hwnd"] and w["class_name"] != "#32770"]
-        if not top:
-            continue
-
-        def _score(w):
-            low = w["title"].lower()
-            area = max(0, w["rect"][2] - w["rect"][0]) * max(0, w["rect"][3] - w["rect"][1])
-            hit = 2 if ("unreal editor" in low or (proj_low and proj_low in low)) else (1 if low else 0)
-            return (hit, area, len(w["title"]))
-
-        main_windows[pid] = max(top, key=_score)
-
-    popups = []
-    popups_by_pid = {}
-    for w in raw_wins:
-        pid = w["pid"]
-        main = main_windows.get(pid)
-        is_main = main is not None and main["hwnd"] == w["hwnd"]
-        if w["role"] in ("crash_reporter", "werfault") or "crash reporter" in w["title"].lower():
-            kind = "crash_reporter"
-        elif w["class_name"] == "#32770":
-            kind = "win32_dialog"
-        elif is_main:
-            if w["hung"]:
-                kind = "hung_editor"
-            else:
-                continue
-        else:
-            kind = "slate_popup"
+    def _inspect_children(w, kind):
         texts, btns = _child_info(w["hwnd"])
         if not btns and w["class_name"] != "#32770" and kind in ("slate_popup", "crash_reporter"):
             utexts, ubtns = _win_uia_inspect(w["hwnd"])
@@ -6304,15 +6693,10 @@ def _win_list_project_windows(procs, project_name=""):
                 if t not in texts:
                     texts.append(t)
             btns.extend(ubtns)
-        item = dict(w, kind=kind, text=texts, buttons=btns)
-        popups.append(item)
-        popups_by_pid.setdefault(pid, []).append(item)
+        return texts, btns
 
-    for pid, main in main_windows.items():
-        if not main["enabled"] and not main["hung"] and not popups_by_pid.get(pid):
-            popups.append(dict(main, kind="modal_blocked", text=[], buttons=[]))
-
-    return {"popups": popups, "main_windows": main_windows}
+    return _classify_project_windows(raw_wins, proc_by_pid, project_name=project_name,
+                                     inspect_children=_inspect_children)
 
 
 def _inspect_project_windows(procs, project_name=""):
@@ -6407,6 +6791,7 @@ def _win_hwnd_alive(hwnd):
 
 
 def _win_focus_hwnd(hwnd):
+    """Bring `hwnd` to the foreground and return True only when Windows confirms it is the foreground window."""
     import ctypes
     u32 = ctypes.WinDLL("user32", use_last_error=True)
     u32.IsIconic.argtypes = [ctypes.c_void_p]
@@ -6417,11 +6802,15 @@ def _win_focus_hwnd(hwnd):
     u32.BringWindowToTop.restype = ctypes.c_int
     u32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
     u32.SetForegroundWindow.restype = ctypes.c_int
+    u32.GetForegroundWindow.argtypes = []
+    u32.GetForegroundWindow.restype = ctypes.c_void_p
     if u32.IsIconic(hwnd):
         u32.ShowWindow(hwnd, 9)  # SW_RESTORE
     u32.BringWindowToTop(hwnd)
-    u32.SetForegroundWindow(hwnd)
+    ok = bool(u32.SetForegroundWindow(hwnd))
     time.sleep(0.08)
+    fg = u32.GetForegroundWindow()
+    return bool(ok and fg and int(fg) == int(hwnd))
 
 
 def _win_popup_perform(hwnd, action, value, button_info=None, valid_pids=()):
@@ -6467,7 +6856,8 @@ def _win_popup_perform(hwnd, action, value, button_info=None, valid_pids=()):
         vk = _POPUP_VKEYS.get(str(value or "").lower())
         if not vk:
             return False, "bad_key", False, "unsupported key '%s'" % value
-        _win_focus_hwnd(hwnd)
+        if not _win_focus_hwnd(hwnd):
+            return False, "focus_failed", False, "could not focus popup window %s; refused to send key input" % hwnd
         if not _win_verify_hwnd_in_pids(hwnd, set(valid_pids)):
             return False, "stale_hwnd", False, "popup closed before key was sent"
         u32.keybd_event(vk, 0, 0, 0)
@@ -6482,7 +6872,8 @@ def _win_popup_perform(hwnd, action, value, button_info=None, valid_pids=()):
         w, h = int(rc.right - rc.left), int(rc.bottom - rc.top)
         if x < 0 or y < 0 or x >= w or y >= h:
             return False, "click_at", False, "coordinates (%d,%d) are outside popup size %dx%d" % (x, y, w, h)
-        _win_focus_hwnd(hwnd)
+        if not _win_focus_hwnd(hwnd):
+            return False, "focus_failed", False, "could not focus popup window %s; refused to send click input" % hwnd
         if not _win_verify_hwnd_in_pids(hwnd, set(valid_pids)):
             return False, "stale_hwnd", False, "popup closed before click was sent"
         u32.SetCursorPos(int(rc.left) + x, int(rc.top) + y)
@@ -6522,7 +6913,7 @@ def _terminate_pid(pid, polite_hwnd=None, grace=3.0):
             pass
     if IS_WINDOWS:
         subprocess.call(["taskkill", "/PID", str(pid), "/T", "/F"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
         time.sleep(0.3)
         return (not pid_alive(pid)), "taskkill"
     try:
@@ -6782,25 +7173,36 @@ def _editor_popup_act(ctx, a, p):
 
 
 def _active_job_pids(project):
-    """PIDs of currently running background `uak` jobs tracked in AgentKit/.local/jobs/*.json."""
+    """PIDs of currently running `uak` background jobs (jobs/*.json) and foreground runs (active-runs/*.json)."""
     out = set()
-    jdir = jobs_dir(project)
-    if not os.path.isdir(jdir):
-        return out
-    try:
-        names = os.listdir(jdir)
-    except OSError:
-        return out
-    for name in names:
-        if not name.endswith(".json"):
+    for folder in (jobs_dir(project), os.path.join(project.local_dir, "active-runs")):
+        if not os.path.isdir(folder):
             continue
-        job = load_json_or(os.path.join(jdir, name), None)
-        if not isinstance(job, dict) or job.get("status") != "running":
+        is_fg = os.path.basename(folder) == "active-runs"
+        try:
+            names = os.listdir(folder)
+        except OSError:
             continue
-        for key in ("pid", "runner_pid"):
-            val = job.get(key)
-            if isinstance(val, int) and val > 0 and pid_alive(val):
-                out.add(val)
+        for name in names:
+            if not name.endswith(".json"):
+                continue
+            path = os.path.join(folder, name)
+            rec = load_json_or(path, None)
+            if not isinstance(rec, dict):
+                continue
+            if not is_fg and rec.get("status") != "running":
+                continue
+            any_alive = False
+            for key in ("pid", "runner_pid"):
+                val = rec.get(key)
+                if isinstance(val, int) and val > 0 and pid_alive(val):
+                    out.add(val)
+                    any_alive = True
+            if is_fg and not any_alive:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
     return out
 
 
@@ -6818,12 +7220,13 @@ def _editor_cleanup(ctx, a, p):
             crash_attached_pids.add(int(pr["target_pid"]))
     has_crash_reporter = any(pr["role"] in ("crash_reporter", "werfault") for pr in procs)
 
+    # Check only the project's main Saved/Logs/ (never isolated headless logs) so a headless crash never kills
+    # a live GUI editor that is still starting up.
     fatal = None
     try:
-        fatal = log_fatal_line(p)
+        fatal = log_fatal_line(p, include_headless=False)
     except Exception:  # noqa: BLE001
         fatal = None
-    recent_fatal = bool(fatal and (time.time() - float(fatal[0])) < 1800.0)
 
     crashes_info = []
     try:
@@ -6875,8 +7278,16 @@ def _editor_cleanup(ctx, a, p):
                     reason = "hung_window"
             else:
                 reason = "hung_window"
-        elif main is None and IS_WINDOWS and (has_crash_reporter or recent_fatal):
-            reason = "crashed_no_window"
+        elif main is None and IS_WINDOWS and fatal:
+            # Only treat a windowless editor as crashed when a fatal main-editor log line was written AFTER
+            # this editor process started (never from an older crash or an unattached stale crash reporter).
+            started = pr.get("started")
+            fatal_ts = float(fatal[0])
+            if started is not None:
+                if fatal_ts >= float(started) - 1.0:
+                    reason = "crashed_no_window"
+            elif (time.time() - fatal_ts) < 120.0:
+                reason = "crashed_no_window"
 
         if not reason:
             pid_popups = [{"hwnd": w["hwnd"], "title": w["title"], "kind": w["kind"]}
@@ -6902,10 +7313,12 @@ def _editor_cleanup(ctx, a, p):
         pid = int(pr["pid"])
         if pid in self_pids:
             continue
+        ppid = int(pr.get("ppid") or 0)
+        is_tracked = (pid in active_jobs) or (ppid in active_jobs)
         pid_wins = [w for w in popups if w.get("pid") == pid]
         is_hung_or_crashed = (pid in crash_attached_pids or
                               any(w.get("hung") or w.get("kind") == "win32_dialog" for w in pid_wins))
-        if is_hung_or_crashed or (include_headless and pid not in active_jobs):
+        if is_hung_or_crashed or (include_headless and not is_tracked):
             reason = "crashed_or_hung_headless" if is_hung_or_crashed else "orphan_headless"
             if OUT.dry_run:
                 killed.append({"pid": pid, "name": pr["name"], "role": "headless", "reason": reason, "method": "dry_run"})
@@ -6914,7 +7327,7 @@ def _editor_cleanup(ctx, a, p):
             rec = {"pid": pid, "name": pr["name"], "role": "headless", "reason": reason, "method": meth}
             (killed if ok else failed_kill).append(rec)
         else:
-            kept_headless.append({"pid": pid, "name": pr["name"], "tracked_job": pid in active_jobs})
+            kept_headless.append({"pid": pid, "name": pr["name"], "tracked_job": is_tracked})
 
     pruned_shots = 0 if OUT.dry_run else _prune_old_popup_shots(p)
     reopen_asked = bool(getattr(a, "reopen", False))
@@ -6936,16 +7349,28 @@ def _editor_cleanup(ctx, a, p):
         "pruned_screenshots": pruned_shots,
         "recent_crashes": crashes_info[:3],
         "reopen": reopened,
-        "exit_code": EXIT_OK if not failed_kill else EXIT_FAILED,
+        "exit_code": EXIT_OK if not failed_kill else EXIT_FAIL,
     }
     if reopened:
         if not a.json and killed:
             OUT.info("Cleaned up %d crashed/hung Unreal process(es); reopening editor..." % len(killed))
-        return _editor_launch(ctx, a, p, action="cleanup", close_info={"closed": bool(killed), "method": "cleanup"})
+        return _editor_launch(
+            ctx, a, p, action="cleanup",
+            close_info={"closed": bool(killed), "method": "cleanup"},
+            extra_json={
+                "killed": killed,
+                "failed": failed_kill,
+                "kept_healthy": kept_healthy,
+                "kept_headless": kept_headless,
+                "pruned_screenshots": pruned_shots,
+                "recent_crashes": crashes_info[:3],
+                "reopen": True,
+            },
+        )
 
     if a.json:
         OUT.result(doc)
-        return EXIT_OK if not failed_kill else EXIT_FAILED
+        return EXIT_OK if not failed_kill else EXIT_FAIL
 
     prefix = "Would clean up: " if OUT.dry_run else "Cleaned up: "
     if killed:
@@ -6968,7 +7393,7 @@ def _editor_cleanup(ctx, a, p):
         top = crashes_info[0]
         OUT.info("Latest crash: %s (%s) — %s (run `uak logs --crash` for full report)"
                  % (top["time"], os.path.basename(top["path"]), top["line"][:140]))
-    return EXIT_OK if not failed_kill else EXIT_FAILED
+    return EXIT_OK if not failed_kill else EXIT_FAIL
 
 
 def cmd_editor(ctx, a):
@@ -7897,8 +8322,8 @@ def _log_dirs(p):
     return [os.path.join(p.dir, "Saved", "Logs"), os.path.join(_isolated_userdir(p), "Saved", "Logs")]
 
 
-def _pick_log(p, name):
-    dirs = _log_dirs(p)
+def _pick_log(p, name, include_headless=True):
+    dirs = _log_dirs(p) if include_headless else [os.path.join(p.dir, "Saved", "Logs")]
     if name:
         for logs in dirs:
             for cand in (name, os.path.join(logs, name), os.path.join(logs, name + ".log")):
@@ -7953,7 +8378,8 @@ def _show_crash(p, a):
     found = new_crashes(p)
     shown = shown_crashes(found)
     dirs = crash_dirs(p)
-    mark_crashes_seen(p, found)
+    if found and not OUT.dry_run and not getattr(a, "no_mark", False):
+        mark_crashes_seen(p, found)
     if not shown and not dirs:
         if a.json:
             OUT.result({"crash": None, "count": 0, "new": []})
@@ -8626,7 +9052,7 @@ def _doctor_kit(checks, p):
     if any(f.startswith("antigravity") for f in found):
         _doctor_antigravity_hooks(checks, p)
     sh_hosts = []
-    for a, n in (("qwen", "Qwen Code"), ("factory", "Factory Droid"), ("goose", "Goose")):
+    for a, n in (("cursor", "Cursor"), ("qwen", "Qwen Code"), ("factory", "Factory Droid"), ("goose", "Goose")):
         if not any(f.startswith(a + " ") for f in found):
             continue
         if a == "qwen":
@@ -9110,7 +9536,9 @@ def _git_bash_found():
 # blocks.
 CLAUDE_AGENT_TYPE_VERSION = (2, 1, 69)
 CLAUDE_EXEC_FORM_VERSION = (2, 1, 139)
-CLAUDE_HOOK_TOOLS = ("Bash", "PowerShell", "Monitor", "Edit", "Write", "NotebookEdit")
+CLAUDE_HOOK_TOOLS = ("Bash", "PowerShell", "Monitor", "Edit", "Write", "NotebookEdit",
+                     "Agent", "Task", "SendMessage")
+CLAUDE_PRE_ONLY_TOOLS = ("EnterWorktree", "CronCreate", "RemoteTrigger", "ScheduleWakeup", "TaskStop")
 
 
 def claude_matcher_covers(matcher, tool):
@@ -9166,7 +9594,11 @@ def claude_roles_without_allowlist(p):
         if not text.startswith("---"):
             continue
         head = text.split("\n---", 1)[0]
-        if re.search(r"^disallowedTools:.*\bWrite\b", head, re.M) and not re.search(r"^tools:\s*\S", head, re.M):
+        dis_block = re.search(r"^disallowedTools:[ \t]*(.*?)(?=\n[A-Za-z_][\w-]*:|\Z)", head, re.M | re.S)
+        tools_block = re.search(r"^tools:[ \t]*(.*?)(?=\n[A-Za-z_][\w-]*:|\Z)", head, re.M | re.S)
+        has_write_deny = bool(dis_block and re.search(r"\bWrite\b", dis_block.group(1)))
+        has_tools = bool(tools_block and re.search(r"\S", tools_block.group(1)))
+        if has_write_deny and not has_tools:
             out.append(os.path.basename(path)[:-3])
     return out
 
@@ -9193,21 +9625,34 @@ def _doctor_claude_hooks(checks, p):
     handlers = claude_hook_handlers(p)
     if not handlers:
         return
-    missing = []
+    core_tools = ("Bash", "PowerShell", "Monitor", "Edit", "Write", "NotebookEdit")
+    missing_core = []
     for event in ("PreToolUse", "PostToolUse"):
-        for tool in CLAUDE_HOOK_TOOLS:
+        for tool in core_tools:
             if not any(e == event and claude_matcher_covers(m, tool) for _f, e, m, _h in handlers):
-                missing.append("%s %s" % (event, tool))
-    if missing:
+                missing_core.append("%s %s" % (event, tool))
+    missing_orch = []
+    for tool in ("Agent", "Task", "SendMessage") + CLAUDE_PRE_ONLY_TOOLS:
+        if not any(e == "PreToolUse" and claude_matcher_covers(m, tool) for _f, e, m, _h in handlers):
+            missing_orch.append("PreToolUse %s" % tool)
+    for tool in ("Agent", "Task", "SendMessage"):
+        if not any(e == "PostToolUse" and claude_matcher_covers(m, tool) for _f, e, m, _h in handlers):
+            missing_orch.append("PostToolUse %s" % tool)
+    if missing_core:
         _check(checks, "claude hooks", "warn", "the hook lines do not cover %s (made by an older AgentKit setup): "
                                                "commands Claude runs there skip the safety checks and the touched-"
-                                               "files log" % ", ".join(missing),
+                                               "files log" % ", ".join(missing_core),
                "Re-run AgentKit setup (Regenerate). On Windows, PowerShell is Claude Code's main shell.")
+    if missing_orch:
+        _check(checks, "claude hooks", "warn", "the hook lines do not cover %s (made by an older AgentKit setup): "
+                                               "subagent spawning, worktrees, or scheduled triggers can skip safety "
+                                               "checks" % ", ".join(missing_orch),
+               "Re-run AgentKit setup (Regenerate).")
     # the editor's MCP server under any name: the hook line for MCP tools, and the read-only roles' allowlist
     probe = "mcp__%s__call_tool" % EDITOR_PROXY_SERVER
     every_server = any(e == "PreToolUse" and claude_matcher_covers(m, probe) and
                        claude_matcher_covers(m, "mcp__any__tool") for _f, e, m, _h in handlers)
-    if not missing:
+    if not missing_core:
         _check(checks, "claude hooks", "ok", "cover edits and the shell tools (Bash, PowerShell, Monitor)%s"
                % (", and the tools of every MCP server" if every_server else ""))
     if not every_server:
@@ -9938,7 +10383,8 @@ class McpProxy(object):
 
     def dispatch(self, msg):
         if isinstance(msg, dict) and msg.get("method") == "initialize":
-            self.init_params = msg.get("params")
+            with self.state_lock:
+                self.init_params = msg.get("params")
             self.forward(msg, initialize=True)
             return
         if _request_ids(msg):
@@ -9962,9 +10408,10 @@ class McpProxy(object):
         with self.state_lock:
             self.client.session_id = None
             self.client.protocol_version = None
+            params = self.init_params or {}
         try:
             status, hdrs, msgs = self.client.post({"jsonrpc": "2.0", "id": rid, "method": "initialize",
-                                                   "params": self.init_params or {}}, expect_ids=[rid])
+                                                   "params": params}, expect_ids=[rid])
             resp = _find_response(msgs, rid)
             if resp is None or "error" in resp:
                 return False
@@ -9986,13 +10433,30 @@ class McpProxy(object):
                 answered.add(m.get("id"))
             self.emit(m)
 
-        with self.state_lock:
-            if initialize:
-                self.client.session_id = None
-                self.client.protocol_version = None
-            session_used = self.client.session_id
+        def _do_post():
+            with self.state_lock:
+                if initialize:
+                    self.client.session_id = None
+                    self.client.protocol_version = None
+                session_used_local = self.client.session_id
+            status_local, hdrs_local, msgs_local = self.client.post(msg, on_message=on_message, expect_ids=ids)
+            if initialize and 200 <= status_local < 300:
+                new_ver = None
+                for m in msgs_local:
+                    if _is_response(m) and isinstance(m.get("result"), dict):
+                        new_ver = m["result"].get("protocolVersion") or None
+                with self.state_lock:
+                    self.client.session_id = hdrs_local.get("mcp-session-id") or None
+                    if new_ver is not None:
+                        self.client.protocol_version = new_ver
+            return session_used_local, status_local, hdrs_local, msgs_local
+
         try:
-            status, hdrs, msgs = self.client.post(msg, on_message=on_message, expect_ids=ids)
+            if initialize:
+                with self.reinit_lock:
+                    session_used, status, hdrs, msgs = _do_post()
+            else:
+                session_used, status, hdrs, msgs = _do_post()
         except McpUnreachable as e:
             for rid in ids:
                 self._error(rid, -32000, "unreal-mcp: %s. Is the Unreal Editor running with its MCP server "
@@ -10003,18 +10467,11 @@ class McpProxy(object):
                 if rid not in answered:
                     self._error(rid, -32001, "unreal-mcp: %s" % e.message)
             return
-        if initialize and 200 <= status < 300:
-            new_ver = None
-            for m in msgs:
-                if _is_response(m) and isinstance(m.get("result"), dict):
-                    new_ver = m["result"].get("protocolVersion") or None
-            with self.state_lock:
-                self.client.session_id = hdrs.get("mcp-session-id") or None
-                if new_ver is not None:
-                    self.client.protocol_version = new_ver
         if status >= 300:
+            with self.state_lock:
+                has_init = self.init_params is not None
             if (status == 404 and session_used and not initialize and _retry
-                    and self.init_params is not None and self._reinitialize(session_used)):
+                    and has_init and self._reinitialize(session_used)):
                 return self.forward(msg, _retry=False)
             for m in msgs:
                 if _is_response(m):
@@ -10063,10 +10520,63 @@ def _backup_rel(project, path):
     full = os.path.realpath(norm_user_path(path))
     root = os.path.realpath(project.dir)
     if os.path.normcase(full).startswith(os.path.normcase(root) + os.sep):
-        return os.path.relpath(full, root).replace(os.sep, "/"), full
+        try:
+            return os.path.relpath(full, root).replace(os.sep, "/"), full
+        except ValueError:
+            pass
     import hashlib
     tag = hashlib.sha1(os.path.normcase(full).encode("utf-8", "surrogateescape")).hexdigest()[:8]
     return "_outside_/%s/%s" % (tag, os.path.basename(full)), full
+
+
+def _backup_is_worktree(project):
+    return os.path.normcase(os.path.realpath(getattr(project, "main_dir", project.dir))) != \
+        os.path.normcase(os.path.realpath(project.dir))
+
+
+def _backup_worktree_prefix(project):
+    """Subfolder inside a backup stamp dir when snapshotting from a linked git worktree so main/worktree snapshots
+    never collide on the same relative path in the same second."""
+    if not _backup_is_worktree(project):
+        return ""
+    import hashlib
+    cur = os.path.normcase(os.path.realpath(project.dir))
+    return "_wt_%s" % hashlib.sha1(cur.encode("utf-8", "surrogateescape")).hexdigest()[:8]
+
+
+def _snapshot_belongs_to_project(project, entry):
+    """True when an index record belongs to `project.dir` (isolating linked git worktrees from the main repo and from
+    other worktrees, while keeping moved/renamed main-repo snapshots portable)."""
+    if not isinstance(entry, dict):
+        return False
+    cur_real = os.path.realpath(project.dir)
+    cur_norm = os.path.normcase(cur_real)
+    in_wt = _backup_is_worktree(project)
+    rec_root = entry.get("project_root")
+    rec_wt = bool(entry.get("worktree"))
+    if isinstance(rec_root, str) and rec_root.strip():
+        try:
+            rr_norm = os.path.normcase(os.path.realpath(rec_root))
+        except (TypeError, ValueError, OSError):
+            rr_norm = os.path.normcase(rec_root)
+        if rr_norm == cur_norm:
+            return True
+        if in_wt or rec_wt:
+            return False
+        # Main repo: allow legacy/moved main-repo snapshots only if the recorded old project root no longer exists.
+        return not os.path.isdir(rec_root)
+    if rec_wt and not in_wt:
+        return False
+    src = str(entry.get("source") or "")
+    if in_wt:
+        if not src:
+            return False
+        try:
+            src_norm = os.path.normcase(os.path.realpath(src))
+        except (TypeError, ValueError, OSError):
+            return False
+        return src_norm.startswith(cur_norm + os.sep)
+    return True
 
 
 def _same_file(a, b):
@@ -10170,15 +10680,29 @@ def _snapshot_problem(project, snap):
     return ""
 
 
-def _new_stamp(root):
-    """A snapshot folder's name: the time to the second, with -2, -3 ... when that folder exists already (6.9: a
-    second snapshot in the same second used to land in the first one's folder and replace its copy)."""
+def _new_stamp(root, make=True, suffix=""):
+    """A snapshot folder's name: the time to the second, with -2, -3 ... when that folder exists already (6.9 / 10.55).
+    When make=True, creates the folder atomically via os.mkdir so concurrent backups in the same second never collide."""
     base = timestamp()
-    stamp, n = base, 2
-    while os.path.exists(os.path.join(root, stamp)):
-        stamp = "%s-%d" % (base, n)
+    n = 1
+    while True:
+        if suffix:
+            stamp = ("%s%s" % (base, suffix)) if n == 1 else ("%s%s-%d" % (base, suffix, n))
+        else:
+            stamp = base if n == 1 else ("%s-%d" % (base, n))
+        full = os.path.join(root, stamp)
+        if not make:
+            if not os.path.exists(full):
+                return stamp
+        else:
+            try:
+                _backup_io_retry(lambda r=root: ensure_dir(r))
+                os.mkdir(full)
+                return stamp
+            except OSError as exc:
+                if exc.errno != errno.EEXIST or n > 999:
+                    raise UakError("cannot create snapshot folder %s: %s" % (full, exc), EXIT_ENV)
         n += 1
-    return stamp
 
 
 def _new_run_dir(root, make=True):
@@ -10295,7 +10819,7 @@ def _read_backup_index(project):
             obj = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(obj, dict):
+        if not isinstance(obj, dict) or not _snapshot_belongs_to_project(project, obj):
             continue
         resolved = _resolve_backup_dest(project, obj)
         raw = str(obj.get("dest") or "")
@@ -10400,21 +10924,27 @@ def _backup_snapshot_files(p, files, note="", keep=None):
     keep_n = keep if keep is not None else _backups_keep()
     if not resolved_files:
         return None, [], keep_n
-    stamp = _new_stamp(root)
+    stamp = _new_stamp(root, make=not OUT.dry_run)
+    created_stamp = not OUT.dry_run
+    wt_prefix = _backup_worktree_prefix(p)
+    proj_root_real = os.path.realpath(p.dir)
+    in_wt = _backup_is_worktree(p)
     done = []
+    lock_path = os.path.join(os.path.dirname(root), "backups.lock")
     for _f, rel, full in resolved_files:
         try:
             size = _backup_io_retry(lambda f_src=full: os.path.getsize(f_src))
         except (OSError, IOError) as exc:
-            if not done:
+            if created_stamp and not done:
                 shutil.rmtree(os.path.join(root, stamp), ignore_errors=True)
             raise UakError("cannot snapshot %s: %s" % (rel, exc), EXIT_ENV,
                            hint="Close any program holding the file open (such as Unreal Editor) or check folder "
                                 "permissions, then retry.")
         if size > BACKUP_WARN_MB * 1024 * 1024:
             OUT.warn("%s is %d MB; the snapshot takes as much disk" % (rel, size // (1024 * 1024)))
-        dest_rel = "%s/%s" % (stamp, rel)
-        dest = os.path.join(root, stamp, *rel.split("/"))
+        rel_dest_parts = ([wt_prefix] if wt_prefix else []) + rel.split("/")
+        dest_rel = "/".join([stamp] + rel_dest_parts)
+        dest = os.path.join(root, stamp, *rel_dest_parts)
         announce(["copy", full, dest])
         if not OUT.dry_run:
             copied = False
@@ -10431,15 +10961,19 @@ def _backup_snapshot_files(p, files, note="", keep=None):
                         pass
                 digest = _backup_io_retry(lambda d=dest: _file_sha256(d))
                 rec = {"t": iso_now(), "ts": round(time.time(), 3), "stamp": stamp, "rel": rel,
-                       "source": full, "dest": dest, "dest_rel": dest_rel, "size": size, "sha256": digest}
+                       "source": full, "dest": dest, "dest_rel": dest_rel, "size": size, "sha256": digest,
+                       "project_root": proj_root_real}
+                if in_wt:
+                    rec["worktree"] = True
                 if fmode is not None:
                     rec["mode"] = fmode
                 if note:
                     rec["note"] = note
                 line = json.dumps(rec, sort_keys=True) + "\n"
                 def _append_idx(ln=line):
-                    with open(_backup_index(p), "a", encoding="utf-8") as idx:
-                        idx.write(ln)
+                    with _LocalLock(lock_path, timeout=10.0, best_effort=True, cleanup=True):
+                        with open(_backup_index(p), "a", encoding="utf-8") as idx:
+                            idx.write(ln)
                 _backup_io_retry(_append_idx)
             except (OSError, IOError) as exc:
                 if copied:
@@ -10447,14 +10981,15 @@ def _backup_snapshot_files(p, files, note="", keep=None):
                         os.remove(dest)
                     except OSError:
                         pass
-                if not done:
+                if created_stamp and not done:
                     shutil.rmtree(os.path.join(root, stamp), ignore_errors=True)
                 raise UakError("cannot snapshot %s: %s" % (rel, exc), EXIT_ENV,
                                hint="Close any program holding the file open (such as Unreal Editor) or check folder "
                                     "permissions, then retry.")
         done.append({"file": rel, "snapshot": dest, "size": size})
     if not OUT.dry_run:
-        _prune_backups(p, keep_n, keep_stamp=stamp)
+        with _LocalLock(lock_path, timeout=10.0, best_effort=True, cleanup=True):
+            _prune_backups(p, keep_n, keep_stamp=stamp)
     return stamp, done, keep_n
 
 
@@ -10472,7 +11007,7 @@ def _backup_take(p, a):
 
 
 def _read_backup_index_raw(project):
-    """Every snapshot line of the index, also those whose file was pruned since."""
+    """Every snapshot line of the index for this project/worktree, also those whose file was pruned since."""
     out = []
     path = _backup_index(project)
     if os.path.isfile(path):
@@ -10486,7 +11021,7 @@ def _read_backup_index_raw(project):
                 obj = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(obj, dict) and obj.get("rel"):
+            if isinstance(obj, dict) and obj.get("rel") and _snapshot_belongs_to_project(project, obj):
                 out.append(obj)
     return out
 
@@ -10531,7 +11066,7 @@ def _backup_restore_task(ctx, a, p):
     changed, first_change = [], {}
     for e in read_touched(p):
         if in_task(e) and e.get("event") == "post-tool" and e.get("kind") == "edit" \
-                and e.get("tool") != "backup --restore --task":
+                and e.get("tool") != "backup --restore --task" and _snapshot_belongs_to_project(p, e):
             for rel in e.get("paths") or []:
                 k = key_of(rel)
                 if k not in first_change and not rel.lower().startswith("agentkit/.local/"):
@@ -10614,18 +11149,19 @@ def _backup_restore_task(ctx, a, p):
     safety = None
     if plan and not OUT.dry_run:
         root = backups_root(p)
-        safety = timestamp() + "-before-undo"
-        n = 2
-        while os.path.exists(os.path.join(root, safety)):        # a second undo in the same second keeps the first
-            safety = "%s-before-undo-%d" % (timestamp(), n)
-            n += 1
+        safety = _new_stamp(root, make=True, suffix="-before-undo")
+        lock_path = os.path.join(os.path.dirname(root), "backups.lock")
+        wt_prefix = _backup_worktree_prefix(p)
+        proj_root_real = os.path.realpath(p.dir)
+        in_wt = _backup_is_worktree(p)
         safety_written = 0
         try:
             for rel, full, _snap, _sdest in plan:
                 if not os.path.isfile(full):
                     continue
-                dest_rel = "%s/%s" % (safety, rel)
-                dest = os.path.join(root, safety, *rel.split("/"))
+                rel_dest_parts = ([wt_prefix] if wt_prefix else []) + rel.split("/")
+                dest_rel = "/".join([safety] + rel_dest_parts)
+                dest = os.path.join(root, safety, *rel_dest_parts)
                 _backup_io_retry(lambda d=dest: ensure_dir(os.path.dirname(d)))
                 _backup_io_retry(lambda f_src=full, d=dest: shutil.copyfile(f_src, d))
                 fmode = _backup_posix_mode(full)
@@ -10638,13 +11174,16 @@ def _backup_restore_task(ctx, a, p):
                 digest = _backup_io_retry(lambda d=dest: _file_sha256(d))
                 rec = {"t": iso_now(), "ts": round(time.time(), 3), "stamp": safety, "rel": rel,
                        "source": full, "dest": dest, "dest_rel": dest_rel, "size": fsize, "sha256": digest,
-                       "note": "before task undo"}
+                       "note": "before task undo", "project_root": proj_root_real}
+                if in_wt:
+                    rec["worktree"] = True
                 if fmode is not None:
                     rec["mode"] = fmode
                 line = json.dumps(rec, sort_keys=True) + "\n"
                 def _append_safety(ln=line):
-                    with open(_backup_index(p), "a", encoding="utf-8") as idx:
-                        idx.write(ln)
+                    with _LocalLock(lock_path, timeout=10.0, best_effort=True, cleanup=True):
+                        with open(_backup_index(p), "a", encoding="utf-8") as idx:
+                            idx.write(ln)
                 _backup_io_retry(_append_safety)
                 safety_written += 1
         except (OSError, IOError) as exc:
@@ -10914,13 +11453,13 @@ def _first_line(path):
         return f.readline(400).decode("utf-8", "replace").strip()
 
 
-def log_fatal_line(project):
+def log_fatal_line(project, include_headless=True):
     """(mtime, key, path, line) for the last fatal line in the newest editor log, or None. An editor that died with
     crash reporting off, or was killed while reporting, leaves no crash folder, only this. The key joins the log's
     first line (the engine writes its open time there) with the fatal line, so the same crash is announced once
     and a later crash in a new log with the same message is announced again."""
     try:
-        path = _pick_log(project, None)
+        path = _pick_log(project, None, include_headless=include_headless)
         if not path:
             return None
         lines = _tail_text_lines(path, _CRASH_LOG_TAIL_BYTES)
@@ -10948,6 +11487,8 @@ def ensure_crash_baseline(project, session=None):
     without hooks. Returns the session dict."""
     if session is not None and "crash_baseline" in session:
         return session
+    if OUT.dry_run:
+        return load_session(project) if session is None else session
     def _mut(s):
         if "crash_baseline" in s:
             return False
@@ -11000,6 +11541,8 @@ def shown_crashes(found):
 def mark_crashes_seen(project, found, session=None):
     """Remember what was announced: the baseline moves to the newest crash folder seen, the folder names stay in a
     short list, and the log's fatal line is remembered by its key. Each crash is announced once."""
+    if OUT.dry_run:
+        return
     def _mut(s):
         if "crash_baseline" in s and not found:
             return False
@@ -11112,12 +11655,12 @@ def touched_summary(project, entries, session=None, since=None):
 # ---------------------------------------------------------------------------
 # hooks
 # ---------------------------------------------------------------------------
-HOOK_EVENTS = ("pre-tool", "post-tool", "session-start", "stop", "interrupt", "subagent-start", "subagent-stop",
-               "session-end", "pre-compact", "activity", "prompt", "reply")
+HOOK_EVENTS = ("pre-tool", "post-tool", "post-tool-failure", "session-start", "stop", "interrupt", "stop-failure",
+               "subagent-start", "subagent-stop", "session-end", "pre-compact", "activity", "prompt", "reply")
 # 7.7, the overlay in agents other than Claude Code: "prompt" is the human's request (Cursor beforeSubmitPrompt, Copilot
 # userPromptSubmitted, Gemini CLI BeforeAgent: each sends it as `prompt`), "reply" the agent's final text of a turn
 # (Cursor afterAgentResponse: `text`). Gemini CLI's AfterAgent is a "stop" whose final text is `prompt_response`.
-HANDOFF_EVENTS = ("stop", "interrupt", "session-end", "pre-compact")      # they only (re)write AgentKit/.local/handoff.md
+HANDOFF_EVENTS = ("stop", "interrupt", "stop-failure", "session-end", "pre-compact")      # they only (re)write AgentKit/.local/handoff.md
 # subagent lifecycle payloads: Claude SubagentStart/Stop {agent_id, agent_type}; Cursor subagentStart/Stop
 # {subagent_type, task, ...}; Copilot subagentStart {agentName, agentDisplayName}, subagentStop {agentId, agentType,
 # agentName}. Gemini CLI has no subagent hook event.
@@ -11197,37 +11740,93 @@ _RESTORE_RX = _rx(_BIN + r"(?:uak|agentkit)(?:\.cmd|\.py)?[\"']?(?:\s+-\S+){0,16
                   re.I)
 
 
-def restore_targets(command):
+def restore_targets(command, powershell=False):
     """The files a `uak backup --restore FILE...` in the command line puts back (not --task, --list or --dry-run).
-    7.1: an option written in quotes ("--restore") counts; Windows paths keep their backslashes as separators; and
-    after a `cd` in the same line each file is given as written and inside that folder (the hook judges both)."""
-    import shlex
-    out, folders = [], []
-    text = re.sub(r"[\\`^][ \t]*\r?\n", " ", command or "")
-    for seg in re.split(r"\|\||&&|[;&|\n()]", text):
-        seg = re.sub(r"(?<![\w/\\.-])([\"'])(--?[A-Za-z][\w-]*)\1", r"\2", seg)
-        moved = re.match(r"^\s*(?:cd|chdir|pushd|set-location|sl)\s+(?:--\s+)?[\"']?([^\s\"']+)", seg, re.I)
-        if moved:
-            folders.append(moved.group(1).replace("\\", "/"))
-            continue
-        m = _RESTORE_RX.search(seg)
-        if not m or re.search(r"\s--(?:task|list|dry-run)\b", seg):
-            continue
-        rest = re.sub(r"\\(?![\s\"'\\])", "/", seg[m.end():])
-        try:
-            words = shlex.split(rest, posix=True)
-        except ValueError:
-            words = rest.split()
-        skip = False
-        for w in words:
-            if skip:
+    7.1 / 10.55: uses tokenized shell commands (with variable expansion) so non-executing text mentions (`echo`, `rg`)
+    do not trigger while quoted flags (`"--restore"`) and variable args (`F=--restore; uak backup $F FILE`) are caught.
+    Windows paths keep their separators, and after a `cd` in the same line each file is given as written and inside
+    that folder (the hook judges both)."""
+    out, seen = [], set()
+    cmd_text = str(command or "")
+    for text in [cmd_text] + nested_commands(cmd_text, powershell=powershell):
+        folders = []
+        assigned = {}
+        for _sep, seg in shell_segments(text, powershell):
+            words, _targets, _quoted = _shell_words(seg, powershell)
+            if not words:
+                continue
+            plain = words[1:] if words[0].lower() in ("export", "set", "local", "declare", "readonly",
+                                                      "typeset", "setx") else words
+            for w in plain:
+                m = re.match(r"^\$?(?:env:)?([A-Za-z_]\w*)=(.+)$", w, re.I)
+                if not m:
+                    break
+                assigned[m.group(1).lower()] = m.group(2)
+            if len(words) >= 3 and words[1] == "=" and re.match(r"^\$(?:env:)?[A-Za-z_]\w*$", words[0], re.I):
+                if len(words) == 3:
+                    assigned[words[0].lstrip("$").split(":")[-1].lower()] = words[2]
+                else:
+                    assigned.pop(words[0].lstrip("$").split(":")[-1].lower(), None)
+            rest = _command_words(words)
+            if rest and rest[0] in (".", "&") and len(rest) > 1:
+                rest = rest[1:]
+            elif rest and len(rest[0]) > 1 and rest[0][0] == "&":
+                rest = [rest[0][1:]] + rest[1:]
+            if not rest:
+                continue
+            verb = _plain_verb(rest[0])
+            if verb in ("cd", "chdir", "pushd", "set-location", "sl", "push-location"):
+                ops = [t for t in rest[1:] if not t.startswith("-")]
+                if ops:
+                    folders.append(ops[0].replace("\\", "/"))
+                continue
+            # Build original and variable-expanded readings of this segment's command
+            readings = [rest]
+            expanded = []
+            for idx, w in enumerate(rest):
+                m_ref = _VAR_REF_RX.match(w)
+                val = assigned.get((m_ref.group(1) or m_ref.group(2)).lower()) if m_ref else None
+                if idx == 0 and val and val[:1] not in "$`":
+                    expanded.extend([val] if re.search(r"[/\\]", val) else val.split())
+                elif idx > 0 and val is not None:
+                    expanded.append(val)
+                else:
+                    expanded.append(w)
+            if expanded != rest:
+                readings.append(expanded)
+            for cand in readings:
+                first = _program_name(cand[0])
+                at = 0 if first in _UAK_ALL_PROGRAMS else -1
+                if at < 0 and first not in _MENTION_COMMANDS and first not in _TEXT_COMMANDS:
+                    at = next((j for j, x in enumerate(cand) if j and not x.startswith("-") and
+                               _program_name(x) in _UAK_ALL_PROGRAMS), -1)
+                if at < 0:
+                    continue
+                args = list(cand[at + 1:])
+                lead = []
+                while args and args[0].startswith("-"):
+                    lead.append(args.pop(0).lower())
+                if not args or args[0].lower() != "backup":
+                    continue
+                sub_args = args[1:]
+                flags = set(lead) | set(a.lower().split("=", 1)[0] for a in sub_args if a.startswith("-"))
+                if "--restore" not in flags or (flags & {"--task", "--list", "--dry-run"}):
+                    continue
                 skip = False
-            elif w in ("--stamp", "--keep"):
-                skip = True
-            elif not w.startswith("-"):
-                out.append(w)
-                if not os.path.isabs(w) and not re.match(r"^[A-Za-z]:", w):
-                    out.extend(f.rstrip("/") + "/" + w for f in folders[-3:])
+                for w in sub_args:
+                    if skip:
+                        skip = False
+                    elif w.lower() in ("--stamp", "--keep"):
+                        skip = True
+                    elif not w.startswith("-"):
+                        w_norm = re.sub(r"\\(?![\s\"'\\])", "/", w)
+                        cands = [w_norm]
+                        if not os.path.isabs(w_norm) and not re.match(r"^[A-Za-z]:", w_norm):
+                            cands.extend(f.rstrip("/") + "/" + w_norm for f in folders[-3:])
+                        for item in cands:
+                            if item not in seen:
+                                seen.add(item)
+                                out.append(item)
     return out
 
 
@@ -11324,12 +11923,17 @@ _SHELL_SEG_CACHE = {}
 _SHELL_WORDS_CACHE = {}
 
 
-def shell_segments(command):
+_ARITH_PAREN_RX = _rx(r"\(\(\s*[A-Za-z0-9_$]+(?:\s*(?:[+\-*/%<>=!&|^~?:,]+)\s*[A-Za-z0-9_$]+)*\s*\)\)")
+
+
+def shell_segments(command, powershell=False):
     """The commands of a shell command line, as [(separator before it, text)]: split at ;, &&, ||, |, & and new lines,
     and at ( ) { } that group commands (subshells, sub-expressions, PowerShell script blocks), never inside quotes,
     a PowerShell here-string or a bash here-document (whose text is left out). Continued lines are joined first. The
     separator is "" for the first command, "|" after a pipe, "{" inside a block."""
-    cached = _SHELL_SEG_CACHE.get(command)
+    ps = bool(powershell)
+    cache_key = (command, ps)
+    cached = _SHELL_SEG_CACHE.get(cache_key)
     if cached is not None:
         return list(cached)
     text = _join_continued(command).replace("\r\n", "\n").replace("\r", "\n")
@@ -11346,11 +11950,12 @@ def shell_segments(command):
             pending[0] = sep
 
     i, n, quote, depth, heredocs = 0, len(text), "", 0, []
+    esc_chars = "\\`" if ps else "\\"
     while i < n:
         c = text[i]
         if quote in ("'", '"'):
             buf.append(c)
-            if quote == '"' and c in "\\`" and i + 1 < n:
+            if quote == '"' and c in esc_chars and i + 1 < n:
                 buf.append(text[i + 1])
                 i += 2
                 continue
@@ -11428,6 +12033,12 @@ def shell_segments(command):
             flush("&")
             i += 1
             continue
+        if not ps and c == "(" and text.startswith("((", i) and not "".join(buf).strip():
+            am = _ARITH_PAREN_RX.match(text, i)
+            if am:
+                buf.append(am.group(0))
+                i = am.end()
+                continue
         if c in ";()":
             flush(c)
             i += 1
@@ -11458,28 +12069,37 @@ def shell_segments(command):
     flush("")
     if len(_SHELL_SEG_CACHE) >= 64:
         _SHELL_SEG_CACHE.clear()
-    _SHELL_SEG_CACHE[command] = tuple(out)
+    _SHELL_SEG_CACHE[cache_key] = tuple(out)
     return out
 
 
-def _shell_words(segment):
+def _shell_words(segment, powershell=False):
     """(words, redirection targets, [each word was quoted]) of one command: words split at white space outside
     quotes, quotes removed; > and >> (any stream: 2>, &>, PowerShell's *> and 3>, bash's >|) are split off even where
     they touch a word, and their targets returned apart (a duplication such as 2>&1 has none); < input redirections
     and here-document markers are dropped. The quoted flag of a word is False, True (some part of it was in quotes) or
     2 (it began with a quote: in PowerShell that is a text value, not a command name)."""
-    cached = _SHELL_WORDS_CACHE.get(segment)
+    ps = bool(powershell)
+    cache_key = (segment, ps)
+    cached = _SHELL_WORDS_CACHE.get(cache_key)
     if cached is not None:
         return list(cached[0]), list(cached[1]), list(cached[2])
     words, targets, quoted = [], [], []
     cur, state = [], {"active": False, "quoted": False, "next": ""}
+    in_cond = False
+    in_arith = not ps and bool(_ARITH_PAREN_RX.match((segment or "").lstrip()))
 
     def push():
+        nonlocal in_cond
         if state["active"]:
             word = "".join(cur)
             if state["next"] == "target":
                 targets.append(word)
             elif state["next"] != "skip" and word != "":
+                if not ps and not words and word == "[[":
+                    in_cond = True
+                elif in_cond and word == "]]":
+                    in_cond = False
                 words.append(word)
                 quoted.append(state["quoted"])
             state["next"] = ""
@@ -11492,7 +12112,8 @@ def _shell_words(segment):
         if quote:
             if c == quote:
                 quote = ""
-            elif quote == '"' and c in "\\`" and i + 1 < n and segment[i + 1] in '"\\`$':
+            elif quote == '"' and ((c == "\\" and i + 1 < n and segment[i + 1] in '"\\`$') or
+                                   (ps and c == "`" and i + 1 < n and segment[i + 1] in '"\\`$')):
                 cur.append(segment[i + 1])
                 i += 2
                 continue
@@ -11510,7 +12131,7 @@ def _shell_words(segment):
             push()
             i += 1
             continue
-        if c == ">":
+        if c == ">" and not in_cond and not in_arith:
             if state["active"] and not (re.match(r"^(?:\d+|&|\*)$", "".join(cur)) and not state["quoted"]):
                 push()                              # word>file: the word ends here
             del cur[:]
@@ -11522,7 +12143,7 @@ def _shell_words(segment):
             if state["next"] == "":
                 state["next"] = "target"
             continue
-        if c == "<":
+        if c == "<" and not in_cond and not in_arith:
             push()
             m = re.match(r"<+(?:-)?", segment[i:])
             i += m.end()
@@ -11534,7 +12155,7 @@ def _shell_words(segment):
     push()
     if len(_SHELL_WORDS_CACHE) >= 64:
         _SHELL_WORDS_CACHE.clear()
-    _SHELL_WORDS_CACHE[segment] = (tuple(words), tuple(targets), tuple(quoted))
+    _SHELL_WORDS_CACHE[cache_key] = (tuple(words), tuple(targets), tuple(quoted))
     return words, targets, quoted
 
 
@@ -11837,11 +12458,11 @@ def line_commands(command, powershell=False):
     escaped space (git -C my\\ repo push) is given a second time with the space inside the word: the shell is not
     always known (a backslash ends a Windows path), and the checks ask when either reading fits."""
     out, assigned = [], {}
-    for _sep, seg in shell_segments(command):
+    for _sep, seg in shell_segments(command, powershell):
         if not powershell:
             for inner in _backquoted(seg):
                 out.extend(line_commands(inner, powershell))
-        words, _targets, quoted = _shell_words(seg)
+        words, _targets, quoted = _shell_words(seg, powershell)
         # what the line assigns: NAME=value (also after export, set, local, declare), $name = value, $name=value
         plain = words[1:] if words and words[0].lower() in ("export", "set", "local", "declare", "readonly",
                                                             "typeset", "setx") else words
@@ -11939,7 +12560,7 @@ def _named_paths(words):
     return out
 
 
-def line_variables(command):
+def line_variables(command, powershell=False):
     """({name: [values]}, {names whose values are a guess}) of the variables one shell line sets, lower-case names:
     NAME=value (also after export, set, local, declare), $name = value, a bash array (NAME=(A B C)), the variable of
     a loop (for NAME in A B C, foreach ($name in A, B)). A value may hold another variable ($D/*.md): it is put in
@@ -11948,7 +12569,7 @@ def line_variables(command):
     or the line names (_named_paths). Used for the write targets of a line (HookPolicy.target_decisions), never to
     allow anything."""
     out, guessed, named = {}, set(), []
-    segs = [(sep, _shell_words(seg)[0]) for sep, seg in shell_segments(command)]
+    segs = [(sep, _shell_words(seg, powershell)[0]) for sep, seg in shell_segments(command, powershell)]
 
     def from_command(value):
         # $(...) is split at its bracket: the word that starts it is a bare $ (F=$(ls DIR) -> "F=$", "ls DIR")
@@ -12057,10 +12678,10 @@ _PS_RECURSE_RX = _rx(r"^-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?(?::.*)?$", re.I)
 
 
 _VCS_WORD_PROGRAMS = frozenset(("git", "p4", "cm", "gh", "rm", "remove-item", "ri", "del", "erase", "rd", "rmdir"))
-def _git_checkout_discards(args):
+def _git_checkout_discards(args, cwd=None):
     """True when `git checkout ARGS` writes files of the working tree back to an older state (7.1): `checkout .`,
     `checkout -- FILE`, `checkout HEAD .`, `checkout HEAD~1 FILE`, `--ours`/`--theirs`, `-f`, `-p`. A plain change of
-    branch (`checkout main`, `checkout -b new origin/main`, `checkout --detach v1`) is not."""
+    branch (`checkout main`, `checkout source/feature-x`, `checkout -b new origin/main`, `checkout --detach v1`) is not."""
     plain, i, new_branch = [], 0, False
     while i < len(args):
         w = args[i]
@@ -12084,24 +12705,29 @@ def _git_checkout_discards(args):
         return False
     if len(plain) >= 2:
         return True
+    base = cwd if cwd and os.path.isdir(cwd) else os.getcwd()
     for w in plain:
         if w == "." or w.endswith(("/", "\\")) or re.search(r"[*?\[]", w) or w.startswith(("./", ".\\")):
             return True
-        if re.match(r"^(?:source|content|config|plugins)(?:[/\\]|$)", w, re.I):
+        cand = w if os.path.isabs(w) else os.path.join(base, w)
+        if ("/" in w or "\\" in w or "." in w) and os.path.lexists(cand):
             return True
-        if ("/" in w or "\\" in w or "." in w) and os.path.lexists(w):
+        if re.match(r"^(?:source|content|config|plugins)$", w, re.I):
+            return True
+        if re.match(r"^(?:source|content|config|plugins)[/\\]", w, re.I) and (
+                os.path.lexists(cand) or bool(os.path.splitext(os.path.basename(w))[1])):
             return True
     return False
 
 
-def _git_asks(sub, args, last, j, first):
+def _git_asks(sub, args, last, j, first, cwd=None):
     """The name of what `git SUB ARGS` does that needs the human's yes, or ""."""
     nxt = args[0].lower() if args else ""
     hit = sub in _GIT_ASK or (sub == "reset" and last.get("--hard", -1) > j) or \
         (sub == "branch" and last.get("delete", -1) > j) or (sub == "stash" and nxt in ("drop", "clear"))
     if hit:
         return _VCS_ASK_RULES[1][0]
-    if sub == "checkout" and _git_checkout_discards(args):
+    if sub == "checkout" and _git_checkout_discards(args, cwd=cwd):
         return "git checkout that puts files back to an older state (it throws away changes)"
     if sub == "switch" and any(w in ("--discard-changes", "--force") or
                                (re.match(r"^-[A-Za-z]+$", w) and "f" in w) for w in args):
@@ -12198,7 +12824,7 @@ def _vcs_last_flags(words):
     return last
 
 
-def _vcs_at(words, i, last, first=False):
+def _vcs_at(words, i, last, first=False, cwd=None):
     """The VCS_ASK_RULES name of the command that starts at words[i] (its program), or "". first: the program is
     the command's own first word, so a verb that is not known to be harmless is asked about too (7.1)."""
     verb = _plain_verb(words[i])
@@ -12244,32 +12870,32 @@ def _vcs_at(words, i, last, first=False):
         if verb == "p4":
             return _p4_asks(sub, args, last, j, first)
         if verb == "git":
-            return _git_asks(sub, args, last, j, first)
+            return _git_asks(sub, args, last, j, first, cwd=cwd)
         if verb == "gh":
             return _gh_asks(sub, args, first)
         return _cm_asks(sub, args, first)
     # behind other words (docker rm NAME -force, text that holds the word rm) only rm's own options count
     if verb == "rm" and last.get("rm-r" if i == 0 else "rm-r, rm's own", -1) > i:
-        return _VCS_ASK_RULES[3][0]
+        return _VCS_ASK_RULES[7][0]
     if last.get("ps-r", -1) > i:
-        return _VCS_ASK_RULES[3][0]
+        return _VCS_ASK_RULES[7][0]
     if verb in ("rmdir", "rd", "del", "erase") and last.get("/s", -1) > i:
-        return _VCS_ASK_RULES[3][0]
+        return _VCS_ASK_RULES[7][0]
     return ""
 
 
-def vcs_ask_words(words):
+def vcs_ask_words(words, cwd=None):
     """The VCS_ASK_RULES name that fits one command, judged by its words (the program first, quotes removed), or "".
     The patterns read the raw line, so they miss a verb or an option value written in quotes (git "push",
     git -C "my repo" push, p4 "submit") and a program put in from a variable; this reads the same verbs word by
     word."""
-    return _vcs_at(words, 0, _vcs_last_flags(words), first=True) if words else ""
+    return _vcs_at(words, 0, _vcs_last_flags(words), first=True, cwd=cwd) if words else ""
 
 
 _PROGRAM_PATH_RX = _rx(r"^(?:[A-Za-z]:)?[/\\]|^\.{1,2}[/\\]|^~")
 
 
-def vcs_ask_anywhere(words):
+def vcs_ask_anywhere(words, cwd=None):
     """vcs_ask_words for a program that stands at ANY place of a command's words, not only first. What stands before
     it need not be known: `watch git -C "my repo" push`, busybox, flock, strace, npx, `uv run`, `ssh host`, `docker
     run IMAGE`, `find -exec`, `cmd /c`, a wrapper nobody has listed yet. A careful reader sees the push in all of
@@ -12282,16 +12908,219 @@ def vcs_ask_anywhere(words):
     for i, word in enumerate(words):
         if ("/" in word or "\\" in word) and not _PROGRAM_PATH_RX.match(word):
             continue
-        name = _vcs_at(words, i, last)
+        name = _vcs_at(words, i, last, cwd=cwd)
         if name:
             return name
     return ""
 
 
 _HERE_TEXT_RX = _rx(r"<<<|<<-?[ \t]*(['\"]?)[A-Za-z_][\w.-]*\1")
+_QUOTED_HEREDOC_HDR_RX = _rx(r"<<(-?)[ \t]*'([A-Za-z_][\w.-]*)'")
+_VCS_SAFE_SEARCH_PROGS = frozenset(("rg", "grep", "egrep", "fgrep", "ag"))
+_VCS_SAFE_PRINT_PROGS = frozenset(("echo", "printf"))
 
 
-def command_word_lists(text, depth=0):
+def _literal_quoted_has_subst(raw, quote, powershell=False):
+    """True if a raw double-quoted string contains shell command substitution ($(...) or bash backticks)."""
+    if quote == "'":
+        return False
+    if "$(" in raw:
+        return True
+    if not powershell and "`" in raw:
+        return True
+    return False
+
+
+def _blank_segment_quoted(seg, mode, flag_set=(), powershell=False):
+    """Blank ONLY safe literal quoted arguments inside `seg` (never token 0, never strings with $(...) or bash
+    backticks). mode='all' blanks quoted args after token 0; mode='flags' blanks quoted values of `flag_set`."""
+    ps = bool(powershell)
+    esc_chars = "\\`" if ps else "\\"
+    out = []
+    i, n = 0, len(seg)
+    tok_idx = 0
+    expect_flag_val = False
+    while i < n:
+        c = seg[i]
+        if c.isspace():
+            out.append(c)
+            i += 1
+            continue
+        # Read one raw token span, tracking quotes
+        start = i
+        quote = ""
+        parts = []      # [(is_quoted, quote_char, raw_slice)]
+        cur_start = i
+        while i < n:
+            ch = seg[i]
+            if quote:
+                if quote == '"' and ch in esc_chars and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == quote:
+                    parts.append((True, quote, seg[cur_start:i + 1]))
+                    quote = ""
+                    i += 1
+                    cur_start = i
+                    continue
+                i += 1
+                continue
+            if ch.isspace():
+                break
+            if ch in ("'", '"'):
+                if i > cur_start:
+                    parts.append((False, "", seg[cur_start:i]))
+                quote = ch
+                cur_start = i
+                i += 1
+                continue
+            if not ps and ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            i += 1
+        if quote:
+            parts.append((False, "", seg[cur_start:i]))
+        elif i > cur_start:
+            parts.append((False, "", seg[cur_start:i]))
+        raw_tok = seg[start:i]
+        unq_tok = "".join(p[2][1:-1] if p[0] else p[2] for p in parts)
+        if tok_idx == 0:
+            out.append(raw_tok)
+            tok_idx += 1
+            continue
+        blank_this = False
+        if mode == "all":
+            if parts and all(p[0] and not _literal_quoted_has_subst(p[2], p[1], ps) for p in parts):
+                blank_this = True
+        elif mode == "flags":
+            if expect_flag_val:
+                expect_flag_val = False
+                if parts and all(p[0] and not _literal_quoted_has_subst(p[2], p[1], ps) for p in parts):
+                    blank_this = True
+            elif unq_tok in flag_set:
+                expect_flag_val = True
+            else:
+                # Handle --flag="val", --grep="val", -m"val"
+                for fl in flag_set:
+                    if raw_tok.startswith(fl + "=") or (len(fl) == 2 and fl.startswith("-") and raw_tok.startswith(fl) and len(raw_tok) > 2):
+                        pfx_len = len(fl) + (1 if raw_tok.startswith(fl + "=") else 0)
+                        rhs = raw_tok[pfx_len:]
+                        if len(rhs) >= 2 and rhs[0] in ("'", '"') and rhs[-1] == rhs[0] and \
+                                not _literal_quoted_has_subst(rhs, rhs[0], ps):
+                            out.append(raw_tok[:pfx_len] + "'_'")
+                            blank_this = None
+                        break
+        if blank_this is True:
+            out.append("'_'")
+        elif blank_this is False:
+            out.append(raw_tok)
+        tok_idx += 1
+    return "".join(out)
+
+
+def _is_uak_report_cmd(words):
+    if not words:
+        return False
+    prog = _program_name(words[0])
+    args = words[1:]
+    if prog in _INTERPRETERS:
+        script = next((j for j, x in enumerate(args) if not x.startswith("-") and x.lower() != "utf8"), None)
+        if script is None or _program_name(args[script]) not in _UAK_PROGRAMS:
+            return False
+        prog, args = "uak", args[script + 1:]
+    if prog not in _UAK_PROGRAMS:
+        return False
+    rest = [x for x in args if x not in ("--json", "--dry-run")]
+    return bool(rest and rest[0].lower() == "report")
+
+
+def _strip_safe_heredocs_for_vcs(text, powershell=False):
+    """Return (cleaned_text, kept_bodies): blank ONLY single-quoted heredoc bodies fed to `uak report` or unpiped
+    `cat`. All other heredocs (bash, sh, ssh, python, unquoted <<EOF, or piped `cat <<'EOF' | sh`) are collected in
+    `kept_bodies` so VCS/delete scanning still sees every line inside them even after shell_segments runs."""
+    if "<<" not in (text or ""):
+        return text or "", []
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out, kept_bodies = [], []
+    i, n = 0, len(lines)
+    while i < n:
+        line = lines[i]
+        out.append(line)
+        i += 1
+        # Find all real heredoc markers (not <<<) on this line in order
+        markers = [m for m in _HEREDOC_RX.finditer(line) if not line.startswith("<<<", m.start())]
+        if not markers:
+            continue
+        for m in markers:
+            tabs, quote_ch, delim = (m.group(1) == "-"), m.group(2), m.group(3)
+            is_safe_hd = False
+            if quote_ch == "'" and "|" not in line:
+                before = line[:m.start()]
+                segs = shell_segments(before, powershell)
+                if segs:
+                    words, _t, _q = _shell_words(segs[-1][1], powershell)
+                    cmd = _command_words(words, wrappers=False)
+                    if cmd:
+                        prog = _program_name(cmd[0])
+                        is_safe_hd = (prog == "cat" and len(segs) == 1) or _is_uak_report_cmd(cmd)
+            while i < n:
+                body_line = lines[i]
+                i += 1
+                if (body_line.lstrip("\t") if tabs else body_line) == delim:
+                    out.append(body_line)
+                    break
+                if is_safe_hd:
+                    out.append("")
+                else:
+                    out.append(body_line)
+                    kept_bodies.append(body_line)
+    return "\n".join(out), kept_bodies
+
+
+def _vcs_scan_text(text, powershell=False):
+    """Return a copy of `text` with ONLY the owner-approved non-executing literal text spans blanked (short fixed
+    allowlist: rg/grep/egrep/fgrep/ag/git grep patterns, git commit/tag -m, git log --grep, uak report text/<<'EOF',
+    unpiped echo/printf literals, unpiped cat <<'EOF'). Everything else (ssh, tmux, docker, watch, eval, bash -c,
+    python -c, variable assignments, piped commands, unquoted heredocs, $(...), unknown programs) stays intact."""
+    cleaned, kept_bodies = _strip_safe_heredocs_for_vcs(text or "", powershell)
+    segs = shell_segments(cleaned, powershell)
+    if not segs:
+        return cleaned
+    rebuilt = []
+    for idx, (sep, seg) in enumerate(segs):
+        next_sep = segs[idx + 1][0] if idx + 1 < len(segs) else ""
+        words, _t, _q = _shell_words(seg, powershell)
+        cmd = _command_words(words, wrappers=False)
+        new_seg = seg
+        if cmd:
+            prog = _program_name(cmd[0])
+            if prog in _VCS_SAFE_SEARCH_PROGS:
+                new_seg = _blank_segment_quoted(seg, "all", powershell=powershell)
+            elif prog in _VCS_SAFE_PRINT_PROGS and next_sep != "|":
+                new_seg = _blank_segment_quoted(seg, "all", powershell=powershell)
+            elif prog == "git":
+                j = 1
+                while j < len(cmd) and cmd[j].startswith("-"):
+                    j += 2 if cmd[j] in _GIT_VALUE_OPTS else 1
+                sub = cmd[j].lower() if j < len(cmd) else ""
+                if sub == "grep":
+                    new_seg = _blank_segment_quoted(seg, "all", powershell=powershell)
+                elif sub in ("commit", "tag"):
+                    new_seg = _blank_segment_quoted(seg, "flags", ("-m", "--message"), powershell=powershell)
+                elif sub == "log":
+                    new_seg = _blank_segment_quoted(seg, "flags", ("--grep",), powershell=powershell)
+            elif _is_uak_report_cmd(cmd):
+                new_seg = _blank_segment_quoted(seg, "all", powershell=powershell)
+        if sep:
+            rebuilt.append(" " + sep + " " if sep not in ("\n", "(", "{") else sep)
+        rebuilt.append(new_seg)
+    res = "".join(rebuilt)
+    if kept_bodies:
+        res = res + "\n" + "\n".join(kept_bodies)
+    return res
+
+
+def command_word_lists(text, depth=0, powershell=False):
     """The word lists of everything in `text` that may be a command, for vcs_ask_anywhere: the words of each command
     of the line (quotes removed), and, for every word that stood in quotes and holds white space, the same for that
     word read as a command line of its own, three levels deep. That is the text behind eval, `sh -c --`, `bash -o
@@ -12301,8 +13130,8 @@ def command_word_lists(text, depth=0):
     out = []
     if depth == 0:
         text = _HERE_TEXT_RX.sub(" ", text or "")
-    for _sep, seg in shell_segments(text):
-        words, _targets, quoted = _shell_words(seg)
+    for _sep, seg in shell_segments(text, powershell):
+        words, _targets, quoted = _shell_words(seg, powershell)
         if not words:
             continue
         out.append(words)
@@ -12310,31 +13139,31 @@ def command_word_lists(text, depth=0):
             continue
         for word, was_quoted in zip(words, quoted):
             if was_quoted and re.search(r"\s", word):
-                out.extend(command_word_lists(re.sub(r"^\$?[A-Za-z_][\w:]*=", "", word), depth + 1))
+                out.extend(command_word_lists(re.sub(r"^\$?[A-Za-z_][\w:]*=", "", word), depth + 1, powershell))
     return out
 
 
-def nested_commands(command, depth=0):
+def nested_commands(command, depth=0, powershell=False):
     """The command texts that programs in this command line run (bash -c, pwsh -Command, cmd /c, Invoke-Expression,
     Start-Process), nested ones included (up to three levels)."""
     if depth >= 3:
         return []
     out = []
-    for _sep, seg in shell_segments(command):
-        words, _t, _q = _shell_words(seg)
+    for _sep, seg in shell_segments(command, powershell):
+        words, _t, _q = _shell_words(seg, powershell)
         inner = _inner_command(_command_words(words))
         if inner:
             out.append(inner)
-            out.extend(nested_commands(inner, depth + 1))
+            out.extend(nested_commands(inner, depth + 1, powershell))
     return out
 
 
-def encoded_powershell(command):
+def encoded_powershell(command, powershell=False):
     """True when the command line starts PowerShell with an encoded command (-EncodedCommand, -enc, -ec, -e), whose
     text the hook cannot read."""
-    for text in [command] + nested_commands(command):
-        for _sep, seg in shell_segments(text):
-            words = _command_words(_shell_words(seg)[0])
+    for text in [command] + nested_commands(command, powershell=powershell):
+        for _sep, seg in shell_segments(text, powershell):
+            words = _command_words(_shell_words(seg, powershell)[0])
             if words and _plain_verb(words[0]) in _PS_PROGRAMS:
                 for a in words[1:]:
                     low = a.lower().split(":", 1)[0]
@@ -12369,16 +13198,16 @@ def _dotnet_targets(text):
     return out
 
 
-def bulk_delete(command):
+def bulk_delete(command, powershell=False):
     """A short description when the command deletes files whose names it does not spell out: names that come from a
     pipe (... | Remove-Item, ForEach-Object { Remove-Item $_ }, $_.Delete()), from find (-delete, -exec rm) or from
     xargs; else ""."""
-    texts = [command] + nested_commands(command)
+    texts = [command] + nested_commands(command, powershell=powershell)
     for text in texts:
         if re.search(r"\$(?:_|PSItem)\.Delete\s*\(", _join_continued(text), re.I):
             return "it deletes each file a pipe hands it ($_.Delete())"
-        for sep, seg in shell_segments(text):
-            words = _shell_words(seg)[0]
+        for sep, seg in shell_segments(text, powershell):
+            words = _shell_words(seg, powershell)[0]
             for _n in range(4):                                 # timeout 60 find . -delete, nice xargs rm
                 if not words or os.path.basename(words[0].replace("\\", "/")).lower() not in _WRAPPERS:
                     break
@@ -12420,24 +13249,24 @@ def _ps_slashes(call, targets):
     """7.1: PowerShell takes a backslash as a folder separator on every system, Python's path code only on Windows:
     on Mac and Linux a PowerShell line that wrote AgentKit\\project.json was judged as one odd file name in the
     project folder. The targets of a PowerShell call get forward slashes there."""
-    if os.sep == "\\" or str(call.tool or "").lower() != "powershell":
+    if os.sep == "\\" or not _is_powershell_call(call):
         return targets
     return [(v, t.replace("\\", "/") if isinstance(t, str) else t) for v, t in targets]
 
 
-def shell_write_targets(command, cwd=None, _depth=0, where=None):
+def shell_write_targets(command, cwd=None, _depth=0, where=None, powershell=False, include_also=True):
     """[(verb, path)] of the files a shell command line writes or deletes, as far as a tokenizer can tell: the
     target of > and >> redirections (in any shell's form), the destination of cp/mv/install/ln (and, when it is a
     folder, the file each source becomes inside it), the sources of mv/move (they leave their place: a delete), every
-    operand of rm/del/touch/truncate/tee, the files of `sed -i`, the -Path (or first) operand of Set-Content, Add-Content,
-    Out-File and Export-Csv, -OutFile and -DestinationPath, .NET file calls, and the same inside commands that run
-    other command text (bash -c, pwsh -Command, cmd /c, Start-Process). Every command of the line counts: those after
-    ;, &&, |, a new line or inside a script block too. A `cd` before a command makes its relative targets relative to
-    that folder, also when the folder is given through $PWD or a variable the line sets (D=DIR; cd $D). A PowerShell
-    cmdlet that writes what a pipe hands it (... | Clear-Content) has the target `$_`. cwd resolves whether a
-    destination without a trailing separator is an existing folder. where: a list that gets, for each target, the
-    folder `cd` went to before its command ("" = nowhere, None = a folder the hook cannot read): a target that
-    starts with a variable is not joined to it here, so target_decisions needs it."""
+    operand of rm/del/touch/truncate/tee, the files of `sed -i`, `dd of=`, `tar -x`, the -Path (or first) operand of
+    Set-Content, Add-Content, Out-File and Export-Csv, -OutFile and -DestinationPath, .NET file calls, and the same
+    inside commands that run other command text (bash -c, pwsh -Command, cmd /c, Start-Process). Every command of the
+    line counts: those after ;, &&, |, a new line or inside a script block too. A `cd` before a command makes its
+    relative targets relative to that folder, also when the folder is given through $PWD or a variable the line sets
+    (D=DIR; cd $D). A PowerShell cmdlet that writes what a pipe hands it (... | Clear-Content) has the target `$_`.
+    cwd resolves whether a destination without a trailing separator is an existing folder. where: a list that gets,
+    for each target, the folder `cd` went to before its command ("" = nowhere, None = a folder the hook cannot read):
+    a target that starts with a variable is not joined to it here, so target_decisions needs it."""
     out = []
     if _depth == 0:
         out.extend(_dotnet_targets(_join_continued(command)))
@@ -12449,7 +13278,7 @@ def shell_write_targets(command, cwd=None, _depth=0, where=None):
     # go back, and a cd can fail (`cd X; cmd` runs cmd where it was). `also` holds the other folders the next
     # commands may run in: their relative targets are judged in each (the strongest answer counts).
     also, dirs, before, cd_before = [], [], "", None
-    segments = shell_segments(command)
+    segments = shell_segments(command, powershell)
     grouped = any(sep == "(" for sep, _seg in segments)     # a subshell somewhere: where it ends is not kept
 
     def other(folder):
@@ -12463,7 +13292,7 @@ def shell_write_targets(command, cwd=None, _depth=0, where=None):
                 # the folder is the old one again
                 other(cd_before)
             cd_before = None
-        words, redirects, _quoted = _shell_words(segment)
+        words, redirects, _quoted = _shell_words(segment, powershell)
         first = 1 if words and words[0] in ("export", "local", "declare", "readonly", "typeset") else 0
         for w in words[first:]:                     # NAME=value in front of a command, or alone
             m = re.match(r"^([A-Za-z_]\w*)=([^$`]+)$", w)
@@ -12507,12 +13336,13 @@ def shell_write_targets(command, cwd=None, _depth=0, where=None):
             here = cwd
             if prefix and cwd:
                 here = prefix if os.path.isabs(prefix) else os.path.join(cwd, prefix)
-            own = _command_targets(rest, verb, raw, here, _depth)
+            own = _command_targets(rest, verb, raw, here, _depth, powershell)
             if sep == "|" and not own and verb in _PS_PIPE_WRITERS:
                 own = [(_PS_PIPE_WRITERS[verb], "$_")]
             found.extend(own)
         for verb0, target0 in found:
-            for place in [prefix] + [a for a in also if a != prefix]:
+            places = [prefix] + ([a for a in also if a != prefix] if include_also else [])
+            for place in places:
                 verb, target = verb0, target0
                 if place and not os.path.isabs(target) and not target.startswith(("$", "(")) and \
                         not re.match(r"^[A-Za-z]:", target):
@@ -12529,7 +13359,7 @@ def shell_write_targets(command, cwd=None, _depth=0, where=None):
     return out
 
 
-def _command_targets(rest, verb, raw, cwd, depth):
+def _command_targets(rest, verb, raw, cwd, depth, powershell=False):
     """shell_write_targets for one command (rest: its words, verb: the command's name)."""
     out = []
     for j, t in enumerate(rest[1:], 1):                         # -OutFile x, -DestinationPath:x (any command)
@@ -12548,7 +13378,9 @@ def _command_targets(rest, verb, raw, cwd, depth):
                 out.append(("write", t.split("=", 1)[1]))
     inner = _inner_command(rest)
     if inner and depth < 3:
-        out.extend(shell_write_targets(inner, cwd, depth + 1))
+        inner_ps = True if verb in _PS_PROGRAMS or verb in ("invoke-expression", "iex") else (
+            False if verb in _SHELL_PROGRAMS else powershell)
+        out.extend(shell_write_targets(inner, cwd, depth + 1, powershell=inner_ps))
         out.extend(_dotnet_targets(inner))
         return out
     if verb in _PS_WRITE_CMDLETS:
@@ -12586,6 +13418,28 @@ def _command_targets(rest, verb, raw, cwd, depth):
         if in_place:
             out.extend(("sed", o) for o in files if "/" in o or "\\" in o or "." in o or o[:1] in "$%" or
                        re.search(r"[*?\[]", o))
+    elif verb == "dd":
+        for t in rest[1:]:
+            if t.startswith("of=") and len(t) > 3 and t[3:] not in _NULL_TARGETS:
+                out.append(("dd", t[3:]))
+    elif verb in ("tar", "bsdtar"):
+        first_opt = next((w for w in rest[1:] if not w.startswith("--")), "")
+        extracts = bool(re.match(r"^-?[A-Za-z]*x", first_opt)) or any(w in ("--extract", "--get") for w in rest[1:])
+        if extracts:
+            dest_dir = "."
+            j = 1
+            while j < len(rest):
+                t = rest[j]
+                if t in ("-C", "--directory") and j + 1 < len(rest):
+                    dest_dir = rest[j + 1]
+                    j += 2
+                    continue
+                if t.startswith("--directory="):
+                    dest_dir = t.split("=", 1)[1] or "."
+                elif t.startswith("-C") and len(t) > 2:
+                    dest_dir = t[2:]
+                j += 1
+            out.append(("tar", dest_dir))
     elif verb in _PS_SET_CMDLETS and raw != "sc.exe":
         named, positional = _ps_args(rest)
         target = next((named[k][0] for k in _PS_PATH_PARAMS if named.get(k)), None) or \
@@ -12605,12 +13459,13 @@ HOOK_AGENTS = {
     # (Windows; tools-reference#powershell-tool) sends its command in tool_input.command like Bash, and so does the
     # Monitor tool (a command run in the background; a WebSocket watch has no command).
     "claude": {
-        "tools": {"Edit": "edit", "Write": "edit", "MultiEdit": "edit", "NotebookEdit": "edit", "Bash": "shell",
+        "tools": {"Edit": "edit", "Write": "edit", "NotebookEdit": "edit", "Bash": "shell",
                   "PowerShell": "shell", "Monitor": "shell", "Read": "read", "Glob": "read", "Grep": "read"},
         "tool_key": "tool_name", "input_key": "tool_input", "response_key": "tool_response",
         "path_keys": ("file_path", "notebook_path", "path"), "command_key": "command",
         "subagent_keys": ("agent_id",), "who_keys": ("agent_type", "agent_id"), "role_key": "agent_type",
-        "session_key": "session_id", "cwd_key": "cwd", "format": "claude", "native_ask": True, "attribution": True,
+        "session_key": "session_id", "cwd_key": "cwd", "format": "claude", "native_ask": True,
+        "ask_unknown_path": True, "attribution": True,
     },
     # Cursor (cursor.com/docs/agent/hooks): preToolUse {tool_name, tool_input, cwd}, afterFileEdit {file_path, edits},
     # afterShellExecution {command, output}; the event name comes on the command line (--cursor-event).
@@ -12640,8 +13495,9 @@ HOOK_AGENTS = {
                   "grep": "read", "rg": "read"},
         "tool_key": "toolName", "input_key": "toolArgs", "response_key": "toolResult",
         "path_keys": ("path", "file_path", "filePath", "file", "filename"), "command_key": "command",
-        "subagent_keys": ("agentId",), "who_keys": ("agentType", "agentId"), "session_key": "sessionId",
-        "cwd_key": "cwd", "format": "copilot", "native_ask": True, "attribution": True,
+        "subagent_keys": ("agentId",), "who_keys": ("agentType", "agentId"), "role_key": "agentType",
+        "session_key": "sessionId", "cwd_key": "cwd", "format": "copilot", "native_ask": True,
+        "ask_unknown_path": True, "attribution": True,
     },
     # Google Antigravity: the App, the IDE and the agy CLI (antigravity.google/docs/hooks). camelCase payload; the
     # tool is in toolCall.name and its arguments in toolCall.args ("call_key"), with argument names that start with a
@@ -12896,6 +13752,9 @@ class HookCall(object):
                 # of its tools an edit)
                 inner = self.mcp_tool if self.mcp_server else ""
                 self.kind = _guess_tool_kind(inner or self.tool, self.input, spec)
+                if self.mcp_server and not self.editor_tool and self.kind == "edit" and \
+                        not _mcp_looks_local_fs(inner or self.tool):
+                    self.kind = "mcp"
                 if self.kind == "other" and self.mcp_server:
                     self.kind = "mcp"
         self.command = ""
@@ -12928,10 +13787,11 @@ class HookCall(object):
                 str(self.input.get("Action") or "").lower() == "send_input" and self.input["Input"].strip():
             self.kind, self.command = "shell", self.input["Input"]
         self.paths = []
-        for key in spec["path_keys"]:
-            value = self.input.get(key)
-            if isinstance(value, str) and value.strip():
-                self.paths.append(value.strip())
+        if not self.mcp_server or self.editor_tool or self.kind == "edit":
+            for key in spec["path_keys"]:
+                value = self.input.get(key)
+                if isinstance(value, str) and value.strip():
+                    self.paths.append(value.strip())
         # 6.9: a patch (Copilot's apply_patch, and any tool that hands over one): the files it adds, changes, deletes
         # or moves, from its own "*** Update File: <path>" lines.
         # 7.1: per file, what the call does to it when that is not a plain write: "rm" (it deletes the file) or
@@ -12950,29 +13810,39 @@ class HookCall(object):
                     self.paths.append(path)
                 if verb:
                     self.path_verbs[path] = verb
-        # 6.9: a file tool of another MCP server (Serena, JetBrains, a filesystem server) names its file in its own
-        # words: relative_path, pathInProject, destination. Every short text argument whose name says file, path,
-        # source, target or destination is judged. 7.1: also from/to, src/dst and uri, and for EVERY tool of such a
-        # server whose own name does not read as a read (insert_after_symbol, reformat_file, update_file: a tool
-        # counts as "may change files" unless its name clearly only reads); file:// in front is taken off.
+        # 6.9 / 7.1 / 10.55 (M13): a file/code-edit tool of another MCP server (Serena, JetBrains, a filesystem server)
+        # names its file in its own words (relative_path, pathInProject, destination, from/to, src/dst, uri).
+        # Do NOT flip generic `path`/`target`/`source`/`to`/`from`/`uri` on non-editor, non-filesystem MCP servers
+        # (e.g. GitHub PRs, Slack, Jira, Browser, URLs) into local "edit" calls unless the tool name looks like a local
+        # filesystem/code writer or the value is a file:// URI.
         own = self.mcp_tool or self.tool
         may_change = bool(self.mcp_server) and not self.editor_tool and (
             self.kind == "edit" or (self.kind == "mcp" and not readonly_mcp_reads(own, self.mcp_server)))
         if may_change:
+            is_fs_tool = (self.kind == "edit") or _mcp_looks_local_fs(own)
             moving = bool(re.search(r"move|rename", own, re.I))
             copying = bool(re.search(r"copy|duplicate", own, re.I)) and not moving
             found, dest = [], ""
             for key, value in sorted(self.input.items()):
+                kstr = str(key)
                 if not (isinstance(value, str) and value.strip() and "\n" not in value and len(value) < 1024 and
-                        re.search(r"file|path|dest|target|source|uri$|^(?:from|to|src|dst)$", str(key), re.I)):
+                        re.search(r"file|path|dest|target|source|uri$|^(?:from|to|src|dst)$", kstr, re.I)):
                     continue
-                value = re.sub(r"^file://(?:localhost)?(?=/)", "", value.strip())
-                is_dest = bool(re.search(r"dest|target|^to$|^dst$|new", str(key), re.I))
-                if copying and not is_dest and re.search(r"source|^src|^from", str(key), re.I):
+                val_s = value.strip()
+                # Skip non-file URLs (https://, http://, ws://, mailto:, etc.)
+                if re.match(r"^[a-z][a-z0-9+.-]{1,15}:(?://|[^/\\])", val_s, re.I) and \
+                        not re.match(r"^file://", val_s, re.I) and not re.match(r"^[A-Za-z]:[/\\]", val_s):
+                    continue
+                is_file_uri = bool(re.match(r"^file://", val_s, re.I))
+                if not is_fs_tool and not is_file_uri:
+                    continue
+                val_s = re.sub(r"^file://(?:localhost)?(?=/)", "", val_s, flags=re.I)
+                is_dest = bool(re.search(r"dest|target|^to$|^dst$|new", kstr, re.I))
+                if copying and not is_dest and re.search(r"source|^src|^from", kstr, re.I):
                     continue        # a copy only reads its source
-                found.append((value, is_dest))
+                found.append((val_s, is_dest))
                 if is_dest and not dest:
-                    dest = value
+                    dest = val_s
             for value, is_dest in found:
                 if value not in self.paths:
                     self.paths.append(value)
@@ -13029,7 +13899,7 @@ class HookCall(object):
         self.knows_subagent = bool(spec["subagent_keys"])
         self.conversation_id = str(self.payload.get("conversationId") or "").strip()
         self.root_conversation_id = str(self.payload.get("rootConversationId") or "").strip()
-        self.agent_id = str(self.payload.get("agent_id") or "").strip()
+        self.agent_id = str(self.payload.get("agent_id") or self.payload.get("agentId") or "").strip()
         self.child_id = ""
         if agent == "antigravity" and self.root_conversation_id:
             # 10.46: Antigravity App 2.38+ / CLI 1.5.22+ send both conversationId and rootConversationId on every
@@ -13042,11 +13912,15 @@ class HookCall(object):
         self.actor_label = ""
         self.actor_ephemeral = False
         self.subagent_readonly = False
-        self.subagent_defined_write = False
         self.who = ""
         for key in spec["who_keys"]:
             if isinstance(self.payload.get(key), str) and self.payload[key]:
-                self.who = self.payload[key]
+                val_w = self.payload[key].strip()
+                # 10.55 (M31): `claude --agent <custom>` sets agent_type on the main session without agent_id.
+                # Only treat a non-uak-* agent_type as a subagent actor when subagent_keys confirm it is a subagent.
+                if spec["subagent_keys"] and not self.subagent and key == spec.get("role_key") and not self.role:
+                    continue
+                self.who = val_w
                 break
         if event.startswith("subagent"):        # hosts name the subagent in different fields
             self.who = ""                       # never the run id: the host's unnamed helpers stay unnamed
@@ -13061,7 +13935,7 @@ class HookCall(object):
         raw_s = str(raw_session or "").strip()
         if "/" in raw_s:
             raw_s = raw_s.rsplit("/", 1)[-1] or raw_s
-        self.session = raw_s[:16]
+        self.session = re.sub(r"[\r\n\t]", "", raw_s)[:128]
         cwd = self.payload.get(spec["cwd_key"])
         if not cwd and spec.get("cwd_list_key"):        # Antigravity before agy 1.5.4: only workspacePaths
             cwd = self.payload.get(spec["cwd_list_key"])
@@ -13076,17 +13950,45 @@ class HookCall(object):
         if isinstance(own, str) and own.strip():
             self.cwd = own.strip() if os.path.isabs(own.strip()) or not self.cwd else \
                 os.path.join(self.cwd, own.strip())
+        # 10.55 (M17): on hosts without native "ask" (Codex, Gemini, Goose, Cursor), parse & strip POSIX,
+        # PowerShell ($env:UAK_HUMAN_OK=1; ...), and cmd.exe (set UAK_HUMAN_OK=1 && ...) prefixes BEFORE patch and
+        # segment checks so Windows overrides work cleanly and never bypass "deny" or read-only checks.
+        self.human_ok = False
+        self.human_ok_ps = False
+        if self.kind == "shell" and isinstance(self.command, str) and not self.native_ask:
+            ok_pfx, stripped_cmd, is_ps_pfx = _strip_human_ok_prefix(self.command)
+            if ok_pfx:
+                self.human_ok = True
+                self.human_ok_ps = is_ps_pfx
+                self.command = stripped_cmd
         # 10.1: a shell line that applies a patch (apply_patch, `git apply`, `git am`, `patch`): the patch may be in
         # the line (a here-document) or in a file the line names (`git apply fix.patch`, `patch -p1 < fix.patch`),
         # which is opened and read; its files are judged as an edit's. [] : the patch cannot be read
-        if self.kind == "shell" and isinstance(self.command, str) and shell_runs_patch(self.command):
-            self.shell_patch_paths = []
-            for path, verb in shell_patch_targets(self.command, self.cwd):
-                if path not in self.shell_patch_paths:
-                    self.shell_patch_paths.append(path)
-                if verb:
-                    self.shell_patch_verbs[path] = verb
+        if self.kind == "shell" and isinstance(self.command, str):
+            is_ps = _is_powershell_call(self)
+            if shell_runs_patch(self.command, powershell=is_ps):
+                self.shell_patch_paths = []
+                for path, verb in shell_patch_targets(self.command, self.cwd, powershell=is_ps):
+                    if path not in self.shell_patch_paths:
+                        self.shell_patch_paths.append(path)
+                    if verb:
+                        self.shell_patch_verbs[path] = verb
         self.format = spec["format"]
+
+
+_HUMAN_OK_POSIX_RX = _rx(r"^\s*UAK_HUMAN_OK=1(?:\s+|;\s*|&&\s*)")
+_HUMAN_OK_PS_RX = _rx(r"^\s*\$[Ee][Nn][Vv]:UAK_HUMAN_OK\s*=\s*(?:1|\"1\"|'1')\s*(?:;|&&)\s*")
+_HUMAN_OK_CMD_RX = _rx(r"^\s*[Ss][Ee][Tt]\s+(?:UAK_HUMAN_OK=1|\"UAK_HUMAN_OK=1\")\s*(?:&&|&)\s*")
+
+
+def _strip_human_ok_prefix(command):
+    """Return (matched, stripped_command, is_powershell_prefix) for POSIX, PowerShell, or cmd.exe HUMAN_OK prefix."""
+    text = str(command or "")
+    for rx, is_ps in ((_HUMAN_OK_POSIX_RX, False), (_HUMAN_OK_PS_RX, True), (_HUMAN_OK_CMD_RX, False)):
+        m = rx.match(text)
+        if m and text[m.end():].strip():
+            return True, text[m.end():], is_ps
+    return False, text, False
 
 
 # 9.9 (review): the hosts read these lines with spaces in front too, so the hook does
@@ -13098,8 +14000,9 @@ _SHELL_PATCH_RX = _rx(r"(?:^|[;|&(`\n]|&&|\|\||\b(?:sudo|env|command|time|xargs|
                       r"(?P<prog>apply_patch(?:\.exe)?|patch(?:\.exe)?|"
                       r"git(?:\.exe)?(?:\s+-[cC]\s+\S+|\s+--[\w-]+(?:=\S+)?)*\s+(?P<git>apply|am))"
                       r"(?=$|[\s<;|&)])(?P<rest>[^;|&\n]*)")
-_PATCH_ONLY_LOOKS_RX = _rx(r"(?:^|\s)(?:--check|--stat|--numstat|--summary|--dry-run|--show-current-patch|--help|"
-                           r"--version|-v\b|--abort|--skip|--quit)(?:\s|=|$)")
+_PATCH_ONLY_LOOKS_OPTS = frozenset((
+    "--check", "--stat", "--numstat", "--summary", "--dry-run", "--show-current-patch",
+    "--help", "--version", "--abort", "--skip", "--quit"))
 _DIFF_FILE_RX = _rx(r"^(?:(?P<old>---)|(?P<new>\+\+\+)) (?P<path>[^\t\r\n]+)", re.M)
 _DIFF_GIT_RX = _rx(r"^diff --git (?:\"?a/(?P<a>.+?)\"?) (?:\"?b/(?P<b>.+?)\"?)[ \t]*$", re.M)
 _DIFF_MOVE_RX = _rx(r"^(?P<what>rename from|rename to|copy to|Index:) (?P<path>[^\r\n]+?)[ \t]*$", re.M)
@@ -13194,62 +14097,150 @@ def patch_targets(text, strip=None):
     return out
 
 
-def shell_runs_patch(command):
+def _patch_cmd_info(words):
+    """If parsed command `words` (program first) applies a patch (`apply_patch`, `patch`, `git apply`, `git am`)
+    and does not only inspect/dry-run it, return (kind, git_dir_opt, rest_words); else None."""
+    if not words:
+        return None
+    verb = _plain_verb(words[0])
+    if verb in ("apply_patch", "patch"):
+        rest = words[1:]
+        if any(w.split("=", 1)[0] in _PATCH_ONLY_LOOKS_OPTS or w == "-v" for w in rest):
+            return None
+        return verb, "", rest
+    if verb == "git":
+        git_dir = ""
+        j = 1
+        while j < len(words) and words[j].startswith("-"):
+            if words[j] == "-C" and j + 1 < len(words):
+                step = words[j + 1]
+                git_dir = step if os.path.isabs(step) else os.path.join(git_dir, step)
+                j += 2
+                continue
+            j += 2 if words[j] in _GIT_VALUE_OPTS else 1
+        if j < len(words) and words[j].lower() in ("apply", "am"):
+            rest = words[j + 1:]
+            if any(w.split("=", 1)[0] in _PATCH_ONLY_LOOKS_OPTS for w in rest):
+                return None
+            return "git-" + words[j].lower(), git_dir, rest
+    return None
+
+
+def shell_runs_patch(command, powershell=False):
     """True when a shell line applies a patch (apply_patch, patch, git apply, git am) and does not only look at
-    one (--check, --stat, --dry-run ...)."""
-    for m in _SHELL_PATCH_RX.finditer(str(command or "")):
-        if not _PATCH_ONLY_LOOKS_RX.search(m.group("rest") or ""):
-            return True
+    one (--check, --stat, --dry-run ...). Parsed via shell segments/words so multiline quoted commit messages and
+    heredoc bodies whose lines happen to start with `patch` do not trigger false positives."""
+    cmd = str(command or "")
+    for text in [cmd] + nested_commands(cmd, powershell=powershell):
+        for words in line_commands(text, powershell):
+            if _patch_cmd_info(words):
+                return True
     return False
 
 
-def shell_patch_targets(command, cwd=None):
+def shell_patch_targets(command, cwd=None, powershell=False):
     """[(path, verb)] of the files the patch of a shell line changes: from the patch in the line itself (a
     here-document, a quoted text) and from every patch FILE the line names (`git apply fix.patch`, `patch -p1 <
     fix.patch`, `cat fix.patch | apply_patch`), which is opened and read. [] when no patch can be read: it comes
-    from another program (`curl ... | git apply`), or its file is not there, too large or no patch."""
+    from another program (`curl ... | git apply`), or its file is not there, too large or no patch. Resolves `cd`,
+    `git -C`, `patch -d`, and `--directory=` BEFORE opening patch files on disk."""
     command = str(command or "")
+    texts = [command] + nested_commands(command, powershell=powershell)
+    cd_prefix = ""
+    dir_prefix = ""
+    git_c_prefix = ""
     strip = None
-    m = re.search(r"(?:^|\s)-p\s*(\d)\b|--strip[= ](\d)\b", command)
-    if m and re.search(r"(?:^|[\s;|&(])patch(?:\.exe)?\s", command):
-        strip = int(m.group(1) or m.group(2))       # `patch -pN`: N folders go off each name (git's -p1 is a/ b/)
-    found = list(patch_targets(command))
-    try:
-        words = shlex.split(command, posix=False)
-    except ValueError:
-        words = command.split()
-    base = cwd if cwd and os.path.isdir(cwd) else os.getcwd()
-    for word in words:
-        word = word.strip("\"'").lstrip("<").strip("\"'")
-        if not word or word.startswith("-") or len(word) > 1024 or "\n" in word:
-            continue
-        full = word if os.path.isabs(word) else os.path.join(base, word)
-        try:
-            if not os.path.isfile(full) or os.path.getsize(full) > PATCH_FILE_MAX:
+    patch_kind = ""
+    # First pass: locate the patch command segment, any prior `cd`, and `-p`/`-d`/`--directory`/`-C` options
+    for text in texts:
+        cur_cd = ""
+        found_in_text = False
+        for _sep, seg in shell_segments(text, powershell):
+            words, _targets, _quoted = _shell_words(seg, powershell)
+            rest = _command_words(words)
+            if not rest:
                 continue
-            with open(full, "rb") as f:
-                text = f.read(PATCH_FILE_MAX).decode("utf-8", "replace")
-        except (OSError, IOError, ValueError):
-            continue
-        if looks_like_patch(text):
-            found += patch_targets(text, strip)
-    # 10.3: where the patch is applied. `cd AgentKit/custom && patch -p1 <<...` and `patch -d DIR`, `git apply
-    # --directory=DIR`, `git -C DIR apply` put the patch's names below another folder; 10.2 read them from the
-    # call's own folder, so such a patch changed files the hook judged under other names
-    m = _SHELL_PATCH_RX.search(command)
-    prefix = ""
-    if m:
-        for cd in re.finditer(r"(?:^|[;&|(\n])\s*(?:cd|chdir|pushd|Set-Location|sl)\s+(\"[^\"\n]+\"|'[^'\n]+'|[^\s;&|]+)",
-                              command[:m.start()], re.I):
-            step = cd.group(1).strip("\"'")
-            prefix = step if os.path.isabs(step) else os.path.join(prefix, step)
-        rest = command[m.start():].split("\n", 1)[0]
-        d = re.search(r"(?:\s-d\s*|\s--directory[= ]|\s-C\s+)(\"[^\"\n]+\"|'[^'\n]+'|[^\s;&|<]+)", " " + rest)
-        if d:
-            step = d.group(1).strip("\"'")
+            verb = _plain_verb(rest[0])
+            if verb in ("cd", "chdir", "pushd", "set-location", "sl", "push-location"):
+                ops = [t for t in rest[1:] if not t.startswith("-")]
+                if ops:
+                    step = ops[0]
+                    cur_cd = step if os.path.isabs(step) else os.path.join(cur_cd, step)
+                continue
+            info = _patch_cmd_info(rest)
+            if info:
+                patch_kind, git_c_prefix, p_rest = info
+                cd_prefix = cur_cd
+                j = 0
+                while j < len(p_rest):
+                    tok = p_rest[j]
+                    if patch_kind == "patch":
+                        if tok in ("-p", "--strip") and j + 1 < len(p_rest) and p_rest[j + 1].isdigit():
+                            strip = int(p_rest[j + 1])
+                            j += 2
+                            continue
+                        m_p = re.match(r"^(?:-p|--strip=)(\d+)$", tok)
+                        if m_p:
+                            strip = int(m_p.group(1))
+                    if tok in ("-d", "--directory") and j + 1 < len(p_rest):
+                        step = p_rest[j + 1]
+                        dir_prefix = step if os.path.isabs(step) else os.path.join(dir_prefix, step)
+                        j += 2
+                        continue
+                    if tok.startswith("--directory="):
+                        step = tok.split("=", 1)[1]
+                        dir_prefix = step if os.path.isabs(step) else os.path.join(dir_prefix, step)
+                    elif patch_kind == "patch" and tok.startswith("-d") and len(tok) > 2:
+                        step = tok[2:]
+                        dir_prefix = step if os.path.isabs(step) else os.path.join(dir_prefix, step)
+                    j += 1
+                found_in_text = True
+                break
+        if found_in_text:
+            break
+    # Combine target directory prefix: cd_prefix -> git_c_prefix -> dir_prefix
+    prefix = cd_prefix
+    for step in (git_c_prefix, dir_prefix):
+        if step:
             prefix = step if os.path.isabs(step) else os.path.join(prefix, step)
     if prefix and re.search(r"[$`%*?]", prefix):
         return []                   # a folder the hook cannot name: the patch counts as one it cannot read
+    found = list(patch_targets(command, strip))
+    base = cwd if cwd and os.path.isdir(cwd) else os.getcwd()
+    # Search patch files in cd_base first, then git -C/prefix base, then original cwd
+    search_bases = []
+    for pfx in (cd_prefix, os.path.join(cd_prefix, git_c_prefix) if git_c_prefix and not os.path.isabs(git_c_prefix) else git_c_prefix, prefix, ""):
+        cand_base = base if not pfx else (pfx if os.path.isabs(pfx) else os.path.join(base, pfx))
+        if cand_base not in search_bases and os.path.isdir(cand_base):
+            search_bases.append(cand_base)
+    if not search_bases:
+        search_bases = [base]
+    seen_files = set()
+    for text in texts:
+        try:
+            words = shlex.split(text, posix=False)
+        except ValueError:
+            words = text.split()
+        for word in words:
+            word = word.strip("\"'").lstrip("<").strip("\"'")
+            if not word or word.startswith("-") or len(word) > 1024 or "\n" in word:
+                continue
+            for sb in search_bases:
+                full = word if os.path.isabs(word) else os.path.join(sb, word)
+                norm = os.path.normcase(os.path.normpath(full))
+                if norm in seen_files:
+                    break
+                try:
+                    if not os.path.isfile(full) or os.path.getsize(full) > PATCH_FILE_MAX:
+                        continue
+                    seen_files.add(norm)
+                    with open(full, "rb") as f:
+                        body = f.read(PATCH_FILE_MAX).decode("utf-8", "replace")
+                except (OSError, IOError, ValueError):
+                    continue
+                if looks_like_patch(body):
+                    found += patch_targets(body, strip)
+                break
     out, seen = [], set()
     for path, verb in found:
         if prefix and not os.path.isabs(path):
@@ -13297,6 +14288,33 @@ def _guess_tool_kind(tool, tool_input, spec):
     if spec["command_key"] in tool_input and not any(k in tool_input for k in spec["path_keys"]):
         return "shell"
     return "other"
+
+
+def _mcp_looks_write(tool):
+    """True when an MCP tool's own name looks like a create/edit/write/delete/move mutator (local or remote)."""
+    name = (tool or "").lower()
+    if re.search(r"edit|write|create|patch|replace|notebook", name):
+        return True
+    base = re.split(r"__|/|\.", name)[-1]
+    return bool(re.search(r"move|rename|copy|delete|remove|unlink|trash", name) and
+                not re.match(r"(?:list|get|read|view|search|find|show|describe|count|query|stat)", base))
+
+
+def _mcp_looks_local_fs(tool):
+    """True when a non-editor MCP tool's name looks like a local filesystem or code writer (not a remote SaaS
+    entity mutator like create_issue, update_pr, move_ticket, delete_comment)."""
+    own = tool or ""
+    fs_verb = bool(re.search(
+        r"(?:write|edit|patch|diff|insert|replace|delete|remove|unlink|trash|move|rename|copy|duplicate|"
+        r"reformat|format|create_text|create_file|create_dir|update_file|save|touch|mkdir|chmod|chown|symlink|apply_patch)",
+        own, re.I))
+    fs_noun = bool(re.search(r"(?:file|dir|folder|path|buffer|code|symbol|line|content|text|document)", own, re.I))
+    remote_entity = bool(re.search(
+        r"(?:pull_request|merge_request|\bpr\b|issue|comment|message|channel|email|mail|thread|ticket|card|"
+        r"board|page|event|meeting|calendar|user|member|team|repo|branch|release|workflow|deployment|tab|"
+        r"cookie|url|bookmark|note|task|reminder|alert|webhook|navigate|click|tweet)",
+        own, re.I))
+    return fs_verb and not (remote_entity and not fs_noun)
 
 
 # ---- read-only roles (code-reviewer, kit-doctor and any role setup made read-only) -----------------------------------
@@ -13483,34 +14501,42 @@ def text_values(value, depth=0):
 
 
 def uak_editor_code(words):
-    """("py", CODE) or ("console", COMMAND) when one command (its words, the program first) hands uak editor Python
-    or a console command on the command line: `uak [options] py ... -c CODE`, `uak [options] console COMMAND`, also
-    as `sh AgentKit/tools/uak ...`, `python3 -X utf8 AgentKit/tools/uak.py ...`, `AgentKit/tools/uak.py ...` or behind
-    a wrapper program (`timeout 60 AgentKit/tools/uak ...`); ("proxy", "") for `uak mcp-proxy`, which passes on
-    whatever MCP calls it is fed; else None. `uak py FILE` is not read (the shell check is a seatbelt, see the note
-    on read-only roles)."""
+    """("py", CODE), ("console", COMMAND), ("proxy", ""), or ("save", DESC) when one command (its words, the program
+    first) hands uak editor Python, a console command, mcp-proxy, or an editor save/keep command (`uak save`,
+    `uak editor close|restart --save`, `uak graph-selftest --keep`) on the command line, also behind interpreters or
+    wrappers; else None."""
     if not words:
         return None
     # the launcher may be the program itself or stand behind others: an interpreter (python3 -X utf8 .../uak.py), a
     # wrapper (timeout 60, nice -n 10, stdbuf -oL, sudo -u me, xvfb-run ...). A command whose words are text or a
     # search pattern (grep, echo, git commit -m ...) is no call of it.
     first = _program_name(words[0])
-    at = 0 if first in _UAK_PROGRAMS else -1
+    at = 0 if first in _UAK_ALL_PROGRAMS else -1
     if at < 0 and first not in _MENTION_COMMANDS and first not in _TEXT_COMMANDS:
         at = next((j for j, x in enumerate(words) if j and not x.startswith("-") and
-                   _program_name(x) in _UAK_PROGRAMS), -1)
+                   _program_name(x) in _UAK_ALL_PROGRAMS), -1)
     if at < 0:
         return None
     args = list(words[at + 1:])
+    lead_opts = []
     while args and args[0].startswith("-"):         # uak's own options before the command (--json, --dry-run)
-        args = args[1:]
+        lead_opts.append(args.pop(0).lower())
     if not args:
         return None
     sub, rest = args[0].lower(), args[1:]
+    rest_low = [x.lower() for x in rest]
+    has_dry = "--dry-run" in lead_opts or "--dry-run" in rest_low
     if sub == "console":
         return "console", " ".join(rest)
     if sub == "mcp-proxy":
         return "proxy", ""
+    if not has_dry:
+        if sub == "save":
+            return "save", "uak save"
+        if sub == "editor" and rest_low[:1] in (["close"], ["restart"]) and "--save" in rest_low:
+            return "save", "uak editor %s --save" % rest_low[0]
+        if sub == "graph-selftest" and "--keep" in rest_low:
+            return "save", "uak graph-selftest --keep"
     if sub == "py":
         for j, x in enumerate(rest):
             if x == "-c" and j + 1 < len(rest):
@@ -13518,6 +14544,45 @@ def uak_editor_code(words):
             if x.startswith("-c") and len(x) > 2 and not x.startswith("--"):
                 return "py", x[2:]
     return None
+
+
+def uak_guarded_commands(words):
+    """Frozenset of guarded `uak` action tags invoked by tokenized command `words`:
+    'rules-accept', 'restore-task', 'backup-keep', 'clear-log', 'clear-history', 'handoff-clear'.
+    Non-executing mention/text commands (`echo`, `rg`, `git commit -m`) return an empty frozenset."""
+    if not words:
+        return frozenset()
+    first = _program_name(words[0])
+    at = 0 if first in _UAK_ALL_PROGRAMS else -1
+    if at < 0 and first not in _MENTION_COMMANDS and first not in _TEXT_COMMANDS:
+        at = next((j for j, x in enumerate(words) if j and not x.startswith("-") and
+                   _program_name(x) in _UAK_ALL_PROGRAMS), -1)
+    if at < 0:
+        return frozenset()
+    args = list(words[at + 1:])
+    lead = []
+    while args and args[0].startswith("-"):
+        lead.append(args.pop(0).lower())
+    if not args:
+        return frozenset()
+    sub = args[0].lower()
+    sub_args = [a.lower() for a in args[1:]]
+    flags = set(lead) | set(a.split("=", 1)[0] for a in sub_args if a.startswith("-"))
+    tags = set()
+    if sub == "rules" and ("--accept" in flags or "--seal" in flags):
+        tags.add("rules-accept")
+    if sub == "backup":
+        if "--restore" in flags and "--task" in flags and "--dry-run" not in flags:
+            tags.add("restore-task")
+        if "--keep" in flags:
+            tags.add("backup-keep")
+    if sub == "touched" and "--clear" in flags:
+        tags.add("clear-log")
+    if sub == "overlay" and ("--clear-history" in flags or "--delete-task" in flags):
+        tags.add("clear-history")
+    if sub == "handoff" and ("--done" in flags or "--clear-open" in flags):
+        tags.add("handoff-clear")
+    return frozenset(tags)
 
 
 # The same call read from the raw text of one command, as the first build of 6.0 read it: the launcher's name, then
@@ -13698,6 +14763,7 @@ _UAK_READ = frozenset(("doctor", "info", "status", "logs", "impact", "build", "t
                        "--version", "--help", "-h", "now"))
 _UAK_NAMES = ("uak", "uak.cmd", "uak.py")
 _UAK_PROGRAMS = ("uak", "uak.py")           # the same as _program_name gives them (it drops .cmd, not .py)
+_UAK_ALL_PROGRAMS = frozenset(("uak", "uak.py", "uak_main", "uak_main.py", "uak_start", "uak_start.py", "agentkit"))
 # commands whose words are text to show or to search for, never a program to run (find, sed and xargs are not among
 # them: find -exec and xargs run their words)
 _MENTION_COMMANDS = frozenset(("echo", "printf", "grep", "egrep", "fgrep", "rg", "findstr", "select-string", "sls",
@@ -14032,121 +15098,312 @@ _PS_RUNS_TEXT_RX = _rx(r"\.(?:InvokeCommand|InvokeScript|Invoke(?:ReturnAsIs|Wit
                               r"AddScript|AddCommand|NewScriptBlock)\b", re.I)
 
 
-# ---- 7.1: Python run by a read-only role -----------------------------------------------------------------------------
-# The owner's request: read-only roles (the code reviewer, the Kit Doctor) use Python to read and check work, and the
-# hook asked about every such call. Python that only reads is let through now; it is asked about when its code may
-# change a file, run another program or reach the network, or when the hook cannot read it. Like the rest of the
-# read-only check this reads the text: a seatbelt, not a lock (code that hides what it does is not caught).
-_PY_OS_CHANGES = frozenset((
-    "remove", "unlink", "rmdir", "removedirs", "rename", "renames", "replace", "mkdir", "makedirs", "chmod", "chown",
-    "lchown", "truncate", "symlink", "link", "utime", "system", "popen", "startfile", "kill", "killpg", "open",
-    "write", "mkfifo", "mknod", "putenv", "unsetenv", "fork", "forkpty", "abort", "chroot", "setuid", "setgid"))
+# ---- 7.1 / 10.55: Python run by a read-only role (strict fail-closed allowlist) --------------------------------------
+# Python that only reads passes the hook neutrally (no forced auto-approval); anything outside the strict read-only
+# allowlist, any env/module hijack (PYTHONPATH, planted ./<mod>.py), or any code the hook cannot trace is asked about.
+_PY_ALLOWED_IMPORTS = frozenset((
+    "ast", "base64", "bisect", "calendar", "cmath", "codecs", "collections", "collections.abc", "configparser", "copy",
+    "csv", "dataclasses", "datetime", "decimal", "difflib", "enum", "errno", "fnmatch", "fractions", "functools",
+    "glob", "gzip", "hashlib", "heapq", "hmac", "html", "html.parser", "inspect", "io", "ipaddress", "itertools",
+    "json", "keyword", "linecache", "math", "ntpath", "numbers", "operator", "os", "os.path", "pathlib", "platform",
+    "posixpath", "pprint", "re", "reprlib", "shlex", "shutil", "stat", "statistics", "string", "struct", "subprocess",
+    "sys", "sysconfig", "textwrap", "time", "tokenize", "types", "typing", "unicodedata", "urllib.parse", "uuid",
+    "warnings", "xml.etree.ElementTree", "zlib"))
+_PY_OS_READS = frozenset((
+    "listdir", "walk", "scandir", "stat", "lstat", "getcwd", "fspath", "fsdecode", "fsencode", "access", "readlink",
+    "cpu_count", "getpid", "sep", "altsep", "extsep", "pathsep", "linesep", "curdir", "pardir", "name", "path"))
 _PY_SHUTIL_READS = frozenset(("which", "disk_usage", "get_terminal_size", "get_archive_formats",
                               "get_unpack_formats"))
-_PY_RISKY_MODULES = {
-    "socket": "the network", "urllib.request": "the network", "http": "the network", "requests": "the network",
-    "httpx": "the network", "aiohttp": "the network", "ftplib": "the network", "smtplib": "the network",
-    "telnetlib": "the network", "paramiko": "the network", "xmlrpc": "the network", "websocket": "the network",
-    "ctypes": "the system directly", "winreg": "the Windows registry", "_winapi": "the system directly",
-    "sqlite3": "a database file", "shelve": "a database file", "dbm": "a database file",
-    "webbrowser": "another program", "pty": "another program", "runpy": "other code", "importlib": "other code",
-    "pip": "the Python installation", "venv": "the Python installation", "ensurepip": "the Python installation",
-    "multiprocessing": "other processes", "unreal": "the Unreal editor"}
-_PY_METHOD_CHANGES = frozenset((
-    "write_text", "write_bytes", "unlink", "rmdir", "mkdir", "touch", "rename", "symlink_to", "hardlink_to",
-    "link_to", "chmod", "lchmod", "rmtree", "truncate", "extractall", "copyfile", "copytree", "move"))
-_PY_SAVERS = frozenset(("to_csv", "to_excel", "to_json", "to_parquet", "to_pickle", "savefig", "save", "savetxt",
-                        "tofile", "dump_to_file"))
+_PY_IO_READS = frozenset(("open", "StringIO", "BytesIO", "TextIOWrapper", "BufferedReader", "DEFAULT_BUFFER_SIZE"))
+_PY_CODECS_READS = frozenset(("open", "decode", "encode", "lookup", "BOM_UTF8", "BOM_UTF16", "BOM_UTF16_LE",
+                              "BOM_UTF16_BE"))
+_PY_GZIP_READS = frozenset(("open", "decompress"))
+_PY_SYS_READS = frozenset(("argv", "version", "version_info", "platform", "executable", "maxsize", "byteorder",
+                           "stdin", "stdout", "stderr", "exit", "getsizeof", "implementation", "prefix", "base_prefix"))
+_PY_SUBPROCESS_RUNS = frozenset(("run", "check_output", "call", "check_call", "Popen"))
+_PY_FORBIDDEN_NAMES = frozenset((
+    "eval", "exec", "compile", "__import__", "getattr", "setattr", "delattr", "vars", "globals", "locals", "builtins",
+    "__builtins__", "breakpoint", "input", "memoryview", "__loader__", "__spec__"))
+_PY_SAFE_BUILTINS = frozenset((
+    "print", "len", "range", "enumerate", "zip", "sorted", "reversed", "min", "max", "sum", "any", "all", "abs",
+    "round", "divmod", "pow", "bool", "int", "float", "str", "bytes", "bytearray", "list", "tuple", "dict", "set",
+    "frozenset", "ord", "chr", "hex", "oct", "bin", "repr", "ascii", "format", "hash", "id", "isinstance",
+    "issubclass", "iter", "next", "slice", "map", "filter", "callable", "dir", "object", "super", "staticmethod",
+    "classmethod", "property", "complex", "Exception", "ValueError", "TypeError", "KeyError", "IndexError",
+    "OSError", "IOError", "RuntimeError", "StopIteration", "AttributeError", "FileNotFoundError", "UnicodeError",
+    "UnicodeDecodeError", "ZeroDivisionError", "LookupError", "SyntaxError", "AssertionError"))
+_PY_SENSITIVE_FUNCS = frozenset((
+    "open", "io.open", "codecs.open", "gzip.open", "subprocess.run", "subprocess.Popen", "subprocess.call",
+    "subprocess.check_call", "subprocess.check_output", "os.system", "os.popen"))
+_PY_SAFE_METHODS = frozenset((
+    # Path / file readers
+    "read", "readline", "readlines", "close", "seek", "tell", "readable", "seekable", "getvalue",
+    "read_text", "read_bytes", "exists", "is_file", "is_dir", "is_symlink", "is_absolute", "glob", "rglob", "iterdir",
+    "stat", "lstat", "resolve", "relative_to", "with_name", "with_suffix", "with_stem", "joinpath", "match",
+    "as_posix", "as_uri", "samefile", "expanduser", "home", "cwd", "open",
+    # str / bytes
+    "strip", "lstrip", "rstrip", "split", "rsplit", "splitlines", "partition", "rpartition", "join", "replace",
+    "lower", "upper", "title", "capitalize", "casefold", "swapcase", "startswith", "endswith", "find", "rfind",
+    "index", "rindex", "count", "encode", "decode", "format", "format_map", "zfill", "center", "ljust", "rjust",
+    "expandtabs", "isalnum", "isalpha", "isascii", "isdecimal", "isdigit", "isidentifier", "islower", "isnumeric",
+    "isprintable", "isspace", "istitle", "isupper", "removeprefix", "removesuffix", "maketrans", "translate",
+    # containers / collections
+    "append", "extend", "insert", "pop", "clear", "copy", "sort", "reverse", "get", "keys", "values", "items",
+    "setdefault", "update", "popitem", "add", "discard", "union", "intersection", "difference",
+    "symmetric_difference", "issubset", "issuperset", "isdisjoint", "most_common", "elements", "subtract",
+    "appendleft", "popleft", "extendleft", "rotate", "bit_length", "to_bytes", "from_bytes", "hex", "fromhex",
+    # re / match
+    "search", "fullmatch", "findall", "finditer", "sub", "subn", "compile", "escape", "group", "groups", "groupdict",
+    "start", "end", "span", "expand",
+    # json / csv / configparser / xml / hashlib / datetime / difflib / ast / etc.
+    "loads", "load", "dumps", "reader", "DictReader", "read_string", "sections", "options", "has_section",
+    "has_option", "fromstring", "parse", "getroot", "iter", "findtext", "hexdigest", "digest", "now", "utcnow",
+    "fromtimestamp", "strftime", "strptime", "isoformat", "fromisoformat", "total_seconds", "date", "time",
+    "unified_diff", "ndiff", "context_diff", "get_close_matches", "ratio", "walk", "dump", "literal_eval", "unparse",
+    "generate_tokens", "quote", "b64decode", "b64encode", "decompress", "compress", "unpack", "calcsize", "fnmatch",
+    "fnmatchcase", "filter", "iglob", "chain", "groupby", "islice", "product", "combinations", "permutations",
+    "accumulate", "reduce", "partial", "lru_cache", "dedent", "indent", "fill", "wrap", "shorten", "pformat",
+    "urlparse", "urlsplit", "parse_qs", "parse_qsl", "unquote", "unquote_plus", "sqrt", "ceil", "floor", "log",
+    "log2", "log10", "mean", "median", "stdev", "fabs", "isnan", "isinf", "isfinite", "gcd", "isclose",
+    "sha256", "sha1", "md5", "blake2b", "new", "abspath", "realpath", "normpath", "normcase", "relpath", "dirname",
+    "basename", "splitext", "splitdrive", "commonpath", "commonprefix", "isfile", "isdir", "islink", "isabs",
+    "lexists", "getsize", "getmtime", "getctime", "getatime", "expandvars", "sameopenfile", "is_mount",
+    "S_ISREG", "S_ISDIR", "S_ISLNK", "S_IMODE", "filemode", "getsource", "signature", "getmembers", "isfunction",
+    "isclass", "ismethod", "defaultdict", "Counter", "OrderedDict", "deque", "namedtuple", "Path", "PurePath",
+    "PurePosixPath", "PureWindowsPath", "ConfigParser", "HTMLParser", "SequenceMatcher", "StringIO", "BytesIO",
+    "Decimal", "Fraction", "timedelta", "timezone", "UUID", "ip_address", "ip_network", "Enum", "IntEnum",
+    "dataclass", "asdict", "astuple", "fields", "escape", "unescape", "perf_counter", "monotonic", "gmtime",
+    "localtime", "mktime", "getline", "getlines", "python_version", "system", "machine", "node", "release"))
 _PY_SAFE_MODULES = frozenset(("json.tool", "ast", "tokenize", "platform", "sysconfig", "site", "pydoc", "calendar",
                               "this"))
 _PY_HEREDOC_RX = _rx(r"<<-?[ \t]*(['\"]?)([A-Za-z_][\w.-]*)\1[^\n]*\n(.*?)\n[ \t]*\2[ \t]*(?=\n|$)", re.S)
+_ENV_INJECT_VARS = frozenset((
+    "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "PYTHONINSPECT", "PYTHONUSERBASE", "PYTHONEXECUTABLE",
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH",
+    "GIT_EXTERNAL_DIFF", "GIT_SSH_COMMAND", "GIT_EDITOR", "GIT_EXEC_PATH", "PAGER", "EDITOR", "VISUAL",
+    "BASH_ENV", "ENV", "CDPATH", "PATH", "IFS", "PERL5OPT", "PERL5LIB", "RUBYOPT", "NODE_OPTIONS"))
 
 
-def python_code_effect(code, judge=None, depth=0):
-    """"" when Python source only reads (files, the screen), else a few plain words on what it may change or why the
-    hook cannot tell. judge: a function that gives (decision, why) for a shell command the code runs with fixed
-    words (subprocess.run(["git", "diff"])), so a command from the read-only list passes."""
+def _python_imported_tops(code):
+    """Top-level module names imported by `code`, or None if unparseable."""
     import ast
     try:
         tree = ast.parse(code)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
-        return "its Python code cannot be read by the hook"
-    names = {}          # the name the code uses -> the dotted name it stands for (import os as o; from os import remove)
+        return None
+    tops = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
-                names[(a.asname or a.name).split(".")[0] if not a.asname else a.asname] = \
-                    a.name if a.asname else a.name.split(".")[0]
-                risky = next((m for m in _PY_RISKY_MODULES if a.name == m or a.name.startswith(m + ".")), "")
-                if risky:
-                    return "its Python code uses %s (`import %s`)" % (_PY_RISKY_MODULES[risky], a.name)
+                top = (a.name or "").split(".")[0]
+                if top and top not in tops:
+                    tops.append(top)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            top = (node.module or "").split(".")[0]
+            if top and top not in tops:
+                tops.append(top)
+    return tops
+
+
+def _python_shadowed_module(code, search_dirs):
+    """First imported top-level module name shadowed by a .py file or package folder in `search_dirs`, else ''."""
+    tops = _python_imported_tops(code)
+    if not tops:
+        return ""
+    for folder in search_dirs:
+        if not folder or not os.path.isdir(folder):
+            continue
+        for top in tops:
+            if os.path.isfile(os.path.join(folder, top + ".py")) or os.path.isdir(os.path.join(folder, top)):
+                return top
+    return ""
+
+
+def python_code_effect(code, judge=None, depth=0):
+    """"" when Python source is proven strictly read-only by an AST allowlist, else plain words explaining why it is
+    not proven read-only. Fail-closed: any unknown import, reflection, aliased file opener, dynamic open mode, star
+    import, dunder access, or unallowlisted call returns a reason."""
+    import ast
+    import shlex as _shlex
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return "its Python code cannot be read by the hook"
+    names = {}          # local binding name -> dotted module/symbol name
+    user_defs = set()
+    user_methods = set()
+    has_pathlib = False
+    imported_modules = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            user_defs.add(node.name)
+            if isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        user_methods.add(item.name)
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                mod = a.name or ""
+                if mod not in _PY_ALLOWED_IMPORTS:
+                    return "its Python code imports `%s`, which is not on the read-only allowlist" % mod
+                imported_modules.add(mod)
+                if mod == "pathlib":
+                    has_pathlib = True
+                if a.asname:
+                    names[a.asname] = mod
+                else:
+                    top = mod.split(".")[0]
+                    names[top] = top
+                    if "." in mod:
+                        names[mod] = mod
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
             if node.level:
                 return "its Python code imports the project's own code, which the hook did not read"
-            risky = next((m for m in _PY_RISKY_MODULES if mod == m or mod.startswith(m + ".")), "")
-            if risky:
-                return "its Python code uses %s (`from %s import ...`)" % (_PY_RISKY_MODULES[risky], mod)
+            if mod not in _PY_ALLOWED_IMPORTS:
+                return "its Python code imports from `%s`, which is not on the read-only allowlist" % mod
+            imported_modules.add(mod)
+            if mod == "pathlib":
+                has_pathlib = True
             for a in node.names:
-                names[a.asname or a.name] = "%s.%s" % (mod, a.name)
+                if a.name == "*":
+                    return "its Python code uses a wildcard import (`from %s import *`), which the hook cannot trace" % mod
+                full_sym = "%s.%s" % (mod, a.name)
+                if mod == "os" and a.name not in _PY_OS_READS:
+                    return "its Python code imports `%s`, which is not on the read-only allowlist" % full_sym
+                if mod == "shutil" and a.name not in _PY_SHUTIL_READS:
+                    return "its Python code imports `%s`, which is not on the read-only allowlist" % full_sym
+                if mod == "io" and a.name not in _PY_IO_READS:
+                    return "its Python code imports `%s`, which is not on the read-only allowlist" % full_sym
+                if mod == "codecs" and a.name not in _PY_CODECS_READS:
+                    return "its Python code imports `%s`, which is not on the read-only allowlist" % full_sym
+                if mod == "gzip" and a.name not in _PY_GZIP_READS:
+                    return "its Python code imports `%s`, which is not on the read-only allowlist" % full_sym
+                if mod == "sys" and a.name not in _PY_SYS_READS:
+                    return "its Python code imports `%s`, which is not on the read-only allowlist" % full_sym
+                if mod == "subprocess" and a.name not in _PY_SUBPROCESS_RUNS and a.name not in ("PIPE", "STDOUT",
+                                                                                                 "DEVNULL",
+                                                                                                 "CompletedProcess",
+                                                                                                 "TimeoutExpired",
+                                                                                                 "CalledProcessError"):
+                    return "its Python code imports `%s`, which is not on the read-only allowlist" % full_sym
+                names[a.asname or a.name] = full_sym
 
-    def dotted(func):
+    def dotted(expr):
         parts = []
-        while isinstance(func, ast.Attribute):
-            parts.append(func.attr)
-            func = func.value
-        if isinstance(func, ast.Name):
-            parts.append(names.get(func.id, func.id))
+        cur = expr
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            parts.append(names.get(cur.id, cur.id))
             return ".".join(reversed(parts))
         return "." + ".".join(reversed(parts)) if parts else ""
 
     def text_of(node):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             return node.value
-        if node.__class__.__name__ == "Str":        # Python 3.7's own node for a text
+        if node.__class__.__name__ == "Str":
             return node.s
         return None
 
     def writes_mode(call, attribute):
-        """True when an open(...) call may write: its mode names w, a, x or +, or the mode is not a fixed text."""
+        """True when an open(...) call may write or has non-literal/starred mode arguments."""
+        if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
+            return True
         mode = next((k.value for k in call.keywords if k.arg == "mode"), None)
         if mode is None:
-            if attribute:
-                fixed = [text_of(a) for a in call.args]
-                modes = [m for m in fixed if m is not None and re.match(r"^[rwaxbtU+]{1,4}$", m)]
-                return any(re.search(r"[wax+]", m) for m in modes)
-            if len(call.args) < 2:
+            idx = 0 if attribute else 1
+            if len(call.args) <= idx:
                 return False
-            mode = call.args[1]
+            mode = call.args[idx]
         fixed = text_of(mode)
-        return fixed is None or bool(re.search(r"[wax+]", fixed))
+        return fixed is None or not bool(re.match(r"^[rbtU]+$", fixed))
+
+    call_funcs = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            call_funcs.add(id(node.func))
+
+    # Block reflection, dunder attributes, restricted module attrs, and aliasing of file-opening/exec functions.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            if node.id in _PY_FORBIDDEN_NAMES:
+                return "its Python code uses `%s`, which the hook cannot verify as read-only" % node.id
+            resolved = names.get(node.id, node.id)
+            if id(node) not in call_funcs and resolved in _PY_SENSITIVE_FUNCS:
+                return "its Python code aliases or passes `%s`, which the hook cannot trace" % resolved
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("__") and node.attr.endswith("__"):
+                return "its Python code accesses special attribute `.%s`, which the hook cannot verify" % node.attr
+            full_attr = dotted(node)
+            root = full_attr.split(".")[0]
+            if id(node) not in call_funcs and full_attr in _PY_SENSITIVE_FUNCS:
+                return "its Python code aliases or passes `%s`, which the hook cannot trace" % full_attr
+            if root == "os" and full_attr.count(".") == 1 and node.attr not in _PY_OS_READS:
+                return "its Python code accesses `%s`, which is not on the read-only allowlist" % full_attr
+            if root == "sys" and full_attr.count(".") == 1 and node.attr not in _PY_SYS_READS:
+                return "its Python code accesses `%s`, which is not on the read-only allowlist" % full_attr
+            if root == "io" and full_attr.count(".") == 1 and node.attr not in _PY_IO_READS:
+                return "its Python code accesses `%s`, which is not on the read-only allowlist" % full_attr
+            if root == "shutil" and full_attr.count(".") == 1 and node.attr not in _PY_SHUTIL_READS:
+                return "its Python code accesses `%s`, which is not on the read-only allowlist" % full_attr
+            if root == "codecs" and full_attr.count(".") == 1 and node.attr not in _PY_CODECS_READS:
+                return "its Python code accesses `%s`, which is not on the read-only allowlist" % full_attr
+            if root == "gzip" and full_attr.count(".") == 1 and node.attr not in _PY_GZIP_READS:
+                return "its Python code accesses `%s`, which is not on the read-only allowlist" % full_attr
 
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
+        if not isinstance(node.func, (ast.Name, ast.Attribute)):
+            return "its Python code makes a dynamic call the hook cannot verify as read-only"
         name = dotted(node.func)
         last = name.rsplit(".", 1)[-1]
-        if name in ("open", "io.open", "codecs.open", "builtins.open"):
-            if writes_mode(node, False):
-                return "its Python code opens a file for writing"
-            continue
-        if name in ("eval", "exec", "compile", "__import__", "builtins.eval", "builtins.exec"):
-            return "its Python code runs text as code (`%s`), which the hook cannot read" % name
-        if name in ("getattr", "setattr", "delattr") and node.args and isinstance(node.args[0], ast.Name) and \
-                names.get(node.args[0].id, node.args[0].id).split(".")[0] in ("os", "shutil", "subprocess",
-                                                                              "builtins", "pathlib"):
-            return "its Python code picks a function of `%s` by a name the hook cannot see" % node.args[0].id
         root = name.split(".")[0]
-        if root == "os" and (last in _PY_OS_CHANGES or last.startswith(("exec", "spawn", "posix_spawn"))) and \
-                name.count(".") == 1:
+        if name in ("open", "io.open", "codecs.open", "gzip.open"):
+            if writes_mode(node, False):
+                return "its Python code opens a file for writing or with a non-literal mode"
+            continue
+        if name == "type" and len(node.args) != 1:
+            return "its Python code creates a type dynamically (`type(...)`), which the hook cannot verify"
+        if root == "os":
+            if name.count(".") == 1 and last not in _PY_OS_READS:
+                return "its Python code calls `%s`" % name
+            if name.startswith("os.path.") and last not in _PY_SAFE_METHODS:
+                return "its Python code calls `%s`" % name
+            continue
+        if root == "shutil":
+            if last not in _PY_SHUTIL_READS:
+                return "its Python code calls `%s`" % name
+            continue
+        if root == "io":
+            if last not in _PY_IO_READS:
+                return "its Python code calls `%s`" % name
+            continue
+        if root == "codecs":
+            if last not in _PY_CODECS_READS:
+                return "its Python code calls `%s`" % name
+            continue
+        if root == "gzip":
+            if last not in _PY_GZIP_READS:
+                return "its Python code calls `%s`" % name
+            continue
+        if root == "sys":
+            if name in ("sys.stdout.write", "sys.stderr.write", "sys.stdout.flush", "sys.stderr.flush", "sys.exit",
+                        "sys.getsizeof"):
+                continue
             return "its Python code calls `%s`" % name
-        if root == "shutil" and last not in _PY_SHUTIL_READS:
-            return "its Python code calls `%s`" % name
-        if root == "subprocess" or name in ("os.system", "os.popen"):
+        if root == "subprocess":
+            if last not in _PY_SUBPROCESS_RUNS:
+                return "its Python code calls `%s`" % name
+            if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
+                return "its Python code passes dynamic arguments to `%s`" % name
             first = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "args"), None)
             words = None
             if isinstance(first, (ast.List, ast.Tuple)) and all(text_of(e) is not None for e in first.elts):
-                words = " ".join(_shell_quote(text_of(e)) for e in first.elts)
+                words = " ".join(_shlex.quote(text_of(e)) for e in first.elts)
             elif text_of(first) is not None:
                 words = text_of(first)
             if words is None or judge is None or depth >= 2:
@@ -14155,16 +15412,34 @@ def python_code_effect(code, judge=None, depth=0):
             if verdict:
                 return "its Python code runs `%s`, and %s" % (words[:80], why)
             continue
-        if root in ("logging",) and (last == "FileHandler" or
-                                     (last == "basicConfig" and any(k.arg == "filename" for k in node.keywords))):
-            return "its Python code writes a log file"
-        if isinstance(node.func, ast.Attribute):
-            if last == "open" and root not in ("webbrowser",) and writes_mode(node, True):
-                return "its Python code opens a file for writing"
-            if last in _PY_METHOD_CHANGES and not (root == "os" and name.count(".") >= 2):
-                return "its Python code calls `.%s(...)`, which changes files" % last
-            if last in _PY_SAVERS and (node.args or node.keywords):
-                return "its Python code calls `.%s(...)`, which writes a file" % last
+        if isinstance(node.func, ast.Name):
+            raw_id = node.func.id
+            if raw_id in _PY_SAFE_BUILTINS or raw_id in user_defs or raw_id == "type":
+                continue
+            if raw_id in names:
+                sym = names[raw_id]
+                sym_mod = sym.rsplit(".", 1)[0] if "." in sym else sym
+                sym_attr = sym.rsplit(".", 1)[-1]
+                if sym_mod in _PY_ALLOWED_IMPORTS and sym_attr in _PY_SAFE_METHODS:
+                    continue
+            return "its Python code calls `%s`, which is not on the read-only allowlist" % raw_id
+        # ast.Attribute call
+        if last == "open":
+            if writes_mode(node, True):
+                return "its Python code opens a file for writing or with a non-literal mode"
+            continue
+        if last == "replace":
+            # Path.replace(target) takes 1 arg and overwrites a file; str.replace(old, new[, count]) takes 2-3 args.
+            if has_pathlib and (len(node.args) < 2 or "path" in name.lower()):
+                return "its Python code calls `.replace(...)` with pathlib in scope, which can overwrite files"
+            continue
+        if last == "system" and root != "platform":
+            return "its Python code calls `.system(...)`, which may run another program"
+        if last == "dump" and root != "ast":
+            return "its Python code calls `.dump(...)`, which may write a file"
+        if last in _PY_SAFE_METHODS or last in user_methods:
+            continue
+        return "its Python code calls `.%s(...)`, which is not on the read-only allowlist" % last
     return ""
 
 
@@ -14173,16 +15448,23 @@ def _readonly_python(args, context):
     here-documents of the line still unused, "segment": this command's text, "cwd": the folder it runs in, "python":
     set to True when Python code was read and found to only read}."""
     context = context if context is not None else {}
+    cwd = context.get("cwd") or os.getcwd()
+    isolated = False
     i, n = 0, len(args)
     while i < n and re.match(r"^-\d", args[i]):       # the py launcher's -3, -3.12
         i += 1
 
     def judge(command):
-        return readonly_shell_verdict(command, cwd=context.get("cwd"), _depth=context.get("depth", 0) + 1)
+        return readonly_shell_verdict(command, cwd=cwd, _depth=context.get("depth", 0) + 1)
 
-    def read(code, what):
+    def read(code, what, extra_dirs=()):
         if len(code) > 400000:
             return "ask", "%s is too long for the hook to read" % what
+        if not isolated:
+            shadow = _python_shadowed_module(code, list(extra_dirs) + [cwd])
+            if shadow:
+                return "ask", ("%s imports `%s`, which is shadowed by a local file or folder in this directory"
+                               % (what, shadow))
         why = python_code_effect(code, judge if context.get("depth", 0) < 2 else None, context.get("depth", 0))
         if why:
             return "ask", why
@@ -14192,14 +15474,26 @@ def _readonly_python(args, context):
         a = args[i]
         if a in ("-V", "--version", "-h", "--help", "-VV", "-?"):
             return None
+        if a in ("-I", "-P") or (a.startswith("-") and not a.startswith("--") and not a.startswith("-c") and
+                                 ("I" in a[1:] or "P" in a[1:])):
+            isolated = True
+            i += 1
+            continue
         if a == "-c":
             return read(args[i + 1], "its Python code") if i + 1 < n else None
         if a.startswith("-c") and len(a) > 2 and not a.startswith("--"):
             return read(a[2:], "its Python code")
         if a == "-m":
-            if i + 1 < n and args[i + 1] in _PY_SAFE_MODULES:
+            mod = args[i + 1] if i + 1 < n else ""
+            if mod in _PY_SAFE_MODULES:
+                top = mod.split(".")[0]
+                if not isolated and (os.path.isfile(os.path.join(cwd, top + ".py")) or
+                                     os.path.isdir(os.path.join(cwd, top))):
+                    return "ask", "`python -m %s` could load a local module `%s` in this directory" % (mod, top)
+                if mod == "json.tool" and len(args) > i + 3:
+                    return "ask", "`python -m json.tool` with an output file writes a file"
                 return None
-            return "ask", "`python -m %s` is not on the read-only list" % (args[i + 1] if i + 1 < n else "")
+            return "ask", "`python -m %s` is not on the read-only list" % mod
         if a in ("-X", "-W"):
             i += 2
             continue
@@ -14212,28 +15506,15 @@ def _readonly_python(args, context):
         if "<<" in (context.get("segment") or "") and bodies:
             return read(bodies.pop(0), "its Python code")
         return "ask", "it runs Python code that comes from a pipe or the keyboard, which the hook cannot read"
-    path = script if os.path.isabs(script) else os.path.join(context.get("cwd") or os.getcwd(), script)
+    path = script if os.path.isabs(script) else os.path.join(cwd, script)
     try:
         if os.path.getsize(path) > 400000:
             return "ask", "the Python file %s is too long for the hook to read" % script
         code = read_text(path)
     except (OSError, IOError, UnicodeError):
         return "ask", "it runs the Python file %s, which the hook cannot read" % script
-    import ast
-    try:
-        local = [node for node in ast.walk(ast.parse(code)) if isinstance(node, (ast.Import, ast.ImportFrom))]
-    except (SyntaxError, ValueError, RecursionError, MemoryError):
-        local = []
     folder = os.path.dirname(path)
-    for node in local:
-        mods = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
-        for mod in mods:
-            top = mod.split(".")[0]
-            if top and (os.path.isfile(os.path.join(folder, top + ".py")) or
-                        os.path.isdir(os.path.join(folder, top))):
-                return "ask", ("the Python file %s imports the project's own code (%s), which the hook did not read"
-                               % (script, top))
-    return read(code, "the Python file %s" % script)
+    return read(code, "the Python file %s" % script, extra_dirs=(folder,))
 
 
 def _readonly_segment(tokens, quoted=None, powershell=False, context=None):
@@ -14244,6 +15525,11 @@ def _readonly_segment(tokens, quoted=None, powershell=False, context=None):
         return None                                 # `command -v git`: which program a name runs
     stripped = _command_words(tokens, wrappers=False)
     offset = len(tokens) - len(stripped)
+    for tok in tokens[:offset]:
+        if "=" in tok and not tok.startswith("-"):
+            vname = tok.split("=", 1)[0].strip().upper()
+            if vname in _ENV_INJECT_VARS:
+                return "ask", "it sets `%s`, which can load or run other code" % vname
     flags = (list(quoted or []) + [False] * len(tokens))[offset:len(tokens)]
     # PowerShell's call operator & and its dot-source operator . run what comes after them, whatever it is: a quoted
     # path (& "C:\Program Files\Git\bin\git.exe" push), a variable (& $tool), a script (. .\setup.ps1)
@@ -14260,6 +15546,8 @@ def _readonly_segment(tokens, quoted=None, powershell=False, context=None):
     if not called and first.lower() in ("for", "foreach", "case", "esac", "done", "fi", "switch", "catch",
                                         "function", "in", "{", "}"):
         return None                                 # the loop's list, a case label, a closing word: no command
+    if not powershell and first == "[[" and tokens[-1] == "]]":
+        return None                                 # bash conditional expression (owner-approved)
     if called and first[:1] in ("$", "(", "[", "@", "{"):
         return "ask", "it runs the command named by `%s`, which the hook cannot see" % first
     if first.startswith("$") and not powershell:
@@ -14290,6 +15578,10 @@ def _readonly_segment(tokens, quoted=None, powershell=False, context=None):
                 return "ask", "`%s` is not on the read-only list" % first
             return None                             # an expression: $_.Length -gt 10, 'text', [int]$x
     verb, args = _plain_verb(first), tokens[1:]
+    if verb == "sleep":
+        if len(args) == 1 and re.match(r"^\d+(?:\.\d+)?[smhd]?$", args[0]):
+            return None
+        return "ask", "`sleep %s` is not on the read-only list" % " ".join(args)
     if verb == "timeout":
         # 7.94 (a session report: five questions for `timeout 60 git diff ...`): GNU timeout only runs the command
         # after its time limit with a deadline, so that command is what is judged. Windows' timeout.exe (timeout /t
@@ -14468,9 +15760,10 @@ def _closing_paren(text, i):
     return None
 
 
-def _unquoted(text):
+def _unquoted(text, powershell=False):
     """The command text with what is inside quotes blanked, for the checks that must not match a search pattern."""
-    return re.sub(r"\"(?:[^\"\\`]|[\\`].)*\"|'[^']*'", '""', text or "")
+    rx = r"\"(?:[^\"\\`]|[\\`].)*\"|'[^']*'" if powershell else r"\"(?:[^\"\\]|\\.)*\"|'[^']*'"
+    return re.sub(rx, '""', text or "")
 
 
 def readonly_shell_verdict(command, powershell=False, cwd=None, context=None, _depth=0):
@@ -14491,15 +15784,38 @@ def readonly_shell_verdict(command, powershell=False, cwd=None, context=None, _d
             v = readonly_shell_verdict(part, powershell, cwd, None, _depth + 1)
             if v[0]:
                 return v[0], v[1] + " (inside a command substitution)"
-    if powershell and _PS_WRITE_METHOD_RX.search(_unquoted(text)):
+    if powershell and _PS_WRITE_METHOD_RX.search(_unquoted(text, True)):
         return "deny", "it calls a .NET method that changes files (Delete, MoveTo, CopyTo, Create, Save, ...)"
     verdicts = []
     context = context if context is not None else {}
     context.update(cwd=cwd, depth=_depth, heredocs=[m.group(3) for m in _PY_HEREDOC_RX.finditer(text)])
-    for _sep, seg in shell_segments(text):
-        words, _targets, quoted = _shell_words(seg)
+    uak_vars = {}
+    for _sep, seg in shell_segments(text, powershell):
+        words, _targets, quoted = _shell_words(seg, powershell)
+        if not powershell:
+            plain = words[1:] if words and words[0].lower() in ("export", "local", "declare", "readonly",
+                                                                "typeset") else words
+            for w in plain:
+                m = re.match(r"^([A-Za-z_]\w*)=(.*)$", w)
+                if not m:
+                    break
+                vname, vval = m.group(1), m.group(2)
+                if vval and not re.search(r"[$`(]|UAKSUBST", vval) and _program_name(vval) in _UAK_ALL_PROGRAMS:
+                    uak_vars[vname] = vval
+                else:
+                    uak_vars.pop(vname, None)
+        eff_words, eff_quoted = words, quoted
+        if not powershell and uak_vars and words:
+            stripped = _command_words(words, wrappers=False)
+            off = len(words) - len(stripped)
+            if stripped:
+                m_ref = re.match(r"^\$\{?([A-Za-z_]\w*)\}?$", stripped[0])
+                if m_ref and m_ref.group(1) in uak_vars:
+                    val = uak_vars[m_ref.group(1)]
+                    eff_words = list(words[:off]) + [val] + list(stripped[1:])
+                    eff_quoted = list(quoted[:off]) + [False] + list(quoted[off + 1:])
         context["segment"] = seg
-        v = _readonly_segment(words, quoted, powershell, context)
+        v = _readonly_segment(eff_words, eff_quoted, powershell, context)
         if v:
             verdicts.append(v)
     for want in ("deny", "ask"):
@@ -15241,12 +16557,9 @@ def _rule_json(path):
         raise ValueError("it is nested too deep to read")
 
 
-def hook_rule_states(project):
-    """({rule id: on}, [problems]) from the switch FILES. Off only when a readable file says so ("on": false);
-    anything else (no file, a file that is not JSON, no "on", or ambiguous case-variant files) leaves the rule on.
-    What counts for the hook is effective_rules (the files and the accepted copy together)."""
+def _read_rule_states_dir(folder):
+    """({rule id: on}, [problems]) from one AgentKit/custom/hooks folder."""
     states, problems = {}, []
-    folder = hook_rules_dir(project)
     by_rule = {}
     listed = False
     try:
@@ -15291,6 +16604,27 @@ def hook_rule_states(project):
             for name in by_rule[key]:
                 problems.append("AgentKit/custom/%s/%s is not a rule this AgentKit knows: it does nothing" % (
                     HOOK_RULES_DIR, name))
+    return states, problems
+
+
+def hook_rule_states(project):
+    """({rule id: on}, [problems]) from the switch FILES. Off only when a readable file says so ("on": false);
+    anything else (no file, a file that is not JSON, no "on", or ambiguous case-variant files) leaves the rule on.
+    In a linked git worktree, reads both main_dir and worktree switch folders (strictest wins: on if either is on).
+    What counts for the hook is effective_rules (the files and the accepted copy together)."""
+    folder = hook_rules_dir(project)
+    states, problems = _read_rule_states_dir(folder)
+    main_dir = getattr(project, "main_dir", project.dir)
+    if main_dir != project.dir:
+        main_folder = os.path.join(main_dir, "AgentKit", "custom", HOOK_RULES_DIR)
+        if os.path.isdir(main_folder) and os.path.normcase(os.path.realpath(main_folder)) != \
+                os.path.normcase(os.path.realpath(folder)):
+            m_states, m_problems = _read_rule_states_dir(main_folder)
+            for rule in HOOK_RULE_IDS:
+                states[rule] = bool(states.get(rule, True) or m_states.get(rule, True))
+            for prob in m_problems:
+                if prob not in problems:
+                    problems.append(prob)
     return states, problems
 
 
@@ -15340,16 +16674,9 @@ def _custom_lists(doc, where, problems):
     return out
 
 
-def custom_rules(project):
-    """({list name: [entries]}, [problems], why the file cannot be read or "") from AgentKit/custom/hooks.json: the
-    owner's own never-touch and ask-first paths and never-run and ask-before-run commands. An entry is a line of
-    text; anything else is named as a problem and left out. A file that cannot be read at all gives empty lists and
-    the reason: the caller must not take that for "no rules" (HookPolicy puts every change to the human then, unless
-    the accepted copy has the lists)."""
+def _read_custom_rules_file(full, where):
     out = dict((key, []) for key in CUSTOM_RULE_LISTS)
     problems = []
-    full = custom_rules_path(project)
-    where = "AgentKit/custom/%s" % CUSTOM_RULES_FILE
     if not os.path.isfile(full):
         return out, problems, ""
     try:
@@ -15360,6 +16687,31 @@ def custom_rules(project):
     if not isinstance(doc, dict):
         return out, ["%s is not a JSON object" % where], "it is not a JSON object"
     return _custom_lists(doc, where, problems), problems, ""
+
+
+def custom_rules(project):
+    """({list name: [entries]}, [problems], why the file cannot be read or "") from AgentKit/custom/hooks.json: the
+    owner's own never-touch and ask-first paths and never-run and ask-before-run commands. In a linked git worktree,
+    merges main_dir's hooks.json with the worktree's copy (strict union) so newly added main-repo rules always hold."""
+    where = "AgentKit/custom/%s" % CUSTOM_RULES_FILE
+    full = custom_rules_path(project)
+    out, problems, unreadable = _read_custom_rules_file(full, where)
+    main_dir = getattr(project, "main_dir", project.dir)
+    if main_dir != project.dir:
+        main_full = os.path.join(main_dir, "AgentKit", "custom", CUSTOM_RULES_FILE)
+        if os.path.isfile(main_full) and os.path.normcase(os.path.realpath(main_full)) != \
+                os.path.normcase(os.path.realpath(full)):
+            m_out, m_problems, m_unreadable = _read_custom_rules_file(main_full, where)
+            for key in CUSTOM_RULE_LISTS:
+                for entry in m_out[key]:
+                    if entry not in out[key]:
+                        out[key].append(entry)
+            for prob in m_problems:
+                if prob not in problems:
+                    problems.append(prob)
+            if m_unreadable and not unreadable:
+                unreadable = m_unreadable
+    return out, problems, unreadable
 
 
 # ---- 10.3: the accepted copy of a project's rules, outside the project ----------------------------------------------
@@ -15582,8 +16934,8 @@ def custom_command_entry(text):
         low = w.lower()
         if low == "*":
             continue
-        if re.match(r"^-[a-z]{1,3}$", low):
-            entry["short"].update(low[1:])
+        if re.match(r"^-[A-Za-z]{1,3}$", w):
+            entry["short"].update(w[1:])
         elif low.startswith("-") or (low.startswith("/") and len(low) <= 3):
             entry["long"].append(low)
         else:
@@ -15606,7 +16958,17 @@ def custom_command_fits(entry, words):
     what the entry names."""
     if not words or not entry["program_rx"].match(_program_name(words[0])):
         return False
-    args = [w.lower() for w in words[1:]]
+    raw_args = list(words[1:])
+    # Expand attached short-flag values like `-XPOST` into `-X`, `POST` when `-X` is one of the entry's short flags.
+    expanded_raw = []
+    for a in raw_args:
+        if entry["short"] and len(a) >= 3 and a.startswith("-") and not a.startswith("--") and a[1] in entry["short"] \
+                and any(rx.match(a[2:].lower()) for rx in entry["plain"]):
+            expanded_raw.append("-" + a[1])
+            expanded_raw.append(a[2:])
+        else:
+            expanded_raw.append(a)
+    args = [w.lower() for w in expanded_raw]
     at = 0
     for rx in entry["plain"]:
         while at < len(args) and not rx.match(args[at]):
@@ -15619,8 +16981,8 @@ def custom_command_fits(entry, words):
             return False
     if entry["short"]:
         have = set()
-        for a in args:
-            if re.match(r"^-[a-z]+$", a):
+        for a in expanded_raw:
+            if re.match(r"^-[A-Za-z]+$", a):
                 have.update(a[1:])
         if not entry["short"] <= have:
             return False
@@ -15674,11 +17036,11 @@ _SCRIPT_WORD_RX = _rx(r"[\\/]|\.(?:py|pyw|sh|bash|cmd|bat|ps1|js|mjs|cjs|rb|pl)$
 
 
 def _is_powershell_call(call):
-    if call.tool.lower() == "powershell":
+    if call.tool.lower() == "powershell" or getattr(call, "human_ok_ps", False):
         return True
     if call.agent == "codex":
         cmd = call.command or ""
-        if IS_WINDOWS or _PS_WRITE_METHOD_RX.search(_unquoted(cmd)) or \
+        if IS_WINDOWS or _PS_WRITE_METHOD_RX.search(_unquoted(cmd, True)) or \
                 re.search(r"(?:^|[;&|]\s*)(?:pwsh|powershell)(?:\.exe)?\b", cmd, re.I):
             return True
     return False
@@ -15689,20 +17051,20 @@ class HookPolicy(object):
     Edit tools and shell write targets go through the same classify_path, so no wall depends on which tool
     touched the file. Precedence: deny before ask before allow, over every path and rule that applies."""
 
-    def __init__(self, project):
+    def __init__(self, project, light=False):
         self.p = project
         self._project_real = os.path.realpath(project.dir)
         self.project_dir = os.path.normcase(self._project_real)
-        root = project.engine_root_hint()
+        root = "" if light else project.engine_root_hint()
         self.engine_root = os.path.normcase(os.path.realpath(root)) if root else ""
         self.autonomy = str(cfg_get(project.config, "autonomy") or "balanced").lower()
         self.delegation = str(cfg_get(project.config, "delegation") or "flexible").lower()
         sa = str(cfg_get(project.config, "spawn_agents") or "ask").strip().lower()
         self.spawn_agents = sa if sa in ("never", "ask", "always") else "ask"
-        self.specialist_roles = self._load_specialist_roles(project)
+        self.specialist_roles = frozenset() if light else self._load_specialist_roles(project)
         ws = cfg_get(project.config, "workspace") or "."
         self.workspace = os.path.normcase(os.path.realpath(os.path.join(project.dir, str(ws))))
-        self.vcs_kind = project_vcs_kind(project)
+        self.vcs_kind = "" if light else project_vcs_kind(project)
         self._wt_cache = {}
         self.main_repo_root = self._find_git_root(getattr(project, "main_dir", project.dir))
         self._editor_servers = None
@@ -15714,14 +17076,28 @@ class HookPolicy(object):
         # them (the files and the accepted copy together, the stricter of the two)
         self.rules = effective_rules(project)
         self.switches = self.rules["states"]
-        mine = self.rules["lists"]
-        self.never_touch = [(t, f) for t in mine["never_touch"] for f in custom_path_pattern(t)]
-        self.ask_first = [(t, f) for t in mine["ask_first"] for f in custom_path_pattern(t)]
-        self.never_run = [e for e in (custom_command_entry(t) for t in mine["never_run"]) if e]
-        self.ask_before_run = [e for e in (custom_command_entry(t) for t in mine["ask_before_run"]) if e]
+        if light:
+            self.never_touch = self.ask_first = self.never_run = self.ask_before_run = []
+        else:
+            mine = self.rules["lists"]
+            self.never_touch = [(t, f) for t in mine["never_touch"] for f in custom_path_pattern(t)]
+            self.ask_first = [(t, f) for t in mine["ask_first"] for f in custom_path_pattern(t)]
+            self.never_run = [e for e in (custom_command_entry(t) for t in mine["never_run"]) if e]
+            self.ask_before_run = [e for e in (custom_command_entry(t) for t in mine["ask_before_run"]) if e]
         self._glob_budget = [24, time.time() + 0.4]     # wildcards looked up on disk per call, and until when
         self.rules_dir = os.path.normcase(os.path.realpath(hook_rules_dir(project)))
         self.rules_file = os.path.normcase(os.path.realpath(custom_rules_path(project)))
+        self._main_dir_real = os.path.realpath(getattr(project, "main_dir", project.dir))
+        self.main_dir = os.path.normcase(self._main_dir_real)
+        self._all_rules_dirs = (self.rules_dir,)
+        self._all_rules_files = (self.rules_file,)
+        if self.main_dir != self.project_dir:
+            m_rdir = os.path.normcase(os.path.realpath(os.path.join(self._main_dir_real, "AgentKit", "custom", HOOK_RULES_DIR)))
+            m_rfile = os.path.normcase(os.path.realpath(os.path.join(self._main_dir_real, "AgentKit", "custom", CUSTOM_RULES_FILE)))
+            p_rdir = os.path.normcase(os.path.realpath(os.path.join(self._project_real, "AgentKit", "custom", HOOK_RULES_DIR)))
+            p_rfile = os.path.normcase(os.path.realpath(os.path.join(self._project_real, "AgentKit", "custom", CUSTOM_RULES_FILE)))
+            self._all_rules_dirs = tuple(dict.fromkeys((self.rules_dir, p_rdir, m_rdir)))
+            self._all_rules_files = tuple(dict.fromkeys((self.rules_file, p_rfile, m_rfile)))
         try:
             self.app_dir = os.path.normcase(os.path.realpath(app_home()))
         except (OSError, ValueError):
@@ -15789,7 +17165,7 @@ class HookPolicy(object):
         """True for the files the wall stands round: a switch file (or the folder of them), the owner's lists, and
         the app's own folder, where the accepted copy of the rules is kept."""
         norm = os.path.normcase(os.path.normpath(full))
-        return norm == self.rules_file or self._under(norm, self.rules_dir) or \
+        return norm in self._all_rules_files or any(self._under(norm, d) for d in self._all_rules_dirs) or \
             bool(self.app_dir and self._under(norm, self.app_dir))
 
     def hooks_stand_on(self, full):
@@ -15799,8 +17175,17 @@ class HookPolicy(object):
         (`python -c "open('AgentKit/tools/uak_main.py', 'w')"` leaves a hook that checks nothing), and that makes
         every other wall worth nothing. Each under the switch of its stock rule (Kit files, Agent hook settings)."""
         inside = self._under(full, self.project_dir)
+        in_main = self.main_dir != self.project_dir and self._under(full, self.main_dir)
+        rel_for_check = None
         if inside:
-            parts = [x.lower() for x in self.rel(full).split("/")]
+            rel_for_check = self.rel(full)
+        elif in_main:
+            try:
+                rel_for_check = os.path.relpath(full, self._main_dir_real).replace(os.sep, "/")
+            except ValueError:
+                rel_for_check = None
+        if rel_for_check is not None:
+            parts = [x.lower() for x in rel_for_check.split("/")]
             if parts[:2] == ["agentkit", ".local"] and len(parts) == 3 and parts[2] in (
                     "subagent-names.jsonl", "subagents.json", "subagents.lock"):
                 return "AgentKit's subagent role record, which strict delegation and read-only walls depend on"
@@ -15818,8 +17203,8 @@ class HookPolicy(object):
         if self.on("agent-hook-settings"):
             hook_files = [x.lower() for x in HOOK_CONFIG_FILES]
             ws_rel = self.rel_ws(full)
-            if (ws_rel is not None and ws_rel.lower() in hook_files) or (inside and self.rel(full).lower()
-                                                                         in hook_files):
+            if (ws_rel is not None and ws_rel.lower() in hook_files) or (rel_for_check is not None and
+                                                                         rel_for_check.lower() in hook_files):
                 return "an agent program's hook and permission settings, written by AgentKit setup"
             if not inside and not self._under(full, self.workspace):
                 guarded = outside_guarded(full)
@@ -15835,6 +17220,21 @@ class HookPolicy(object):
                             "copy of each project's rules that the human accepted: agents never change it." %
                             full.replace(os.sep, "/"))
         if not inside:
+            if self.main_dir != self.project_dir and self._under(full, self.main_dir):
+                try:
+                    m_rel = os.path.relpath(full, self._main_dir_real).replace(os.sep, "/")
+                except ValueError:
+                    return None
+                m_parts = [x.lower() for x in m_rel.split("/")]
+                m_rel_low = "/".join(m_parts)
+                if m_parts[:3] == ["agentkit", "custom", HOOK_RULES_DIR] or \
+                        m_rel_low == "agentkit/custom/" + CUSTOM_RULES_FILE:
+                    return "deny", ("%s holds the project's rules for agents (the switches of AgentKit's checks, or "
+                                    "the human's own never-touch and never-run lists): agents never change it. The "
+                                    "human changes it on the Project rules page of the UE AgentKit app." % m_rel)
+                if m_rel_low in ("agentkit", "agentkit/custom") and changing_folder:
+                    return "deny", ("%s holds the project's rules for agents (AgentKit/custom/hooks/, "
+                                    "AgentKit/custom/%s): agents do not delete or move it." % (m_rel, CUSTOM_RULES_FILE))
             return None
         rel = "/".join(lower_parts)
         if lower_parts[:3] == ["agentkit", "custom", HOOK_RULES_DIR] or \
@@ -15912,17 +17312,11 @@ class HookPolicy(object):
         agents never accept the rules themselves (`uak rules --accept` is the human's, in their own terminal)."""
         if call.kind != "shell" or not call.command:
             return None
-        texts = [call.command] + nested_commands(call.command)
+        powershell = _is_powershell_call(call)
+        texts = [call.command] + nested_commands(call.command, powershell=powershell)
         glued = re.sub(r"(?<=\S)[\\`^]\r?\n(?=\S)", "", call.command)
         if glued != call.command:
-            texts += [glued] + nested_commands(glued)
-        if any(_RULES_ACCEPT_RX.search(t) for t in texts):
-            return "deny", ("This command accepts the project's rules for agents as they are in the files now "
-                            "(`uak rules --accept`). That is the human's step, in their own terminal or on the "
-                            "Project rules page of the UE AgentKit app: agents never do it.")
-        if not (self.never_run or self.ask_before_run):
-            return None
-        powershell = call.tool.lower() == "powershell"
+            texts += [glued] + nested_commands(glued, powershell=powershell)
         commands = []
         try:
             for t in texts:
@@ -15930,6 +17324,13 @@ class HookPolicy(object):
                     commands.extend(commands_run(words))
         except (ValueError, IndexError, RecursionError):
             commands = []
+        if any("rules-accept" in uak_guarded_commands(words) for words in commands) or \
+                (not commands and any(_RULES_ACCEPT_RX.search(t) for t in texts)):
+            return "deny", ("This command accepts the project's rules for agents as they are in the files now "
+                            "(`uak rules --accept`). That is the human's step, in their own terminal or on the "
+                            "Project rules page of the UE AgentKit app: agents never do it.")
+        if not (self.never_run or self.ask_before_run):
+            return None
         for entries, decision in ((self.never_run, "deny"), (self.ask_before_run, "ask")):
             for entry in entries:
                 if any(custom_command_fits(entry, words) for words in commands) or \
@@ -16079,16 +17480,17 @@ class HookPolicy(object):
             return "deny", "it writes to a file whose name the hook cannot see"
         return verdict
 
-    def _parser_reads_operands(self, segment, words, cwd):
+    def _parser_reads_operands(self, segment, words, cwd, powershell=False):
         """True when the hook's own reading of write targets knows this command's operands (cp, mv, rm, tee, sed -i
         with a quoted script, the PowerShell file cmdlets...): classify_path then judges each target, so a protected
-        path it only reads FROM (cp FILE elsewhere) is no change. Not for a program that makes a link: the name it
-        makes is a second way to the file."""
+        path it only reads FROM (cp FILE elsewhere) is no change. Not for a program that makes a link or extracts an
+        archive: the name it makes is a second way to the file, or an archive may unpack protected paths."""
         cmd = _command_words(words)
-        if not cmd or _plain_verb(cmd[0]) in _LINK_MAKERS or re.search(r"[$`%]|UAKSUBST", segment):
+        if not cmd or _plain_verb(cmd[0]) in _LINK_MAKERS or _plain_verb(cmd[0]) in ("tar", "bsdtar") or \
+                re.search(r"[$`%]|UAKSUBST", segment):
             return False            # (an operand that is a variable or another command's output: not known)
         try:
-            return any(verb != "redirect" for verb, _t in shell_write_targets(segment, cwd))
+            return any(verb != "redirect" for verb, _t in shell_write_targets(segment, cwd, powershell=powershell))
         except (ValueError, IndexError, RecursionError):
             return False
 
@@ -16137,9 +17539,9 @@ class HookPolicy(object):
         out = []
         if call.kind != "shell" or not call.command:
             return out
-        powershell = call.tool.lower() == "powershell"
+        powershell = _is_powershell_call(call)
         start = call.cwd if call.cwd and os.path.isdir(call.cwd) else self.p.dir
-        texts = [call.command] + nested_commands(call.command)[:6]
+        texts = [call.command] + nested_commands(call.command, powershell=powershell)[:6]
         spent = [0]
         self._glob_budget = [24, time.time() + 0.4]
         for text in texts:
@@ -16158,21 +17560,46 @@ class HookPolicy(object):
                     text, inner = split
                     for part in inner[:8]:
                         out.extend(self._named_line(part, start, powershell, spent, depth + 1))
-                        for _sep, seg in shell_segments(part):
-                            words, _redirects, quoted = _shell_words(seg)
+                        for _sep, seg in shell_segments(part, powershell):
+                            words, _redirects, quoted = _shell_words(seg, powershell)
                             extra += self._named_paths(seg, words, quoted, start)
-            segments = shell_segments(text)
+            segments = shell_segments(text, powershell)
         except (ValueError, IndexError, RecursionError):
             return out
-        cwd, pipe, carried, linked = start, [], [], [False]
+        cwd, pipe, carried, linked, uak_vars = start, [], [], [False], {}
         for sep, seg in segments + [(";", "")]:
             if sep != "|" and pipe:
-                out.extend(self._named_pipe(pipe, cwd, powershell, spent, extra, carried, linked))
+                out.extend(self._named_pipe(pipe, cwd, powershell, spent, extra, carried, linked, uak_vars))
                 if extra and any("UAKSUBST" in p[0] for p in pipe):
                     # `for f in $(find DIR)`, `F=$(ls DIR)`: the names go on to the commands that follow in the line
                     carried = list(extra)
                 for p in pipe:
                     if _ASSIGN_SEGMENT_RX.match(p[0]):
+                        # 10.55 (M40): plain literal `K=AgentKit/tools/uak` is tracked in uak_vars so `$K handoff`
+                        # runs uak without falsely flagging AgentKit/tools/uak as a modified file, while any non-call
+                        # use (`rm "$K"`, `open('$K','w')`, `> "$K"`) or reassignment stays guarded.
+                        p_words = p[1]
+                        is_export = bool(p_words and p_words[0].lower() == "export")
+                        plain_assign = p_words[1:] if p_words and p_words[0].lower() in (
+                            "export", "local", "declare", "readonly", "typeset") else p_words
+                        m_uak = (re.match(r"^([A-Za-z_]\w*)=(.+)$", plain_assign[0])
+                                 if not powershell and len(plain_assign) == 1 else None)
+                        if m_uak and not re.search(r"[$`(]|UAKSUBST", m_uak.group(2)) and \
+                                _program_name(m_uak.group(2)) in _UAK_ALL_PROGRAMS:
+                            try:
+                                full_uak = self._abs(_expand_home(m_uak.group(2)), cwd)
+                            except (ValueError, OSError):
+                                full_uak = ""
+                            if full_uak:
+                                uak_vars[m_uak.group(1)] = (m_uak.group(2), full_uak, is_export)
+                                if is_export and full_uak not in carried:
+                                    carried = carried + [full_uak]
+                                continue
+                        # Any other assignment: invalidate any reassigned uak_vars entry and carry named paths
+                        for w in plain_assign:
+                            m_any = re.match(r"^\$?(?:env:)?([A-Za-z_]\w*)=", w, re.I)
+                            if m_any:
+                                uak_vars.pop(m_any.group(1), None)
                         # F=PATH; cmd "$F": the place the variable holds is named by what follows in the line
                         carried = carried + [f for f in self._named_paths(p[0], p[1], p[3], cwd) if f not in carried]
                 first = _command_words(pipe[0][1])
@@ -16186,7 +17613,7 @@ class HookPolicy(object):
                         pass
                 pipe = []
             if seg and spent[0] < 4000:
-                words, redirects, quoted = _shell_words(seg)
+                words, redirects, quoted = _shell_words(seg, powershell)
                 pipe.append((seg, words, redirects, quoted))
         return out
 
@@ -16205,7 +17632,7 @@ class HookPolicy(object):
             return plain[-1] if len(plain) > 1 else None
         return None
 
-    def _named_pipe(self, pipe, cwd, powershell, spent, extra=(), carried=(), linked=None):
+    def _named_pipe(self, pipe, cwd, powershell, spent, extra=(), carried=(), linked=None, uak_vars=None):
         """named_decisions for the commands of one pipe (a single command is a pipe of one). extra: the places
         named inside a $( ) of this line."""
         named = []
@@ -16213,6 +17640,7 @@ class HookPolicy(object):
             spent[0] += len(words)
             named.append(self._named_paths(seg, words, quoted, cwd) if spent[0] < 4000 else [])
         linked = linked if linked is not None else [False]
+        uak_vars = uak_vars or {}
         out, upstream = [], list(carried)
         for (seg, words, redirects, _quoted), own in zip(pipe, named):
             cmd = _command_words(words)
@@ -16231,25 +17659,40 @@ class HookPolicy(object):
                 linked[0] = False
             if links:
                 linked[0] = True
-        if not any(named) and not extra and not carried:
+        if not any(named) and not extra and not carried and not uak_vars:
             return out
         for (seg, words, redirects, _quoted), own in zip(pipe, named):
-            verdict = self._reads_only(seg, words, redirects, powershell, cwd)
             cmd = _command_words(words)
+            exempt_paths = set()
+            extra_uak_own = []
+            for vname, (_vval, full_uak, _is_exp) in uak_vars.items():
+                var_rx = re.compile(r"\$\{?" + re.escape(vname) + r"(?:\}|(?![A-Za-z0-9_]))")
+                is_cmd0 = bool(cmd and re.match(r"^\$\{?" + re.escape(vname) + r"\}?$", cmd[0]))
+                in_args = any(var_rx.search(w) for w in cmd[1:]) if cmd else False
+                in_redir = any(var_rx.search(r) for r in redirects)
+                if is_cmd0 and not in_args and not in_redir:
+                    exempt_paths.add(full_uak)
+                elif var_rx.search(seg):
+                    extra_uak_own.append(full_uak)
+            verdict = self._reads_only(seg, words, redirects, powershell, cwd)
             if verdict[0] is None:
                 if cmd and _plain_verb(cmd[0]) in _NAME_LISTERS:
                     upstream += own         # names it hands on (find DIR | xargs ..., ls DIR | while read ...)
                 continue
             for full in upstream:
-                out.append(self._named_verdict(full, verdict, True))
-            understood = self._parser_reads_operands(seg, words, cwd)
+                if full not in exempt_paths:
+                    out.append(self._named_verdict(full, verdict, True))
+            understood = self._parser_reads_operands(seg, words, cwd, powershell)
             dest = self._tree_dest(cmd)
+            seg_own = list(own)
             if dest is not None:
-                own, understood = self._named_paths(dest, [dest], [False], cwd), False
+                seg_own, understood = self._named_paths(dest, [dest], [False], cwd), False
             if "UAKSUBST" in seg:
-                own = own + [f for f in extra if f not in own]
-            if own and not understood:
-                for full in own:
+                seg_own = seg_own + [f for f in extra if f not in seg_own]
+            if extra_uak_own:
+                seg_own = seg_own + [f for f in extra_uak_own if f not in seg_own]
+            if seg_own and not understood:
+                for full in seg_own:
                     out.append(self._named_verdict(full, verdict, False))
         return out
 
@@ -16372,10 +17815,10 @@ class HookPolicy(object):
         if not call.mcp_server:
             return ("", "", "")
         proj_srvs = self.editor_servers(call.cwd)
-        user_srvs = self.user_editor_servers(call)
         raw_tool = str(call.tool or "")
         low_tool = raw_tool.lower()
         if call.format in ("gemini", "antigravity") and low_tool.startswith("mcp_"):
+            user_srvs = self.user_editor_servers(call)
             raw_rest = raw_tool[4:]
             low_rest = raw_rest.lower()
             cands = []
@@ -16398,6 +17841,7 @@ class HookPolicy(object):
             return (call.mcp_server, tool, "project")
         if editor_server_name(call.mcp_server):
             return (call.mcp_server, tool, "name")
+        user_srvs = self.user_editor_servers(call)
         if key in user_srvs:
             return (call.mcp_server, tool, "user")
         return ("", "", "")
@@ -16560,10 +18004,11 @@ class HookPolicy(object):
 
     # -- paths --------------------------------------------------------------------------------------------------
     def _remap_worktree(self, full):
-        """10.46: if `full` sits inside a linked git worktree of this project's main repository (for example an
-        Antigravity subagent spawned with Workspace: "branch"/"share"), map it onto its equivalent path inside the
-        main repository so never-touch, ask-first, rules_guard, kit-files, and strict-delegation still apply."""
-        if not self.main_repo_root or self._under(full, self.project_dir) or self._under(full, self.workspace):
+        """10.46 / 10.55: if `full` sits inside a linked git worktree of this project's main repository (including
+        Claude Code's `.claude/worktrees/<name>/` nested inside the repo, or external linked worktrees), map it onto
+        its equivalent path inside the active project root so never-touch, ask-first, delete-project-files,
+        rules_guard, kit-files, Config/*.ini, and strict-delegation always apply."""
+        if not self.main_repo_root:
             return full
         parent = full if os.path.isdir(full) else os.path.dirname(full)
         key = os.path.normcase(parent)
@@ -16571,9 +18016,13 @@ class HookPolicy(object):
             self._wt_cache[key] = _git_worktree_main(parent)
         wt_root, main_root = self._wt_cache[key]
         if wt_root and main_root and os.path.normcase(main_root) == self.main_repo_root:
+            self_wt = getattr(self.p, "worktree_root", None)
+            if self_wt and os.path.normcase(wt_root) == os.path.normcase(self_wt):
+                return full
+            target_root = self_wt if self_wt else main_root
             try:
                 rel = os.path.relpath(full, wt_root)
-                return os.path.realpath(os.path.normpath(os.path.join(main_root, rel)))
+                return os.path.realpath(os.path.normpath(os.path.join(target_root, rel)))
             except ValueError:
                 pass
         return full
@@ -16746,6 +18195,29 @@ class HookPolicy(object):
         if kit_on and inside and lower_parts[0] == "plugins" and len(parts) > 2 and lower_parts[1] in KIT_PLUGIN_NAMES:
             return "deny", ("%s belongs to the %s plugin, which AgentKit setup generates; never edit it (a change "
                             "there is a kit change: report it)." % (rel, parts[1]))
+        if not inside and self.main_dir != self.project_dir and self._under(full, self.main_dir):
+            stands = self.hooks_stand_on(full)
+            if stands:
+                if "settings" in stands:
+                    return "ask", ("%s is %s: changing it needs the human's yes (agent-safety)." % (rel, stands))
+                return "deny", ("%s is %s: agents never modify, delete or move it." % (rel, stands))
+            try:
+                m_rel = os.path.relpath(full, self._main_dir_real).replace(os.sep, "/")
+            except ValueError:
+                m_rel = ""
+            m_parts = [x.lower() for x in m_rel.split("/")] if m_rel else []
+            if m_parts[:3] == ["agentkit", ".local", "backups"] and self.on("snapshots"):
+                if deleting or verb == "mv-from":
+                    return "ask", ("%s is part of the snapshots `uak backup` keeps (the way back when a change goes "
+                                   "wrong): deleting or moving it needs the human's yes (agent-safety)." % m_rel)
+                if (len(m_parts) == 4 and m_parts[3] == "index.jsonl") or os.path.isfile(full):
+                    return "deny", ("%s is a snapshot `uak backup` took (or its index): agents never change one." % m_rel)
+            if kit_on and m_parts[:1] == ["agentkit"] and len(m_parts) > 1 and (
+                    m_parts[1] in KIT_GENERATED_DIRS or (len(m_parts) == 2 and m_parts[1] in KIT_GENERATED_FILES) or
+                    (m_parts[1] == ".local" and len(m_parts) >= 3 and (
+                        m_parts[2] == KIT_HISTORY_DIR or m_parts[2] in KIT_LOCAL_FILES or
+                        m_parts[2].startswith(KIT_CODE_PREFIX)))):
+                return "deny", ("%s is part of AgentKit in the main repository: agents never change it." % m_rel)
         ws_rel = self.rel_ws(full)
         if kit_on and ((inside and len(parts) == 1 and lower_parts[0].startswith("ue_agentkit_setup") and
                         lower_parts[0].endswith(".cmd")) or
@@ -16880,8 +18352,9 @@ class HookPolicy(object):
         if not targets or not any(re.search(r"[*?\[{$`%]", t) or "*>" in v for v, t in targets):
             return []
         variables, guessed = {}, set()
-        for text in [call.command] + nested_commands(call.command)[:8]:
-            found, unsure = line_variables(text)
+        powershell = _is_powershell_call(call)
+        for text in [call.command] + nested_commands(call.command, powershell=powershell)[:8]:
+            found, unsure = line_variables(text, powershell=powershell)
             for name, values in found.items():
                 if name in ("_", "psitem") and name in variables:
                     values = variables[name] + [v for v in values if v not in variables[name]]
@@ -17304,16 +18777,16 @@ class HookPolicy(object):
         return self._editor_ports
 
     def _strict_editor_shell(self, call):
-        """Strict delegation and the editor link from a shell: `uak py -c CODE` and `uak console COMMAND` (a line
-        whose text names a change is asked about; a script file is not read: the shell check is a seatbelt, see the
-        note on read-only roles), and a command that talks to the editor's MCP port itself (curl, Invoke-WebRequest:
-        the hook cannot see what it sends). (decision, reason) or None."""
+        """Strict delegation and the editor link from a shell: `uak py -c CODE`, `uak console COMMAND`, `uak save`,
+        `uak editor close|restart --save`, `uak graph-selftest --keep`, `uak mcp-proxy`, and a command that talks to
+        the editor's MCP port itself (curl, Invoke-WebRequest: the hook cannot see what it sends). (decision, reason)
+        or None."""
         if not self._strict_gates(call):
             return None
         who = ("this is %s" % (call.who or "an unnamed subagent")) if call.subagent else \
             "the Director does not either"
-        powershell = call.tool.lower() == "powershell"
-        texts = [call.command] + nested_commands(call.command)
+        powershell = _is_powershell_call(call)
+        texts = [call.command] + nested_commands(call.command, powershell=powershell)
         changes = ("Delegation is strict in this project: only the uak-* specialists change the project, by file or "
                    "through the editor, and %s. This command runs editor Python or a console command (`uak py -c`, "
                    "`uak console`) whose text looks like it changes something (a save, set, create, delete or the "
@@ -17326,15 +18799,20 @@ class HookPolicy(object):
                                    "project, by file or through the editor, and %s. `uak mcp-proxy` passes MCP calls "
                                    "on to the editor, and the hook cannot see what this command feeds it. If it only "
                                    "reads, the human can allow it; a change goes to a specialist." % who)
+                if code and code[0] == "save":
+                    return "ask", ("Delegation is strict in this project: only the uak-* specialists change the "
+                                   "project, by file or through the editor, and %s. `%s` saves or keeps editor asset "
+                                   "changes. If this is intentional, the human can allow it; project changes go to a "
+                                   "specialist." % (who, code[1]))
                 if code and (script_changes(code[1]) if code[0] == "py" else console_changes(code[1])):
                     return "ask", changes % who
             # the second test, on the raw text of each command (not one whose words are text: grep, echo, git ...)
             joined = _join_continued(text)
-            for _sep, seg in shell_segments(joined):
+            for _sep, seg in shell_segments(joined, powershell):
                 m = _UAK_EDITOR_TEXT_RX.search(seg)
                 if not m:
                     continue
-                first = _command_words(_shell_words(seg)[0])[:1]
+                first = _command_words(_shell_words(seg, powershell)[0])[:1]
                 if first and (_program_name(first[0]) in _MENTION_COMMANDS or
                               _program_name(first[0]) in _TEXT_COMMANDS):
                     continue
@@ -17377,7 +18855,9 @@ class HookPolicy(object):
             return ""
         listed = cfg_get(self.p.config, "roles.readonly")
         known = isinstance(listed, list)
-        by_kit = name[len(SPECIALIST_PREFIX):] in (listed if known else READONLY_ROLE_IDS)
+        role_id = name[len(SPECIALIST_PREFIX):].lower()
+        listed_low = [str(x).lower() for x in listed] if known else list(READONLY_ROLE_IDS)
+        by_kit = role_id in listed_low
         if call.format != "claude":
             return name if by_kit else ""
         try:
@@ -17387,7 +18867,8 @@ class HookPolicy(object):
         if not text.startswith("---"):
             return name if by_kit else ""
         head = text.split("\n---", 1)[0]
-        if re.search(r"^disallowedTools:.*\bWrite\b", head, re.M):
+        if re.search(r"^disallowedTools:[^\n]*\bWrite\b|^disallowedTools:[ \t]*\n(?:[ \t]+-[ \t]+[^\n]+\n)*?[ \t]+-[ \t]+Write\b",
+                     head, re.M):
             return name
         return name if known and by_kit else ""
 
@@ -17476,7 +18957,7 @@ class HookPolicy(object):
         if readonly_mcp_editor_tool(tool):
             return "deny", ("%s may use the MCP server %s only to read, but %s is a tool of the Unreal editor's MCP "
                             "server, and the editor stays closed to read-only roles.%s" % (role, server, tool, tail))
-        if call.kind == "edit":
+        if call.kind == "edit" or _mcp_looks_write(tool):
             return "deny", ("%s may use the MCP server %s only to read (the owner allowed it at setup), and %s looks "
                             "like it creates or changes something there, which a read-only role never does. Report "
                             "what should change to the Director instead (agent-safety)." % (role, server, tool))
@@ -17529,6 +19010,9 @@ class HookPolicy(object):
             granted = self.readonly_mcp_grant(call, role)
             if granted:
                 return granted
+            if _mcp_looks_write(call.mcp_tool or call.tool):
+                return "deny", ("%s: %s of the MCP server %s looks like it creates or changes something, which a "
+                                "read-only role never does.%s" % (who, call.mcp_tool or call.tool, call.mcp_server, tail))
             # not the editor's server as far as the project's MCP config says: the hook cannot know whether this
             # tool changes anything, so a read-only role does not call it on its own
             allowed = self.readonly_mcp_names()
@@ -17548,43 +19032,39 @@ class HookPolicy(object):
                             "read-only.%s" % (who, call.tool, tail))
         is_ps = _is_powershell_call(call)
         cwd = call.cwd if call.cwd and os.path.isdir(call.cwd) else self.p.dir
-        targets = _ps_slashes(call, shell_write_targets(call.command, cwd))
+        targets = _ps_slashes(call, shell_write_targets(call.command, cwd, powershell=is_ps))
         if targets:
             return "deny", "%s: this command writes or deletes %s.%s" % (
                 who, ", ".join(sorted(set(t for _v, t in targets)))[:300], tail)
-        bulk = bulk_delete(call.command)
+        bulk = bulk_delete(call.command, powershell=is_ps)
         if bulk:
             return "deny", "%s: this command deletes files: %s.%s" % (who, bulk, tail)
         # outside quotes only: a search pattern such as grep "git push" is not the command
-        plain = _unquoted(_join_continued(call.command))
+        plain = _unquoted(_join_continued(call.command), is_ps)
         for name, rx in VCS_ASK_RULES:
             if rx.search(plain):
                 return "deny", "%s: this command does %s.%s" % (who, name, tail)
+        ro_texts = [call.command] + nested_commands(call.command, powershell=is_ps)
+        ro_cmds = [words for t in ro_texts for words in line_commands(t, is_ps)]
         if _undoes_task(plain) or _CLEAR_LOG_RX.search(plain) or _CLEAR_HISTORY_RX.search(plain) or \
-                READONLY_BIT_RULE[1].search(plain):
+                READONLY_BIT_RULE[1].search(plain) or any(uak_guarded_commands(w) for w in ro_cmds):
             return "deny", "%s: this command changes files or AgentKit's records.%s" % (who, tail)
         # 6.2: setup writes files, whatever its options (a run that writes nothing, such as --dry-run, passes)
-        if any(setup_run_words(words) for t in [call.command] + nested_commands(call.command)
-               for words in line_commands(t, is_ps)):
+        if any(setup_run_words(words) for words in ro_cmds):
             return "deny", "%s: this command runs AgentKit setup, which writes files.%s" % (who, tail)
-        changes_mcp = mcp_config_command([call.command] + nested_commands(call.command), is_ps)
+        changes_mcp = mcp_config_command(ro_texts, is_ps)
         if changes_mcp:
             return "deny", "%s: this command does %s.%s" % (who, changes_mcp, tail)
-        if encoded_powershell(call.command):
+        if encoded_powershell(call.command, powershell=is_ps):
             return "ask", ("%s and this command runs an encoded PowerShell command, which the hook cannot read: the "
                            "human decides." % who)
         seen = {}
         decision, why = readonly_shell_verdict(call.command, powershell=is_ps, cwd=cwd, context=seen)
-        if decision is None and seen.get("python"):
-            # 7.1 (the owner's request): every command of the line is on the read-only list and its Python only
-            # reads, so the agent program is told to run it without asking the human (Claude Code would ask about
-            # each `python -c ...` by itself)
-            call.approved = "AgentKit: %s runs Python that only reads here (nothing is changed)." % role
         if decision == "deny":
             return "deny", "%s: %s.%s" % (who, why, tail)
         if decision == "ask" and re.match(r"^(?:its Python|the Python file|it runs (?:the )?Python|`python)", why):
-            return "ask", ("%s and %s: the human decides. (Python that only reads files and prints is not asked "
-                           "about.)" % (who, why))
+            return "ask", ("%s and %s: the human decides. (Simple read-only Python is not flagged by AgentKit, "
+                           "and your agent's own permission prompt still applies.)" % (who, why))
         if decision == "ask":
             return "ask", ("%s and %s, so it may change files: the human decides. Read-only roles run read-only "
                            "commands: file listing and search, git/p4/cm status, diff and log, and the uak commands "
@@ -17624,8 +19104,9 @@ class HookPolicy(object):
         """False for a call that plainly only reads (a read-only shell line, an editor call that only reads)."""
         try:
             if call.kind == "shell":
-                return readonly_shell_verdict(call.command or "", _is_powershell_call(call),
-                                              call.cwd)[0] is not None or bool(shell_write_targets(call.command or ""))
+                ps = _is_powershell_call(call)
+                return readonly_shell_verdict(call.command or "", ps, call.cwd)[0] is not None or \
+                    bool(shell_write_targets(call.command or "", call.cwd, powershell=ps))
             if call.kind == "editor" or (call.mcp_server and self.is_editor_call(call)):
                 return self.editor_call_effect(call)[0] not in ("read", "gate")
         except (ValueError, IndexError, RecursionError):
@@ -17709,6 +19190,29 @@ class HookPolicy(object):
                                 "(agent-safety)." % (who, call.tool))
             return None
 
+        if low == "taskstop":
+            if ro or hk:
+                who = ro or hk
+                return "deny", ("%s cannot stop background tasks or agents (TaskStop): report back to the Director "
+                                "instead (agent-safety)." % who)
+            if is_child:
+                tid = _norm_actor_id(inp.get("task_id") or inp.get("taskId") or inp.get("id") or
+                                     inp.get("agent_id") or "")
+                own_aid = _norm_actor_id(getattr(call, "actor_id", ""))
+                if tid and tid != own_aid and _find_child(_read_subagents(self.p), tid):
+                    who = call.who or "this subagent"
+                    return "deny", ("%s cannot stop another subagent (`%s`) with TaskStop: only the Director manages "
+                                    "subagents (agent-safety)." % (who, tid))
+            return None
+
+        if low == "enterworktree":
+            if is_child or ro or hk:
+                who = ro or hk or call.who or "this subagent"
+                return "deny", ("%s cannot create or enter git worktrees (EnterWorktree): report back to the Director "
+                                "instead (agent-safety)." % who)
+            return "ask", ("EnterWorktree creates an isolated git worktree of this repository: the human decides "
+                           "(agent-safety).")
+
         if low == "manage_subagents":
             action = str(inp.get("Action") or inp.get("action") or "").strip().lower()
             if action in ("kill", "kill_all") and (is_child or ro or hk):
@@ -17744,7 +19248,8 @@ class HookPolicy(object):
                 return best if best[0] else None
             return None
 
-        if low in ("schedule", "create_trigger", "update_trigger", "delete_trigger", "run_workflow"):
+        if low in ("schedule", "create_trigger", "update_trigger", "delete_trigger", "run_workflow",
+                   "croncreate", "remotetrigger", "schedulewakeup"):
             if is_child or ro or hk:
                 who = ro or hk or call.who or "this subagent"
                 return "deny", ("%s cannot schedule, change, or delete tasks or run workflows (%s): report back to "
@@ -17913,11 +19418,49 @@ class HookPolicy(object):
             return True
         return self.in_own_dirs(full)
 
+    @staticmethod
+    def _has_trunc_redirect(command, powershell=False):
+        """True when `command` has a truncating `>` or `>|` output redirection (not `>>` append and not `>&2` dup)
+        outside quotes."""
+        ps = bool(powershell)
+        esc = "\\`" if ps else "\\"
+        text = str(command or "")
+        quote, i, n = "", 0, len(text)
+        while i < n:
+            c = text[i]
+            if quote:
+                if quote == '"' and c in esc and i + 1 < n:
+                    i += 2
+                    continue
+                if c == quote:
+                    quote = ""
+                i += 1
+                continue
+            if c in ("'", '"'):
+                quote = c
+                i += 1
+                continue
+            if not ps and c == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if c == ">":
+                if text.startswith(">>", i):
+                    i += 2
+                    continue
+                m = re.match(r">(?:\|)?(&(?:\d+|-))?", text[i:])
+                if m and not m.group(1):
+                    return True
+                i += m.end() if m else 1
+                continue
+            i += 1
+        return False
+
     def _decide_housekeeper(self, call, role):
-        """7.96: the Housekeeper tidies notes, memory and scratch files and nothing else: its file tools write only
-        in its area (in_housekeeping); its shell runs read-only commands, deletes files of its area by name and
+        """7.96 / 10.55: the Housekeeper tidies notes, memory and scratch files and nothing else: its file tools write
+        only in its area (in_housekeeping); its shell runs read-only commands, deletes files of its area by name and
         snapshots them with `uak backup`; the kit's own records (touched log, overlay history, hand-off items) are
-        the Director's to clear; it never uses the editor or any other MCP server. Everything else is denied, whatever its agent file or AgentKit/custom/ says."""
+        the Director's to clear; it never uses the editor or any other MCP server. Everything else is denied, whatever
+        its agent file or AgentKit/custom/ says."""
         tail = (" The Housekeeper only tidies the project notes, the agents' memory, the scratch folder and setup's "
                 ".agentkit-new copies; other work goes back to the Director.")
         if call.mcp_server or self.is_editor_call(call):
@@ -17937,32 +19480,73 @@ class HookPolicy(object):
         if call.agent == "codex" and not (call.command or "").strip():
             return "deny", ("%s: this %s call has no readable command text, so the hook cannot check it.%s"
                             % (role, call.tool, tail))
+        powershell = _is_powershell_call(call)
         cwd = call.cwd if call.cwd and os.path.isdir(call.cwd) else self.p.dir
-        if _CLEAR_LOG_RX.search(call.command) or _CLEAR_HISTORY_RX.search(call.command) or \
-                _HOUSEKEEPER_UAK_RX.search(call.command):
+        hk_texts = [call.command] + nested_commands(call.command, powershell=powershell)
+        hk_cmds = [words for t in hk_texts for words in line_commands(t, powershell)]
+        hk_guarded = set()
+        for words in hk_cmds:
+            hk_guarded.update(uak_guarded_commands(words))
+        if (hk_guarded & {"clear-log", "clear-history", "handoff-clear"}) or \
+                (not hk_cmds and (_CLEAR_LOG_RX.search(call.command) or _CLEAR_HISTORY_RX.search(call.command) or
+                                  _HOUSEKEEPER_UAK_RX.search(call.command))):
             return "deny", ("%s: the kit's own records (the touched-files log, the overlay window's history, the "
                             "hand-off note's open items) are not the Housekeeper's: the Director runs that command "
                             "itself when the human chose it.%s" % (role, tail))
-        targets = _ps_slashes(call, shell_write_targets(call.command, cwd))
+        targets = _ps_slashes(call, shell_write_targets(call.command, cwd, powershell=powershell))
         outside = [t for _v, t in targets if not self.in_housekeeping(self._abs(t, cwd))]
         if outside:
             return "deny", "%s: this command writes or deletes %s.%s" % (role, ", ".join(outside[:5]), tail)
+        # Enforce owner never_touch / ask_first and protect all project notes (including nested notes/**) from shell
+        # deletion or truncating overwrite (`>` / `>|` / truncate / Set-Content); plain `>>` append stays allowed.
+        has_trunc = self._has_trunc_redirect(call.command, powershell)
+        owner_verdicts = []
+        for v, t in targets:
+            full_t = self._abs(t, cwd)
+            rel_t = self.rel(full_t).lower()
+            if (rel_t == "agentkit/custom/notes.md" or rel_t.startswith("agentkit/custom/notes/")) and \
+                    (v != "redirect" or has_trunc):
+                return "deny", ("%s: it never deletes or overwrites a project notes file from the shell (%s): edit "
+                                "notes with its file tools, and a file that would be empty keeps one line saying "
+                                "what it is for.%s" % (role, self.rel(full_t), tail))
+            going = v in DELETE_VERBS or v.startswith("mv-from")
+            try:
+                mine = self.owner_says(t, cwd, going=going)
+            except (ValueError, OSError):
+                mine = None
+            if mine:
+                owner_verdicts.append(mine)
+        owner_best = self._strongest(owner_verdicts)
+        if owner_best[0] == "deny":
+            return owner_best
         named = "Delete the files the human chose, one by one by name.%s" % tail
-        if bulk_delete(call.command):
+        if bulk_delete(call.command, powershell=powershell):
             return "deny", "%s: this command deletes files it does not name (a search or a pipe). %s" % (role, named)
-        if any(name == "recursive delete" and rx.search(call.command) for name, rx in VCS_ASK_RULES):
+        scan_txt = _vcs_scan_text(call.command, powershell)
+        if any(name == "recursive delete" and rx.search(scan_txt) for name, rx in VCS_ASK_RULES) or \
+                any(vcs_ask_words(w, cwd=cwd) == "recursive delete" for w in hk_cmds):
             return "deny", "%s: this command deletes a whole folder. %s" % (role, named)
-        powershell = _is_powershell_call(call)
         deletes = 0
-        for words in line_commands(call.command, powershell):
-            verb = _plain_verb(words[0]).lower() if words else ""
+        cur_cwd = cwd
+        for _sep, seg in shell_segments(call.command, powershell):
+            raw_words, _redirs, _quoted = _shell_words(seg, powershell)
+            words = _command_words(raw_words)
+            if not words:
+                continue
+            verb = _plain_verb(words[0]).lower()
+            if verb in ("cd", "chdir", "pushd", "set-location", "sl", "push-location"):
+                ops = [t for t in words[1:] if not t.startswith("-")]
+                if ops and not re.search(r"[$`%]", ops[0]):
+                    cand = ops[0] if os.path.isabs(ops[0]) else os.path.join(cur_cwd, ops[0])
+                    cur_cwd = os.path.normpath(cand)
+                continue
             if verb in DELETE_VERBS or verb in ("remove-item", "ri"):
                 if [w for w in words[1:] if not w.startswith("-") and re.search(r"[*?\[$`{]", w)]:
                     return "deny", ("%s: this command deletes files by a wildcard or a variable, so the files are "
                                     "not named. %s" % (role, named))
-                notes = [w for w in words[1:] if not w.startswith("-") and
-                         re.match(r"^agentkit/custom/notes(?:\.md|/[^/]+\.md)$",
-                                  self.rel(self._abs(w, cwd)).lower())]
+                notes = [w for w in words[1:] if not w.startswith("-") and (
+                         self.rel(self._abs(w, cur_cwd)).lower() == "agentkit/custom/notes.md" or
+                         self.rel(self._abs(w, cur_cwd)).lower().startswith("agentkit/custom/notes/"))]
                 if notes:
                     return "deny", ("%s: it never deletes a whole notes file (%s): it shortens it, and a file that "
                                     "would be empty keeps one line saying what it is for.%s" % (role, notes[0], tail))
@@ -17979,13 +19563,14 @@ class HookPolicy(object):
                 files = [x for x in args[1:] if not x.startswith("-")]
                 flags = [x for x in args[1:] if x.startswith("-")]
                 if files and not [f for f in flags if f not in ("--json", "--dry-run")] and \
-                        all(self.in_housekeeping(self._abs(f, cwd)) for f in files):
+                        all(self.in_housekeeping(self._abs(f, cur_cwd)) for f in files):
                     continue
-            import shlex
-            v = readonly_shell_verdict(" ".join(shlex.quote(w) for w in words), powershell=powershell, cwd=cwd)
+            v = readonly_shell_verdict(seg, powershell=powershell, cwd=cur_cwd)
             if v[0]:
                 return "deny", ("%s: %s. It runs read-only commands, deletes files of its area by name, and edits "
                                 "notes and memory with its file tools.%s" % (role, v[1], tail))
+        if owner_best[0]:
+            return owner_best
         if deletes and targets:
             # every target is in its area and every other part of the line only reads: a scratch file or an
             # .agentkit-new copy the human chose (the uak-cleanup skill) is deleted without a second question
@@ -18026,6 +19611,19 @@ class HookPolicy(object):
         return "deny", ("AgentKit's hook cannot read which files the patch of %s changes, so it was not run and "
                         "nothing was changed. %s" % (what, how))
 
+    @staticmethod
+    def _clears_readonly_bit(words):
+        if not words:
+            return False
+        verb = _plain_verb(words[0])
+        if verb == "attrib":
+            return any(w.lower() == "-r" for w in words[1:])
+        if verb == "chmod":
+            return any(re.match(r"^(?:[ugoa]*\+w|[0-7]*[2367][0-7]{0,2})$", w) for w in words[1:])
+        if verb == "set-itemproperty":
+            return any("isreadonly" in w.lower() for w in words[1:])
+        return False
+
     def _decide_other(self, call):
         """decide() for the main agent and the specialists, for every call that is not the editor's."""
         unread_on = self.on("unreadable-changes")
@@ -18039,16 +19637,17 @@ class HookPolicy(object):
         patched = getattr(call, "shell_patch_paths", None)
         if call.kind == "shell" and patched is not None and not patched and unread_on:
             return self._patch_unreadable(call, "this command")
+        patch_verdict = (None, "")
         if call.kind == "shell" and patched:
             verbs = getattr(call, "shell_patch_verbs", {})
-            best = self._strongest([self.classify_path(x, call.cwd, verb=verbs.get(x)) for x in patched])
-            if best[0] == "deny":
-                return best
+            p_best = self._strongest([self.classify_path(x, call.cwd, verb=verbs.get(x)) for x in patched])
+            if p_best[0] == "deny":
+                return p_best
             strict = self._strict(call, patched)
             if strict:
                 return strict
-            if best[0]:
-                return best         # a file the patch deletes or moves: asked about as that delete or move is
+            if p_best[0]:
+                patch_verdict = p_best      # keep "ask" so a chained "deny" write in the same shell line still wins
         if call.kind == "edit":
             best = self._strongest([(self.on("mcp-servers") and self.uproject_mcp_edit(call)) or (None, "")] +
                                    [self.classify_path(x, call.cwd, verb=getattr(call, "path_verbs", {}).get(
@@ -18066,10 +19665,12 @@ class HookPolicy(object):
                 return "ask", ("AgentKit's hook cannot read the command inside this %s call (no command/cmd/code "
                                "text found), so it cannot check it against the project's rules: the human decides."
                                % call.tool)
+            powershell = _is_powershell_call(call)
             cwd = call.cwd if call.cwd and os.path.isdir(call.cwd) else self.p.dir
             where = []
-            targets = _ps_slashes(call, shell_write_targets(call.command, cwd, where=where))
-            best = self._strongest([self.classify_path(t, call.cwd, verb=v, shell=True) for v, t in targets] +
+            targets = _ps_slashes(call, shell_write_targets(call.command, cwd, where=where, powershell=powershell))
+            best = self._strongest([patch_verdict] +
+                                   [self.classify_path(t, call.cwd, verb=v, shell=True) for v, t in targets] +
                                    self.target_decisions(call, targets, where))
             if best[0] == "deny":
                 return best
@@ -18079,18 +19680,19 @@ class HookPolicy(object):
             if strict:
                 return strict
             # the line itself, and the command text that Start-Process, pwsh -Command, cmd /c or bash -c in it run
-            texts = [call.command] + nested_commands(call.command)
+            texts = [call.command] + nested_commands(call.command, powershell=powershell)
             # a line continued in the middle of a word (git pu\<new line>sh): the shell glues the two halves
             glued = re.sub(r"(?<=\S)[\\`^]\r?\n(?=\S)", "", call.command)
             if glued != call.command:
-                texts += [glued] + nested_commands(glued)
-            powershell = _is_powershell_call(call)
+                texts += [glued] + nested_commands(glued, powershell=powershell)
             commands = [words for t in texts for words in line_commands(t, powershell)]
-            vcs = [name for name, rx in VCS_ASK_RULES if any(rx.search(t) for t in texts)] + \
-                [name for name in (vcs_ask_words(words) for words in commands) if name]
+            vcs_texts = [_vcs_scan_text(t, powershell) for t in texts]
+            vcs = [name for name, rx in VCS_ASK_RULES if any(rx.search(vt) for vt in vcs_texts)] + \
+                [name for name in (vcs_ask_words(words, cwd=cwd) for words in commands) if name]
             if not vcs:
                 # the same verbs behind any first words, in quoted text that is run later, in a here-document
-                vcs = [name for name in (vcs_ask_anywhere(words) for t in texts for words in command_word_lists(t))
+                vcs = [name for name in (vcs_ask_anywhere(words, cwd=cwd) for vt in vcs_texts
+                                         for words in command_word_lists(vt, powershell=powershell))
                        if name][:1]
             if vcs and self.on("version-control"):
                 return "ask", ("This command does %s, which always needs the human's yes first (agent-safety). "
@@ -18106,20 +19708,24 @@ class HookPolicy(object):
                 return "ask", ("This command does %s: it changes which MCP servers the agents can call, the editor "
                                "link among them, so it needs the human's yes first (agent-safety). Afterwards "
                                "`uak doctor` shows what the agents really use." % changes_mcp)
-            bulk = bulk_delete(call.command)
+            bulk = bulk_delete(call.command, powershell=powershell)
             if bulk and self.on("bulk-delete"):
                 return "ask", ("This command deletes files it does not name (%s): a bulk delete always needs the "
                                "human's yes first (agent-safety). List the files first, then state what it deletes, "
                                "why, and how to undo it." % bulk)
-            if unread_on and encoded_powershell(call.command):
+            if unread_on and encoded_powershell(call.command, powershell=powershell):
                 return "ask", ("This command runs an encoded PowerShell command (-EncodedCommand), which the hook "
                                "cannot read: write the command out instead, or get the human's yes (agent-safety).")
-            unq_texts = [_unquoted(_join_continued(t)) for t in texts]
-            if self.on("snapshots") and any(_undoes_task(u) for u in unq_texts):
+            guarded_tags = set()
+            for words in commands:
+                guarded_tags.update(uak_guarded_commands(words))
+            unq_texts = [_unquoted(_join_continued(t), powershell) for t in texts]
+            if self.on("snapshots") and ("restore-task" in guarded_tags or
+                                         (not commands and any(_undoes_task(u) for u in unq_texts))):
                 return "ask", ("This command puts back every file snapshotted during the current task, throwing away "
                                "the task's work on them: that is the human's call (agent-safety). Show them "
                                "`uak backup --restore --task --dry-run` first.")
-            for target in restore_targets(call.command):
+            for target in restore_targets(call.command, powershell=powershell):
                 # 6.9: a restore writes over its file, so it gets that file's answer (an asset stays restorable:
                 # putting back its snapshot is what `uak backup` is for)
                 # 7.1: under strict delegation the Director does not put files back either (it is a change)
@@ -18137,19 +19743,23 @@ class HookPolicy(object):
                 verdict, why = self.classify_path(target, call.cwd)
                 if verdict in ("deny", "ask"):
                     return verdict, "`uak backup --restore` would put an older copy over it. " + why
-            if self.on("snapshots") and any(_BACKUP_KEEP_RX.search(u) for u in unq_texts):
+            if self.on("snapshots") and ("backup-keep" in guarded_tags or
+                                         (not commands and any(_BACKUP_KEEP_RX.search(u) for u in unq_texts))):
                 return "ask", ("This command sets how many snapshots `uak backup` keeps (--keep): with a small number "
                                "it deletes the older snapshots, the way back when a change goes wrong, so it needs "
                                "the human's yes (agent-safety).")
-            if self.on("kit-files") and any(_CLEAR_LOG_RX.search(u) for u in unq_texts):
+            if self.on("kit-files") and ("clear-log" in guarded_tags or
+                                         (not commands and any(_CLEAR_LOG_RX.search(u) for u in unq_texts))):
                 return "ask", ("This command deletes the touched-files log, the hooks' record of what every agent "
                                "changed: that is the human's call (`uak touched --new-task` starts a new task and "
                                "keeps the log).")
-            if self.on("kit-files") and any(_CLEAR_HISTORY_RX.search(u) for u in unq_texts):
+            if self.on("kit-files") and ("clear-history" in guarded_tags or
+                                         (not commands and any(_CLEAR_HISTORY_RX.search(u) for u in unq_texts))):
                 return "ask", ("This command deletes the history of earlier tasks that the overlay window keeps for "
                                "the human: that is the human's call.")
-            if self.vcs_kind == "perforce" and any(READONLY_BIT_RULE[1].search(u) for u in unq_texts) and \
-                    self.on("version-control"):
+            if self.vcs_kind == "perforce" and self.on("version-control") and (
+                    any(READONLY_BIT_RULE[1].search(u) for u in unq_texts) or
+                    any(self._clears_readonly_bit(w) for w in commands)):
                 return "ask", ("This command does %s, which always needs the human's yes first (agent-safety)."
                                % READONLY_BIT_RULE[0])
             popup_destr = next((w for w in (editor_popup_destructive_words(words) for words in commands) if w), "")
@@ -18449,6 +20059,11 @@ def hook_host_states(project):
             user = claude_user_settings()
             docs = [claude_settings_doc(user)] + docs
             named = ["%s (your own Claude Code settings, which count for every project)" % user] + named
+        elif agent == "qwen":
+            qpath = os.path.join(os.path.expanduser("~"), ".qwen", "settings.json")
+            if os.path.isfile(qpath):
+                docs = [_hooks_doc(qpath)] + docs
+                named = ["%s (your own Qwen Code settings, which count for every project)" % qpath] + named
         elif agent == "antigravity":
             gpath = os.path.join(os.path.expanduser("~"), ".gemini", "config", "hooks.json")
             if os.path.isfile(gpath):
@@ -18773,21 +20388,35 @@ def _hook_failed_answer(agent, event, what, unreadable=False):
         print(json.dumps({"permissionDecision": "ask", "permissionDecisionReason": reason}))
     elif event == "pre-tool" and fmt == "antigravity":
         print(json.dumps({"decision": "force_ask", "reason": reason}))
+    elif fmt == "cursor" and event == "prompt":
+        print('{"continue": true}')
     elif fmt in EMPTY_JSON_FORMATS:
         print("{}")
     sys.stdout.flush()
 
 
-def _resolve_ask(call, decision, reason):
+def _resolve_ask(call, decision, reason, readonly=False):
     """Hosts without a native "ask" decision: ask becomes a deny that says how to get the human's yes, and a shell
-    command carrying HUMAN_OK_MARKER (the human agreed in chat) is allowed and logged as an override."""
+    command carrying HUMAN_OK_MARKER (POSIX `UAK_HUMAN_OK=1`, PowerShell `$env:UAK_HUMAN_OK=1;`, or cmd `set
+    UAK_HUMAN_OK=1 &&`) is allowed and logged as an override. Read-only roles can never self-override (M17)."""
     if decision != "ask" or call.native_ask:
         return decision, reason, False
-    if call.kind == "shell" and call.command.lstrip().startswith(HUMAN_OK_MARKER):
+    if readonly or getattr(call, "subagent_readonly", False):
+        return "deny", reason + (
+            " This host cannot prompt the human from a hook, and read-only roles cannot override this check: "
+            "report what you need to the Director or the human in chat."), False
+    if call.kind == "shell" and (getattr(call, "human_ok", False) or _strip_human_ok_prefix(call.command)[0]):
         return "allow", "", True
     if call.kind == "shell":
+        if _is_powershell_call(call):
+            pfx_hint = "`$env:%s; ` (PowerShell) or `%s ` (bash)" % (HUMAN_OK_MARKER, HUMAN_OK_MARKER)
+        elif IS_WINDOWS:
+            pfx_hint = "`%s ` (bash), `$env:%s; ` (PowerShell), or `set %s && ` (cmd)" % (
+                HUMAN_OK_MARKER, HUMAN_OK_MARKER, HUMAN_OK_MARKER)
+        else:
+            pfx_hint = "`%s `" % HUMAN_OK_MARKER
         reason += (" This host cannot prompt the human from a hook, so ask them in chat; when they say yes, run the "
-                   "command again with `%s ` in front of it (the hook records that override)." % HUMAN_OK_MARKER)
+                   "command again with %s in front of it (the hook records that override)." % pfx_hint)
     elif "Spawning extra agents" in reason:
         reason += (" This host cannot prompt the human from a hook, so ask them in chat; use an installed uak-* "
                    "specialist, or set \"Spawning extra agents\" to Always allow on the Project rules page of the "
@@ -18844,18 +20473,32 @@ def start_folder_note(project, cwd):
             "and the rules are written from %s." % (here, ws, extra, ws))
 
 
+def _uak_cmd_path(project, cwd=None):
+    """Project-relative launcher path (`AgentKit/tools/uak`, or `<proj>/AgentKit/tools/uak` from a parent workspace)."""
+    base = os.path.join(project.agentkit_dir, "tools", "uak")
+    if cwd:
+        try:
+            rel = os.path.relpath(base, cwd).replace("\\", "/")
+            if rel and not rel.startswith(".."):
+                return rel
+        except ValueError:
+            pass
+    return "AgentKit/tools/uak"
+
+
 def _session_context(project, session=None, crashes=None, cwd=None):
     """Short context for the start of a session: what the hooks enforce, delegation, VCS login, editor state, new
     crashes since the last session, the task timer. Its first line is the sign that the hooks run at all: the
     instructions tell an agent that did not get it to stop and tell the human (hooks load only in some folders)."""
     session = load_session(project) if session is None else session
+    uak_bin = _uak_cmd_path(project, cwd)
     lines = ["UE AgentKit %s hooks are active for this project." % UAK_VERSION]
     note = start_folder_note(project, cwd)
     if note:
         lines.append(note)
     if shown_crashes(crashes):
-        lines.append("NEW CRASH not looked at yet: %s. Run `uak logs --crash` first (error and call stack; it marks "
-                     "them seen) and tell the human before anything else." % "; ".join(crash_lines(crashes)))
+        lines.append("NEW CRASH not looked at yet: %s. Run `%s logs --crash` first (error and call stack; it marks "
+                     "them seen) and tell the human before anything else." % ("; ".join(crash_lines(crashes)), uak_bin))
     delegation = str(cfg_get(project.config, "delegation") or "flexible")
     autonomy = str(cfg_get(project.config, "autonomy") or "balanced")
     spawn_agents = str(cfg_get(project.config, "spawn_agents") or "ask").strip().lower()
@@ -18880,14 +20523,14 @@ def _session_context(project, session=None, crashes=None, cwd=None):
     if not off:
         lines.append("Hooks deny edits to binary assets, build products, Saved/, engine files and AgentKit's generated "
                      "files, ask before a version control command that publishes or throws work away (and before one "
-                     "they do not know to be harmless), and log touched files (`uak touched`).")
+                     "they do not know to be harmless), and log touched files (`%s touched`)." % uak_bin)
     else:
-        lines.append("Hooks enforce the project's active rules and log touched files (`uak touched`); switched off "
-                     "for this project: %s (`uak rules` lists what is active)."
-                     % ", ".join(hook_rule_name(r) for r in off))
+        lines.append("Hooks enforce the project's active rules and log touched files (`%s touched`); switched off "
+                     "for this project: %s (`%s rules` lists what is active)."
+                     % (uak_bin, ", ".join(hook_rule_name(r) for r in off), uak_bin))
     if any(rules["lists"].get(k) for k in CUSTOM_RULE_LISTS):
-        lines.append("Owner project rules are active (`uak rules` lists never-touch/ask-first paths and commands; "
-                     "prompts from them are intentional, not kit bugs).")
+        lines.append("Owner project rules are active (`%s rules` lists never-touch/ask-first paths and commands; "
+                     "prompts from them are intentional, not kit bugs)." % uak_bin)
     if project.config_error:
         # 7.1: said at the start, not only when the first change is asked about
         lines.append("AgentKit/project.json cannot be read (%s): until the human re-runs AgentKit setup, the hooks "
@@ -18913,12 +20556,13 @@ def _session_context(project, session=None, crashes=None, cwd=None):
         pass
     if overlay_on(project):
         # 6.3: the status line is asked for here (and in the role files), not in the root guide, which has no room
-        lines.append("The owner watches the overlay window. At the start of each step of a task run `uak now "
+        lines.append("The owner watches the overlay window. At the start of each step of a task run `%s now "
                      "\"<what, 3 to 8 plain words>\" --why \"<why, up to 12 plain words>\"` (no file paths, no "
-                     "jargon; not for every file, not for a quick answer).")
-    lines.append("Task timer: %s. Start a new task with `uak start \"<task name>\"`; `uak touched --summary` "
-                 "gives the time and specialist runs for the report (the touched-files list)."
-                 % ("since %s" % session["task_started"] if session.get("task_started") else "starts now"))
+                     "jargon; not for every file, not for a quick answer)." % uak_bin)
+    lines.append("Task timer: %s. Start a new task with `%s start \"<task name>\"`; `%s touched --summary` "
+                 "gives the time and specialist runs for the report."
+                 % ("since %s" % session["task_started"] if session.get("task_started") else "starts now",
+                    uak_bin, uak_bin))
     try:
         last = handoff_line(project, session)
         if last:
@@ -18933,6 +20577,7 @@ def compaction_context(project, session, crashes):
     (AgentKit/tools/digest.md), then the current task, its changelist, crashes nobody has looked at, open items."""
     digest_path = os.path.join(project.agentkit_dir, "tools", "digest.md")
     guide = root_guide(project)[0]
+    uak_bin = _uak_cmd_path(project)
     try:
         digest = read_text(digest_path).strip()
     except (OSError, IOError):
@@ -18950,11 +20595,13 @@ def compaction_context(project, session, crashes):
         state += "; task changelist %s (`p4 edit -c %s FILE`)" % (cl["number"], cl["number"])
     lines.append(state + ".")
     if shown_crashes(crashes):
-        lines.append("NEW CRASH not looked at yet: %s. Run `uak logs --crash` first." % "; ".join(crash_lines(crashes)))
+        lines.append("NEW CRASH not looked at yet: %s. Run `%s logs --crash` first." % (
+            "; ".join(crash_lines(crashes)), uak_bin))
     items = _open_items(session)
     if items:
         lines.append("Open items: %s." % "; ".join("%d) %s" % (i, it["text"]) for i, it in enumerate(items, 1)))
-    lines.append("Full rules: %s. This reminder: AgentKit/tools/digest.md. Handoff note: `uak handoff`." % guide)
+    lines.append("Full rules: %s. This reminder: AgentKit/tools/digest.md. Handoff note: `%s handoff`." % (
+        guide, uak_bin))
     # the same sign as at session start: this text comes from the session-start hook, so the hooks run
     lines.append("UE AgentKit %s hooks are active for this project (this reminder came from them)." % UAK_VERSION)
     return "\n".join(lines)
@@ -19266,7 +20913,8 @@ OVERLAY_PYTHON_FILE = "overlay-python.txt"
 # the tools Claude Code's blocking pre-tool hook sees itself (adapters.py: its matcher). The background "activity"
 # hook leaves them to it, so one call is one line.
 _CLAUDE_SYNC_TOOLS = frozenset(("edit", "write", "notebookedit", "bash", "powershell", "monitor",
-                                "agent", "task", "sendmessage"))
+                                "agent", "task", "sendmessage", "enterworktree", "croncreate",
+                                "remotetrigger", "schedulewakeup", "taskstop"))
 
 
 def _write_small(path, text):
@@ -20535,10 +22183,16 @@ def describe_call(call, project):
     if low == "update_focus":
         focus = text("focus", "Focus")
         return {"kind": "think", "what": _plain(focus, 80), "detail": ""} if focus else None
-    if low in ("schedule", "create_trigger", "update_trigger", "delete_trigger", "run_workflow"):
+    if low in ("schedule", "create_trigger", "update_trigger", "delete_trigger", "run_workflow",
+               "croncreate", "remotetrigger", "schedulewakeup"):
         what = {"run_workflow": "Running a workflow", "update_trigger": "Updating a scheduled task",
-                "delete_trigger": "Deleting a scheduled task"}.get(low, "Scheduling a task")
+                "delete_trigger": "Deleting a scheduled task", "schedulewakeup": "Scheduling a wakeup"}.get(
+            low, "Scheduling a task")
         return {"kind": "delegate", "what": what, "detail": _plain(text("prompt", "workflow", "name", "trigger_id"), 70)}
+    if low == "enterworktree":
+        return {"kind": "vcs", "what": "Creating an isolated worktree", "detail": _plain(text("name", "branch"), 70)}
+    if low == "taskstop":
+        return {"kind": "shell", "what": "Stopping a background task", "detail": _plain(text("task_id", "taskId", "id"), 70)}
     if low in ("save_skill", "update_skill", "delete_skill"):
         what = {"save_skill": "Saving a skill", "update_skill": "Updating a skill",
                 "delete_skill": "Deleting a skill"}[low]
@@ -20585,19 +22239,23 @@ def describe_call(call, project):
             review = inp.get("PathsToReview") if isinstance(inp.get("PathsToReview"), list) else []
             plan_p = next((p for p in review if isinstance(p, str) and is_agent_plan_file(p)), "")
             if plan_p:
-                if _attach_plan_todos(out, plan_text({"path": plan_p}), project.dir):
+                if _attach_plan_todos(out, plan_text({"path": plan_p}, project=project), project.dir):
                     out["what"] = "Waiting for you to approve the plan"
             return out
         return {"kind": "think", "what": _plain(msg, 80) if msg.strip() else "Updating you", "detail": ""}
     if low == "exitplanmode":
         out = {"kind": "wait", "what": "Waiting for you to approve the plan", "detail": ""}
-        _attach_plan_todos(out, plan_text(inp), project.dir)
+        _attach_plan_todos(out, plan_text(inp, project=project), project.dir)
         return out
     if low in ("skill", "lookup_skill", "lookup_skills", "get_skill_resources"):
         detail = text("skill", "skill_name", "name")
         if not detail and isinstance(inp.get("skill_names"), list) and inp["skill_names"]:
             detail = ", ".join(str(x) for x in inp["skill_names"][:3] if x)
         return {"kind": "read", "what": "Opening a how-to guide", "detail": _plain(detail, 60)}
+    # 10.55 (M31): check editor MCP calls BEFORE generic grep/search/find substring regex so tools like
+    # ue_find_assets and search_symbols report as editor actions ("Looking for assets") instead of generic searches.
+    if call.kind == "editor" or (call.mcp_server and editor_server_name(call.mcp_server)):
+        return describe_editor(call.mcp_tool or "", inp)
     if low in ("webfetch", "websearch", "search_web", "read_url_content") or \
             re.search(r"web_?(?:fetch|search)|search_?web|read_url|browser|google", low):
         where = text("query", "Query", "url", "Url", "prompt")
@@ -20612,14 +22270,9 @@ def describe_call(call, project):
         return {"kind": "search", "what": ("Searching for “%s”" % _plain(pattern, 32)) if pattern else
                 "Searching the project", "detail": _plain(text("path", "glob", "SearchPath", "SearchDirectory"), 60)}
     if call.kind == "edit" and call.paths and all(is_agent_plan_file(x) for x in call.paths):
-        # 7.9: the agent's own plan file (Claude Code's plan mode writes ~/.claude/plans/<name>.md, Antigravity writes
-        # ~/.gemini/*/brain/.../implementation_plan.md): the plan, not a changed project file
-        out = {"kind": "plan", "what": "Writing the plan", "detail": _file_name(call.paths[0])}
-        raw_plan = next((inp[k] for k in ("Content", "CodeContent", "content", "plan")
-                         if isinstance(inp.get(k), str) and "\n" in inp[k]), "")
-        if raw_plan:
-            _attach_plan_todos(out, raw_plan, project.dir)
-        return out
+        # 7.9 / 10.55 (O7): the agent's own plan file (not a project edit); keep Markdown plan scraping out of hot
+        # PreToolUse Write/Edit paths (ExitPlanMode / notify_user / Antigravity PostToolUse parse the final plan).
+        return {"kind": "plan", "what": "Writing the plan", "detail": _file_name(call.paths[0])}
     if call.format == "antigravity" and call.kind == "edit" and call.paths and \
             all(is_antigravity_brain_file(x) for x in call.paths):
         # Antigravity internal brain artifacts (walkthrough.md, task.md, scratch/) are agent notes, not project edits
@@ -20635,8 +22288,6 @@ def describe_call(call, project):
         if got is None:
             return None
         return {"kind": got[0], "what": got[1], "detail": got[2]}
-    if call.kind == "editor" or (call.mcp_server and editor_server_name(call.mcp_server)):
-        return describe_editor(call.mcp_tool or "", inp)
     if call.mcp_server and _server_key(call.mcp_server) == "visualize":
         # a picture the agent draws in Claude Code's desktop app (7.8: the report is never one: it goes to the window)
         if str(call.mcp_tool or "").lower() != "show_widget":
@@ -20853,6 +22504,14 @@ def change_records(project, call, ts):
                 ipath = (ilow.get("file_path") or ilow.get("filepath") or ilow.get("targetfile") or
                          ilow.get("path") or "")
                 found = pairs_of(item, ipath) or found
+    if not found and str(call.tool or "").lower() in ("notebookedit", "notebook_edit"):
+        nb_mode = str(inp_low.get("edit_mode") or inp_low.get("editmode") or "replace").strip().lower()
+        nb_src = inp_low.get("new_source") if isinstance(inp_low.get("new_source"), str) else \
+            (inp_low.get("newsource") if isinstance(inp_low.get("newsource"), str) else None)
+        nb_cell = inp_low.get("cell_id") or inp_low.get("cell_number") or inp_low.get("cellid") or ""
+        if nb_mode == "delete" or isinstance(nb_src, str):
+            jobs.setdefault(full(""), []).append(("notebook", nb_mode, nb_src or "", str(nb_cell)))
+            found = True
     if not found:
         is_append = bool(inp_low.get("append") is True)
         for key in _CHANGE_WHOLE + ("code_content", "filetext", "newcontent"):
@@ -20890,6 +22549,16 @@ def change_records(project, call, ts):
         text = before
         lines = []
         for job in todo:
+            if job[0] == "notebook":
+                _k, nb_mode, nb_src, nb_cell = job
+                cell_lbl = ("cell %s" % nb_cell) if nb_cell else "notebook cell"
+                if nb_mode == "delete":
+                    rec["note"] = "deleted %s" % cell_lbl
+                else:
+                    rec["note"] = "%s %s" % ("inserted" if nb_mode == "insert" else "updated", cell_lbl)
+                    for idx_ln, ln in enumerate(nb_src.replace("\r\n", "\n").splitlines()[:CHANGE_MAX_LINES], 1):
+                        lines.append(["+", None, idx_ln, _change_clip(ln)])
+                continue
             if job[0] == "whole":
                 after = (before + job[1]) if (len(job) > 2 and job[2] and before is not None) else job[1]
                 got, note = change_whole(before, after)
@@ -21012,8 +22681,9 @@ def note_activity(project, call, decision="allow", reason="", extra=None):
             entry.update(d)
         if isinstance(extra, dict):
             entry.update(extra)
-        if d.get("kind") == "edit" and decision != "deny":
-            # 9.8: what this edit changes, kept for the window under the same time as its line
+        if d.get("kind") == "edit" and decision != "deny" and not (isinstance(extra, dict) and extra.get("async_wait")):
+            # 9.8 / 10.55 (M31): what this edit changes, kept under the same ts; skip async_wait (PermissionRequest)
+            # so we do not duplicate the diff already written by PreToolUse.
             entry["ts"] = round(time.time(), 2)
             note_changes(project, call, entry["ts"])
         append_activity(project, entry)
@@ -21055,7 +22725,8 @@ def notice_line(project, call):
     if kind not in ("permission_prompt", "elicitation_dialog", "elicitation_url_dialog"):
         return
     try:
-        last = _last_log_line(activity_path(project), session=call.session or None)
+        my_actor = _norm_actor_id(call.actor_id) or _activity_who(call)
+        last = _last_log_line(activity_path(project), session=call.session or None, actor=my_actor)
         if isinstance(last, dict) and last.get("kind") == "wait" and last.get("session") == call.session and \
                 time.time() - float(last.get("ts") or 0) < 30:
             return
@@ -21078,7 +22749,8 @@ def activity_event(project, call):
         return
     if name == "PermissionRequest" or (call.format == "codex" and not name):
         try:
-            last = _last_log_line(activity_path(project), session=call.session or None)
+            my_actor = _norm_actor_id(call.actor_id) or _activity_who(call)
+            last = _last_log_line(activity_path(project), session=call.session or None, actor=my_actor)
             if isinstance(last, dict) and last.get("session") == call.session:
                 age = time.time() - float(last.get("ts") or 0)
                 if last.get("kind") == "wait" and age < 30:
@@ -21260,7 +22932,7 @@ _PLAN_TEXT_KEYS = ("plan", "planContent", "plan_content", "content", "Content", 
 _PLAN_PATH_KEYS = ("planFilePath", "filePath", "plan_file_path", "planPath", "file_path", "path", "Path", "TargetFile")
 
 
-def plan_text(inp):
+def plan_text(inp, project=None):
     """7.9: the plan the agent hands over for the owner's yes (ExitPlanMode): its text, else its file, else "".
     7.99: Claude Code writes the plan to a file and puts the plan and the file's path into the hook's input itself
     (code.claude.com/docs/en/hooks: "Claude Code injects the plan content and file path"; the field names are not
@@ -21274,7 +22946,7 @@ def plan_text(inp):
     if not path and isinstance(inp.get("plan"), str) and inp["plan"].strip():
         return inp["plan"][:REPORT_MAX]     # a plan of one line
     if not path:
-        path = _newest_plan_file()          # 7.98: a call that names neither: the plan file written just now
+        path = _newest_plan_file(project=project)  # 7.98 / 10.55 (M31): scoped to this project
     if path:
         try:
             with open(path, "rb") as f:
@@ -21284,28 +22956,78 @@ def plan_text(inp):
     return ""
 
 
-def _newest_plan_file(max_age=900):
-    """7.98: the newest plan file in Claude Code's plan folder (~/.claude/plans/, also below CLAUDE_CONFIG_DIR),
-    written in the last `max_age` seconds, or "". For an ExitPlanMode call that carries neither the plan's text nor
-    its file (the PLAN box stayed empty)."""
+def _plan_matches_project(text, project):
+    """Score how well a plan file's text belongs to `project`: >0 matches this project, <0 explicitly names another
+    project's absolute path with no match here, 0 is neutral (generic/relative plan)."""
+    if project is None or not text:
+        return 0
+    low = text.lower()
+    pdir = os.path.realpath(getattr(project, "dir", "") or "").replace("\\", "/").rstrip("/")
+    pname = str(getattr(project, "name", "") or "").strip()
+    base = os.path.basename(pdir) if pdir else ""
+    if pdir and pdir.lower() in low:
+        return 3
+    if pname and len(pname) >= 3 and re.search(r"\b" + re.escape(pname) + r"\b", text, re.I):
+        return 2
+    if base and len(base) >= 3 and re.search(r"\b" + re.escape(base) + r"\b", text, re.I):
+        return 2
+    if pdir:
+        for m in re.finditer(r"`?([A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})`?", text):
+            rel = m.group(1).lstrip("/")
+            if os.path.exists(os.path.join(pdir, rel)):
+                return 2
+        # Check if the plan names an absolute path clearly pointing at a DIFFERENT project root
+        for m in re.finditer(r"(?:[A-Za-z]:[/\\]|/(?:home|Users|mnt|srv|opt|workspace|projects)/)[^\s`\"'<>()]{4,}", text):
+            cand = m.group(0).replace("\\", "/").rstrip("/.,;:")
+            if pdir.lower() not in cand.lower():
+                return -1
+    return 0
+
+
+def _newest_plan_file(max_age=900, project=None):
+    """7.98 / 10.55 (M31): the newest plan file in Claude Code's plan folder (~/.claude/plans/, also below
+    CLAUDE_CONFIG_DIR), written in the last `max_age` seconds, scoped to `project` when provided."""
     folders = [os.path.join(os.path.expanduser("~"), ".claude", "plans")]
     if os.environ.get("CLAUDE_CONFIG_DIR"):
         folders.insert(0, os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "plans"))
-    best, best_t = "", time.time() - max_age
+    cutoff = time.time() - max_age
+    cands = []
     for folder in folders:
         try:
             names = os.listdir(folder)
         except OSError:
             continue
         for name in names:
+            if not name.lower().endswith(".md"):
+                continue
             full = os.path.join(folder, name)
             try:
                 t = os.path.getmtime(full)
             except OSError:
                 continue
-            if name.lower().endswith(".md") and t > best_t and os.path.isfile(full):
-                best, best_t = full, t
-    return best
+            if t > cutoff and os.path.isfile(full):
+                cands.append((t, full))
+    if not cands:
+        return ""
+    cands.sort(reverse=True)
+    if project is None:
+        return cands[0][1]
+    best_match = None
+    best_neutral = None
+    for t, full in cands[:12]:
+        try:
+            with open(full, "rb") as f:
+                sample = f.read(16384).decode("utf-8", "replace")
+        except OSError:
+            continue
+        score = _plan_matches_project(sample, project)
+        if score > 0 and (best_match is None or (score, t) > best_match[0]):
+            best_match = ((score, t), full)
+        elif score == 0 and best_neutral is None:
+            best_neutral = full
+    if best_match is not None:
+        return best_match[1]
+    return best_neutral or ""
 
 
 def _plan_clean(line):
@@ -21649,20 +23371,21 @@ def attach_plan_options(project, options, agent="", session="", dedupe=False):
     if not norm:
         return 0.0
     path = os.path.join(project.local_dir, PLANNED_REPORT_FILE_NAME)
-    if dedupe:
-        try:
-            doc = read_json(path)
-            if isinstance(doc, dict) and doc.get("session") == session and doc.get("options") == norm:
-                return float(doc.get("ts") or 0.0)
-        except (OSError, IOError, ValueError, TypeError, AttributeError):
-            pass
-    ts = round(time.time(), 2)
-    di = _default_option_index(norm)
-    task_started = load_session(project).get("task_started") or ""
-    write_json_atomic(path, {
-        "ts": ts, "format": "report", "body": norm[di]["body"], "agent": agent, "session": session,
-        "task_started": task_started, "planned": True, "options": norm,
-    })
+    with _LocalLock(os.path.join(project.local_dir, "report.lock"), timeout=5.0, best_effort=True):
+        if dedupe:
+            try:
+                doc = read_json(path)
+                if isinstance(doc, dict) and doc.get("session") == session and doc.get("options") == norm:
+                    return float(doc.get("ts") or 0.0)
+            except (OSError, IOError, ValueError, TypeError, AttributeError):
+                pass
+        ts = round(time.time(), 2)
+        di = _default_option_index(norm)
+        task_started = load_session(project).get("task_started") or ""
+        write_json_atomic(path, {
+            "ts": ts, "format": "report", "body": norm[di]["body"], "agent": agent, "session": session,
+            "task_started": task_started, "planned": True, "options": norm,
+        })
     inline_ok = sum(len(o["body"]) for o in norm) <= REPORT_INLINE * 2
     ev_opts = []
     for o in norm:
@@ -21690,7 +23413,7 @@ def plan_approved(project, call):
             return
         resp = call.payload.get("tool_response")
         resp = resp if isinstance(resp, dict) else {}
-        text = plan_text(resp) or plan_text(call.input)
+        text = plan_text(resp, project=project) or plan_text(call.input, project=project)
         task_name = load_session(project).get("task_name") or ""
         opts = plan_options(text, project.dir, task_name) if text else []
         line = {"kind": "approved", "what": "The plan was approved", "agent": call.agent, "session": call.session}
@@ -21732,7 +23455,7 @@ def plan_report(project, call, dedupe=False):
     try:
         if not overlay_on(project):
             return
-        raw = plan_text(call.input)
+        raw = plan_text(call.input, project=project)
         task_name = load_session(project).get("task_name") or ""
         opts = plan_options(raw, project.dir, task_name) if raw else []
         if opts:
@@ -21786,30 +23509,31 @@ def attach_report(project, body, planned=False, agent="", session="", option=Non
     opt_label = _plain(option, 24) if (planned and option) else ""
     if opt_label:
         path = os.path.join(project.local_dir, PLANNED_REPORT_FILE_NAME)
-        prev = load_json_or(path, None)
-        fin = load_json_or(os.path.join(project.local_dir, REPORT_FILE_NAME), None)
-        fin_ts = float(fin.get("ts") or 0.0) if isinstance(fin, dict) else 0.0
-        options = []
-        if isinstance(prev, dict) and prev.get("session") == session and \
-                (prev.get("task_started") or "") == task_started and float(prev.get("ts") or 0.0) >= fin_ts and \
-                isinstance(prev.get("options"), list):
-            options = [dict(o) for o in prev["options"] if isinstance(o, dict) and o.get("label")]
         first_line = body.split("\n", 1)[0]
         title = _report_title(body, opt_label)
         rec = bool(re.search(r"\brecommended\b", first_line + " " + opt_label, re.I))
         steps = report_steps(body)
         entry = {"label": opt_label, "title": title, "recommended": rec, "steps": steps, "body": body}
-        idx = next((i for i, o in enumerate(options) if str(o.get("label") or "").lower() == opt_label.lower()), None)
-        if idx is not None:
-            options[idx] = entry
-        elif len(options) < PLAN_OPTIONS_MAX:
-            options.append(entry)
-        else:
-            options[-1] = entry
-        write_json_atomic(path, {
-            "ts": ts, "format": "report", "body": body, "agent": agent, "session": session,
-            "task_started": task_started, "planned": True, "options": options,
-        })
+        with _LocalLock(os.path.join(project.local_dir, "report.lock"), timeout=5.0, best_effort=True):
+            prev = load_json_or(path, None)
+            fin = load_json_or(os.path.join(project.local_dir, REPORT_FILE_NAME), None)
+            fin_ts = float(fin.get("ts") or 0.0) if isinstance(fin, dict) else 0.0
+            options = []
+            if isinstance(prev, dict) and prev.get("session") == session and \
+                    (prev.get("task_started") or "") == task_started and float(prev.get("ts") or 0.0) >= fin_ts and \
+                    isinstance(prev.get("options"), list):
+                options = [dict(o) for o in prev["options"] if isinstance(o, dict) and o.get("label")]
+            idx = next((i for i, o in enumerate(options) if str(o.get("label") or "").lower() == opt_label.lower()), None)
+            if idx is not None:
+                options[idx] = entry
+            elif len(options) < PLAN_OPTIONS_MAX:
+                options.append(entry)
+            else:
+                options[-1] = entry
+            write_json_atomic(path, {
+                "ts": ts, "format": "report", "body": body, "agent": agent, "session": session,
+                "task_started": task_started, "planned": True, "options": options,
+            })
         line = {"kind": "report", "ts": ts, "planned": True, "agent": agent, "session": session,
                 "option": opt_label, "option_title": title, "recommended": rec}
         if steps:
@@ -21839,8 +23563,12 @@ def _read_report_input(a):
     """The report's text: the file --file names, else stdin (bytes, so a Windows console's code page does not decide
     how it is read). UTF-8, with a BOM or UTF-16 from PowerShell taken as they come."""
     if a.file:
-        with open(a.file, "rb") as f:
-            raw = f.read(REPORT_MAX * 4 + 1)
+        path = norm_user_path(a.file)
+        try:
+            with open(path, "rb") as f:
+                raw = f.read(REPORT_MAX * 4 + 1)
+        except (OSError, IOError) as exc:
+            raise UakError("cannot read report file %s: %s" % (a.file, exc), EXIT_USAGE)
     else:
         stream = getattr(sys.stdin, "buffer", None)
         if stream is None or (hasattr(sys.stdin, "isatty") and sys.stdin.isatty()):
@@ -21894,27 +23622,104 @@ def report_facts(ctx, project, as_json=False):
         OUT.result({"ok": True, "task_name": name or None, "task_started": since,
                     "task_cl": session.get("task_cl"), "summary": summary,
                     "files": sorted(files.values(), key=lambda x: x["path"]),
-                    "vcs_commands": commands, "blocked": blocked, "vcs": vcs or None, "vcs_compare": vcs_hint})
+                    "vcs_commands": commands, "blocked": blocked, "vcs": vcs or None, "vcs_compare": vcs_hint,
+                    "note": "Files written indirectly by scripts (e.g. Python/build scripts) may not appear in the "
+                            "hook log; compare with version control status."})
         return EXIT_OK
     OUT.text("Task: %s (started %s)" % (name or "no name: `uak start \"<task name>\"` names it",
                                         session.get("task_started") or "unknown"))
-    if session.get("task_cl"):
-        OUT.text("Task changelist: %s" % session["task_cl"])
+    cl = session.get("task_cl")
+    if isinstance(cl, dict) and cl.get("number"):
+        desc = (" (%s)" % cl["description"]) if cl.get("description") else ""
+        OUT.text("Task changelist: %s%s" % (cl["number"], desc))
+    elif cl:
+        OUT.text("Task changelist: %s" % cl)
     args = argparse.Namespace(since=None, session=None, clear=False, summary=True, new_task=False, task=True,
                               all=False, json=False)
     cmd_touched(ctx, args)
     OUT.text("")
-    OUT.text("Files the hooks logged in this task (agents without hooks are not in it):")
+    OUT.text("Files the hooks logged in this task (agents without hooks and files written indirectly by scripts may not be listed):")
     cmd_touched(ctx, argparse.Namespace(**dict(vars(args), summary=False)))
     OUT.text("")
     OUT.text("Compare with version control: %s" % vcs_hint)
     return EXIT_OK
 
 
+def _is_wsl():
+    """True when running inside Windows Subsystem for Linux (where the Windows desktop app or WSLg can show windows)."""
+    if IS_WINDOWS or sys.platform == "darwin":
+        return False
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    try:
+        return "microsoft" in read_text("/proc/version").lower()
+    except (OSError, IOError):
+        return False
+
+
+def _can_show_overlay_window(project):
+    """(can_show, reason): whether the human has a way to see the overlay window (or desktop app / phone companion)
+    for this project. When False, `uak report` tells the agent it may show the report in chat."""
+    if not overlay_on(project):
+        return False, "overlay is switched off in this project"
+    if overlay_running(project) or app_running():
+        return True, "running"
+    if not IS_WINDOWS and sys.platform != "darwin" and not _is_wsl() and not has_screen():
+        return False, "no display is available in this session"
+    if app_command():
+        return True, "app available"
+    try:
+        import importlib.util
+        if importlib.util.find_spec("tkinter") is not None:
+            return True, "available"
+    except (ImportError, ValueError, AttributeError):
+        pass
+    if overlay_python(project):
+        return True, "available"
+    return False, "no Python with tkinter is available"
+
+
+def _autofill_report_header(project, body, planned=False):
+    """O10: if a finished report starts with a bare `Task: <title>` (no ` | ` metadata fields), auto-fill the standard
+    VCS branch/changelist, `finished`, elapsed time, and specialist runs from project state. Already-formatted headers
+    and planned reports stay byte-identical."""
+    if planned or not body:
+        return body
+    lines = body.split("\n", 1)
+    first = lines[0]
+    if " | " in first:
+        return body
+    session = load_session(project)
+    vcs = project_vcs_kind(project)
+    if vcs == "perforce":
+        cl = session.get("task_cl") if isinstance(session.get("task_cl"), dict) else None
+        vcs_part = ("changelist %s" % cl["number"]) if (cl and cl.get("number")) else "no changelist"
+    elif vcs == "git":
+        rc, out = capture(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=project.dir, timeout=5)
+        br = (out or "").strip().splitlines()[0] if rc == 0 and (out or "").strip() else ""
+        vcs_part = ("branch %s" % br) if (br and br != "HEAD") else "no branch"
+    elif vcs == "plastic":
+        vcs_part = "no branch"
+    else:
+        vcs_part = "no version control"
+    parts = [first.rstrip(), vcs_part, "finished"]
+    since = session.get("task_started")
+    if since:
+        entries = [e for e in read_touched(project) if str(e.get("t", "")) >= since and e.get("event") != "trimmed"]
+        summary = touched_summary(project, entries, since=since)
+        if summary.get("elapsed"):
+            parts.append(summary["elapsed"])
+        runs = summary.get("runs") or {}
+        if runs:
+            parts.append("runs: " + ", ".join("%s %d" % (k, v) for k, v in sorted(runs.items())))
+    new_first = " | ".join(parts)
+    return new_first + ("\n" + lines[1] if len(lines) > 1 else "")
+
+
 def cmd_report(ctx, a):
-    """7.8: the report of the task (the `report` skill), attached to the task in the overlay window, never written into
-    the chat: `uak report` reads it from stdin or --file (`--plan`: the planned report, `--option`: one plan option);
-    `--facts` prints what it is built from; `--show` prints the last one."""
+    """7.8 / 10.55 (M15, O10): the report of the task (the `report` skill), attached to the task in the overlay window
+    (or allowed in chat when no overlay window can open): `uak report` reads it from stdin or --file (`--plan`: the
+    planned report, `--option`: one plan option); `--facts` prints what it is built from; `--show` prints the last."""
     p = ctx.project()
     opt = _plain(getattr(a, "option", None) or "", 24)
     if opt and not a.plan:
@@ -21923,14 +23728,17 @@ def cmd_report(ctx, a):
         return report_facts(ctx, p, as_json=bool(a.json))
     if a.show:
         doc = load_json_or(os.path.join(p.local_dir, PLANNED_REPORT_FILE_NAME if a.plan else REPORT_FILE_NAME), None)
-        if not isinstance(doc, dict) or not (isinstance(doc.get("body"), str) or isinstance(doc.get("options"), list)):
+        opts = [o for o in (doc.get("options") if isinstance(doc, dict) and isinstance(doc.get("options"), list) else [])
+                if isinstance(o, dict)]
+        has_body = isinstance(doc, dict) and isinstance(doc.get("body"), str)
+        if not isinstance(doc, dict) or (not has_body and not opts):
             if a.json:
                 OUT.result({"ok": True, "plan": bool(a.plan), "present": False, "body": None,
                             "option": opt or None, "options": []})
             else:
                 OUT.text("No %s attached yet." % ("planned report" if a.plan else "report"))
             return EXIT_OK
-        opts = [o for o in (doc.get("options") if isinstance(doc.get("options"), list) else []) if isinstance(o, dict)]
+        doc_time = doc.get("time") if doc.get("time") is not None else doc.get("ts")
         if opt:
             hit = next((o for o in opts if str(o.get("label") or "").lower() == opt.lower()), None)
             if not hit:
@@ -21944,13 +23752,13 @@ def cmd_report(ctx, a):
                 OUT.result({"ok": True, "plan": True, "present": True, "option": hit.get("label"),
                             "title": hit.get("title"), "recommended": bool(hit.get("recommended")),
                             "body": hit.get("body"), "steps": hit.get("steps") or [],
-                            "time": doc.get("time"), "session": doc.get("session")})
+                            "time": doc_time, "ts": doc.get("ts"), "session": doc.get("session")})
             else:
                 OUT.text(hit.get("body") or "")
             return EXIT_OK
         if a.json:
             OUT.result({"ok": True, "plan": bool(a.plan), "present": True, "body": doc.get("body"),
-                        "options": opts, "time": doc.get("time"), "session": doc.get("session")})
+                        "options": opts, "time": doc_time, "ts": doc.get("ts"), "session": doc.get("session")})
         elif opts:
             parts = []
             for o in opts:
@@ -21958,7 +23766,7 @@ def cmd_report(ctx, a):
                 parts.append(hdr + "\n" + str(o.get("body") or "").strip())
             OUT.text("\n\n".join(parts))
         else:
-            OUT.text(doc["body"])
+            OUT.text(doc.get("body") or "")
         return EXIT_OK
     body = _read_report_input(a)
     what = ("planned report (%s)" % opt) if opt else ("planned report" if a.plan else "report")
@@ -21970,6 +23778,7 @@ def cmd_report(ctx, a):
     if not _REPORT_HEAD_RX.match(body.split("\n", 1)[0]):
         raise UakError("this is not a %s: its first line is the \"Task: ...\" line of the `report` skill's template; "
                        "nothing was attached" % what, EXIT_USAGE)
+    body = _autofill_report_header(p, body, planned=bool(a.plan))
     if OUT.dry_run:
         if a.json:
             OUT.result({"ok": True, "dry_run": True, "plan": bool(a.plan), "option": opt or None,
@@ -21978,14 +23787,18 @@ def cmd_report(ctx, a):
             OUT.text("would attach the %s (%d lines) to the task in the overlay window" % (what, body.count("\n") + 1))
         return EXIT_OK
     attach_report(p, body, planned=a.plan, session=os.environ.get(SESSION_ENV, ""), option=opt or None)
+    win_ok, win_why = _can_show_overlay_window(p)
     if a.json:
         OUT.result({"ok": True, "plan": bool(a.plan), "option": opt or None, "attached": True,
-                    "lines": body.count("\n") + 1, "overlay_on": bool(overlay_on(p))})
+                    "lines": body.count("\n") + 1, "overlay_on": bool(overlay_on(p)),
+                    "window_available": win_ok, "show_in_chat": not win_ok, "window_reason": win_why})
         return EXIT_OK
-    OUT.text("The %s is attached to the task in the overlay window. Do not repeat it in the chat." % what)
-    if not overlay_on(p):
-        OUT.text("(The overlay is switched off in this project: `uak report --show%s` prints it.)" % (
-            " --plan" if a.plan else ""))
+    if win_ok:
+        OUT.text("The %s is attached to the task in the overlay window. Do not repeat it in the chat." % what)
+    else:
+        OUT.text("The %s was saved, but no overlay window can open here (%s). Show the %s in the chat so the human "
+                 "can see it." % (what, win_why, what))
+        OUT.text("(Run `AgentKit/tools/uak report --show%s` to print it later.)" % (" --plan" if a.plan else ""))
     return EXIT_OK
 
 
@@ -22986,23 +24799,41 @@ def _register_child_in_doc(project, doc, cid, root_id, parent_id, tname, role_lb
         label = _short_subagent_label(role_lbl) if role_lbl else ""
     elif is_static and same_active:
         ephemeral = True
+        base_lbl = role_plain(who)[4:]
+        base_lbl = (base_lbl[:1].upper() + base_lbl[1:]) if base_lbl else ""
+        used_labels = set((children[sk].get("label") or "").lower() for sk in same_active if children[sk].get("label"))
         # Promote already-running static sibling(s) to ephemeral badges so parallel instances are distinct
-        for idx, sk in enumerate(same_active, 1):
+        for sk in same_active:
             sv = children[sk]
             if not sv.get("ephemeral"):
                 sv["ephemeral"] = True
                 if not sv.get("label"):
-                    sv["label"] = _short_subagent_label("%s #%d" % (role_plain(who)[4:].capitalize(), idx))
+                    n = 1
+                    while True:
+                        cand_p = _short_subagent_label("%s #%d" % (base_lbl, n))
+                        if cand_p.lower() not in used_labels:
+                            sv["label"] = cand_p
+                            used_labels.add(cand_p.lower())
+                            break
+                        n += 1
                 promoted.append(dict(sv, id=sk))
-        used_labels = set((children[sk].get("label") or "").lower() for sk in same_active)
         cand = _short_subagent_label(role_lbl) if role_lbl else ""
         if not cand or cand.lower() in used_labels:
-            cand = _short_subagent_label("%s #%d" % (role_plain(who)[4:].capitalize(), len(same_active) + 1))
+            n = 1
+            while True:
+                cand = _short_subagent_label("%s #%d" % (base_lbl, n))
+                if cand.lower() not in used_labels:
+                    break
+                n += 1
         label = cand
     else:
         ephemeral = True
         label = short_role or _short_subagent_label(who, "Helper")
-    defined = doc["defined"].get(tname_clean) or doc["defined"].get(tname_clean.lower()) or {}
+    defined = doc["defined"].get(tname_clean.lower()) or doc["defined"].get(tname_clean)
+    if not isinstance(defined, dict):
+        low_t = tname_clean.lower()
+        defined = next((v for k, v in doc["defined"].items()
+                        if str(k).lower() == low_t and isinstance(v, dict)), {})
     readonly = False
     defined_write = False
     if tname_clean.lower() == "research":
@@ -23185,7 +25016,10 @@ def _record_defined_subagent(project, call):
     if not name or name.lower().startswith(SPECIALIST_PREFIX):
         return
     def _mut(doc):
-        doc["defined"][name] = {
+        low = name.lower()
+        for k in [k for k in list(doc["defined"]) if str(k).lower() == low and k != low]:
+            doc["defined"].pop(k, None)
+        doc["defined"][low] = {
             "enable_write_tools": bool(inp.get("enable_write_tools") is True),
             "enable_mcp_tools": bool(inp.get("enable_mcp_tools") is True),
             "ts": round(time.time(), 2),
@@ -23347,14 +25181,21 @@ def _emit_sub_event(project, kind, rec, agent, session):
 
 
 def _post_tool_subagents(project, call):
-    """10.46: correlate Antigravity invoke_subagent, send_message, and manage_subagents PostToolUse events."""
+    """10.46 / 10.55: correlate Antigravity define_subagent, invoke_subagent, send_message, and manage_subagents
+    PostToolUse events."""
     low = str(call.tool or "").lower()
     inp = call.input if isinstance(call.input, dict) else {}
+    if low == "define_subagent":
+        _record_defined_subagent(project, call)
+        return
     if low in ("invoke_subagent", "start_subagent"):
         subs = inp.get("Subagents") if isinstance(inp.get("Subagents"), list) and inp.get("Subagents") else [inp]
         subs = [s for s in subs if isinstance(s, dict)]
         ids = _extract_subagent_ids(call.payload, call)
-        if not subs or not ids:
+        if not subs:
+            return
+        if not ids:
+            _record_antigravity_pending(project, call)
             return
         pairs = list(zip(ids, subs))
         parent_id = call.conversation_id or call.session
@@ -23575,7 +25416,6 @@ def name_subagent(project, call):
                 call.actor_label = str(rec.get("label") or "").strip()
                 call.actor_ephemeral = bool(rec.get("ephemeral"))
                 call.subagent_readonly = bool(rec.get("readonly"))
-                call.subagent_defined_write = bool(rec.get("defined_write"))
                 call.parent_id = str(rec.get("parent") or call.root_conversation_id or "")
                 now_ts = time.time()
                 if call.event in ("pre-tool", "post-tool") and (
@@ -23627,16 +25467,18 @@ def name_subagent(project, call):
                     who_match = raw_type or fallback_who
                     if not matched_any and not existing:
                         who_low = who_match.strip().lower()
+                        who_norm = "" if who_low in ("", "general-purpose") else who_low
                         for idx, item in enumerate(pend):
                             item_who_low = str(item.get("who") or "").strip().lower()
+                            item_norm = "" if item_who_low in ("", "general-purpose") else item_who_low
                             if item.get("format", "claude") == call.format and \
                                     item.get("session") == call.session and not item.get("resume") and (
-                                    (who_low and item_who_low == who_low) or (not who_low and not item_who_low)):
+                                    (who_norm and item_norm == who_norm) or (not who_norm and not item_norm)):
                                 matched_label = str(item.get("label") or "")
                                 matched_any = True
                                 pend.pop(idx)
                                 break
-                        if not matched_any and not who_low:
+                        if not matched_any and not who_norm:
                             cands = [idx for idx, item in enumerate(pend)
                                      if item.get("format", "claude") == call.format and
                                      item.get("session") == call.session and not item.get("resume")]
@@ -23667,6 +25509,47 @@ def name_subagent(project, call):
                 return
             doc = _read_subagents(project)
             rec = _find_child(doc, aid)
+            if not raw_type and not rec:
+                # 10.55 (M31): a resumed specialist whose record was pruned from subagents.json (or raced ahead of
+                # SubagentStart): recover its uak-* role from pending resume entries or recent activity.jsonl tail.
+                rec_who_fb = ""
+                rec_lbl_fb = ""
+                for item in reversed(doc.get("claude_pending") or []):
+                    if isinstance(item, dict) and item.get("format", "claude") == call.format and \
+                            item.get("resume") == aid and item.get("who"):
+                        rec_who_fb = str(item.get("who") or "").strip()
+                        rec_lbl_fb = str(item.get("label") or "").strip()
+                        break
+                if not rec_who_fb:
+                    apath = activity_path(project)
+                    try:
+                        if os.path.isfile(apath):
+                            with open(apath, "rb") as af:
+                                af.seek(0, os.SEEK_END)
+                                af.seek(max(0, af.tell() - 65536))
+                                tail_lines = af.read().decode("utf-8", "replace").splitlines()
+                            for ln in reversed(tail_lines):
+                                if aid not in ln:
+                                    continue
+                                try:
+                                    ev = json.loads(ln)
+                                except (ValueError, TypeError):
+                                    continue
+                                if isinstance(ev, dict) and _norm_actor_id(ev.get("id") or "") == aid:
+                                    w = str(ev.get("who") or "").strip()
+                                    if re.match(r"^uak-[a-z0-9][a-z0-9-]*$", w.lower()):
+                                        rec_who_fb = w.lower()
+                                        rec_lbl_fb = str(ev.get("label") or "").strip()
+                                        break
+                    except (OSError, IOError):
+                        pass
+                if rec_who_fb:
+                    now = round(time.time(), 2)
+                    def _restore_pruned(d):
+                        crec, _p = _register_child_in_doc(project, d, aid, call.session, call.session,
+                                                          rec_who_fb, rec_lbl_fb, now)
+                        return bool(crec), crec
+                    rec = _update_subagents(project, _restore_pruned) or {"who": rec_who_fb, "label": rec_lbl_fb}
             if raw_type:
                 # Host explicitly supplied agent_type: trust it and keep subagents.json in sync for future resumed turns
                 raw_low = raw_type.lower()
@@ -23788,13 +25671,124 @@ def _plain_answer(call):
         print("{}")
 
 
+def _tool_call_failed(call):
+    """True when a PostToolUse payload reports that the tool call failed or was interrupted."""
+    if call.format == "antigravity" and isinstance(call.payload.get("error"), str) and call.payload["error"].strip():
+        return True
+    for k in ("exit_code", "exitCode", "returnCode", "returncode"):
+        rc = call.payload.get(k)
+        if isinstance(rc, int) and not isinstance(rc, bool) and rc != 0:
+            return True
+        if isinstance(rc, str) and rc.strip().lstrip("-").isdigit() and int(rc.strip()) != 0:
+            return True
+    for k in ("tool_response", "tool_result", "toolResult"):
+        resp = call.payload.get(k)
+        if not isinstance(resp, dict):
+            continue
+        if resp.get("is_error") is True or resp.get("isError") is True or resp.get("interrupted") is True or \
+                resp.get("success") is False:
+            return True
+        if isinstance(resp.get("error"), str) and resp["error"].strip():
+            return True
+        for ek in ("exit_code", "exitCode", "returnCode", "returncode"):
+            rc = resp.get(ek)
+            if isinstance(rc, int) and not isinstance(rc, bool) and rc != 0:
+                return True
+            if isinstance(rc, str) and rc.strip().lstrip("-").isdigit() and int(rc.strip()) != 0:
+                return True
+    return False
+
+
+def _shell_touched_paths(policy, call):
+    """Project/workspace file paths created, modified, moved, or deleted by a shell command (`M24`).
+    Filters out null devices, wildcards/unexpanded variables, out-of-workspace files, and AgentKit/.local/."""
+    if not call.command:
+        return []
+    ps = _is_powershell_call(call)
+    raw = []
+    for _verb, target in shell_write_targets(call.command, cwd=call.cwd, powershell=ps, include_also=False):
+        if target:
+            raw.append(target)
+    prefix = ""
+    for _sep, seg in shell_segments(call.command, ps):
+        words, _redirs, _quoted = _shell_words(seg, ps)
+        rest = _command_words(words)
+        if not rest:
+            continue
+        v = os.path.basename(rest[0].replace("\\", "/")).lower()
+        v = v[:-4] if v.endswith(".exe") else v
+        if v in ("cd", "chdir", "set-location", "sl", "pushd", "push-location"):
+            ops = [t for t in rest[1:] if not t.startswith("-")]
+            if ops and not ops[0].startswith(("$", "%", "~")) and ops[0] != "-":
+                prefix = ops[0] if os.path.isabs(ops[0]) else (os.path.join(prefix, ops[0]) if prefix else ops[0])
+            continue
+        if v == "git":
+            i = 1
+            git_dir = prefix
+            while i < len(rest) and rest[i].startswith("-"):
+                if rest[i] in ("-C", "-c", "--git-dir", "--work-tree") and i + 1 < len(rest):
+                    if rest[i] == "-C":
+                        cdir = rest[i + 1]
+                        git_dir = cdir if os.path.isabs(cdir) else (os.path.join(git_dir, cdir) if git_dir else cdir)
+                    i += 2
+                else:
+                    i += 1
+            if i < len(rest) and rest[i] in ("rm", "mv"):
+                sub = rest[i]
+                ops = [t for t in rest[i + 1:] if t and not t.startswith("-") and t != "--"]
+                if sub == "mv" and len(ops) >= 2:
+                    dest = ops[-1]
+                    dest_joined = os.path.join(git_dir, dest) if (
+                        git_dir and not os.path.isabs(dest) and not re.match(r"^[A-Za-z]:", dest)) else dest
+                    dest_full = policy._abs(_expand_home(dest_joined), call.cwd)
+                    if os.path.isdir(dest_full) or dest.endswith(("/", "\\")):
+                        for src in ops[:-1]:
+                            s_j = os.path.join(git_dir, src) if (
+                                git_dir and not os.path.isabs(src) and not re.match(r"^[A-Za-z]:", src)) else src
+                            raw.append(s_j)
+                            raw.append(dest_joined.rstrip("/\\") + "/" + os.path.basename(src.rstrip("/\\")))
+                        ops = []
+                for o in ops:
+                    if git_dir and not os.path.isabs(o) and not re.match(r"^[A-Za-z]:", o):
+                        o = os.path.join(git_dir, o)
+                    raw.append(o)
+    for pp in (getattr(call, "shell_patch_paths", None) or ()):
+        if pp:
+            raw.append(pp)
+    out = []
+    seen = set()
+    null_low = {n.lower() for n in _NULL_TARGETS}
+    for target in raw:
+        t = str(target).strip()
+        if not t or t.lower() in null_low or t == "$_":
+            continue
+        if any(ch in t for ch in ("$", "`", "*", "?", "[")) or (t.startswith("%") and "%" in t[1:]):
+            continue
+        full = policy._abs(_expand_home(t), call.cwd)
+        if not (policy._under(full, policy.project_dir) or policy._under(full, policy.workspace)):
+            continue
+        rel = policy.rel(full)
+        if not rel or rel == ".":
+            continue
+        low = rel.lower()
+        if low == "agentkit/.local" or low.startswith("agentkit/.local/"):
+            continue
+        key = os.path.normcase(rel)
+        if key not in seen:
+            seen.add(key)
+            out.append(rel)
+    return out
+
+
 def cmd_hook(ctx, a):
     event = a.event
     if event not in HOOK_EVENTS:
         # fail open: a non-zero exit would block (Claude's SubagentStop treats exit 2 as "do not stop") when a
         # newer settings file meets an older uak
         sys.stderr.write("uak hook: unknown event %r ignored (known: %s)\n" % (event, ", ".join(HOOK_EVENTS)))
-        if (HOOK_AGENTS.get(a.agent) or {}).get("format") in EMPTY_JSON_FORMATS:
+        if a.agent == "cursor" and event == "prompt":
+            print('{"continue": true}')
+        elif (HOOK_AGENTS.get(a.agent) or {}).get("format") in EMPTY_JSON_FORMATS:
             print("{}")
         return EXIT_OK
     try:
@@ -23803,9 +25797,11 @@ def cmd_hook(ctx, a):
         sys.stderr.write("uak hook: %s\n" % err.message)
         if a.agent == "antigravity":
             _hook_failed_answer(a.agent, event, err.message)
+        elif a.agent == "cursor" and event == "prompt":
+            print('{"continue": true}')
         elif (HOOK_AGENTS.get(a.agent) or {}).get("format") in EMPTY_JSON_FORMATS:
             print("{}")
-        return EXIT_OK          # fail open for other hosts when misplaced; Antigravity still receives valid JSON
+        return EXIT_OK          # fail open for other hosts when misplaced; Antigravity/Cursor still receive valid JSON
     answered = False
     try:
         payload = _hook_payload(a)
@@ -23881,8 +25877,23 @@ def cmd_hook(ctx, a):
             if str(call.payload.get("source") or "").lower() == "compact":
                 # the conversation was just summarized: the must-follow rules and the task state again, not news
                 _session_answer(call, compaction_context(p, session, found))
+                answered = True
+                sys.stdout.flush()
+                if overlay_on(p):
+                    session_env(call)
+                now = iso_now()
+
+                def _compact_seen(s):
+                    seen = s.get("hooks_seen") if isinstance(s.get("hooks_seen"), dict) else {}
+                    seen[str(call.agent)] = {"t": now, "cwd": call.cwd or ""}
+                    s["hooks_seen"] = seen
+                    s["host"] = call.agent
+                    return True
+
+                _update_session(p, _compact_seen, timeout=1.5, best_effort=True)
                 return EXIT_OK
             _session_answer(call, _session_context(p, session, found, cwd=call.cwd))
+            answered = True
             sys.stdout.flush()
             if overlay_on(p):
                 session_env(call)
@@ -23964,15 +25975,16 @@ def cmd_hook(ctx, a):
                                 v["active"] = False
                         return True, None
                     _update_subagents(p, _mark_turn_idle)
-            if overlay_on(p) and event in ("stop", "interrupt", "session-end") and not call.subagent and \
+            if overlay_on(p) and event in ("stop", "interrupt", "stop-failure", "session-end") and not call.subagent and \
                     not _activity_who(call):
                 try:
-                    append_activity(p, {"kind": "stop" if event in ("stop", "interrupt") else "idle",
+                    append_activity(p, {"kind": "stop" if event in ("stop", "interrupt", "stop-failure") else "idle",
                                         "agent": call.agent, "session": call.session})
                 except Exception as exc:  # noqa: BLE001 - never worth a failed hook
                     hooks_log(p, "activity not written: %s: %s" % (type(exc).__name__, exc))
             try:
-                write_handoff(p, "%s hook (%s)" % (event, call.agent), fast=(event in ("interrupt", "session-end")))
+                write_handoff(p, "%s hook (%s)" % (event, call.agent),
+                              fast=(event in ("interrupt", "stop-failure", "session-end")))
             except (OSError, IOError, ValueError) as exc:
                 hooks_log(p, "handoff not written: %s" % exc)
             if call.format in EMPTY_JSON_FORMATS:
@@ -24000,6 +26012,18 @@ def cmd_hook(ctx, a):
             if call.format in EMPTY_JSON_FORMATS:
                 print("{}")
             return EXIT_OK
+        if event == "post-tool-failure":
+            if overlay_on(p):
+                my_actor = _norm_actor_id(call.actor_id) or _activity_who(call)
+                last = _last_log_line(activity_path(p), session=call.session or None, actor=my_actor)
+                if isinstance(last, dict) and last.get("kind") == "wait":
+                    append_activity(p, dict({"kind": "after", "agent": call.agent, "session": call.session},
+                                            **({"who": _activity_who(call)} if _activity_who(call) else {}),
+                                            **({"id": _norm_actor_id(call.actor_id)} if _norm_actor_id(call.actor_id)
+                                               else {})))
+            if call.format in EMPTY_JSON_FORMATS:
+                print("{}")
+            return EXIT_OK
         if event == "pre-tool":
             limit = hook_time_limit()
             clock = {"open": True}
@@ -24018,12 +26042,13 @@ def cmd_hook(ctx, a):
             finally:
                 clock["open"] = False
                 stop()
-            decision, reason, overridden = _resolve_ask(call, decision, reason)
+            is_ro = bool(policy.readonly_role(call)) if policy.on("role-limits") else False
+            decision, reason, overridden = _resolve_ask(call, decision, reason, readonly=is_ro)
             # the answer goes out before anything that could fail: a logging error must never swallow a decision
             _hook_answer(call, decision, reason, event)
             answered = True
             sys.stdout.flush()
-            if decision != "deny":
+            if decision == "allow":
                 _record_defined_subagent(p, call)
                 _record_antigravity_pending(p, call)
                 _record_claude_pending(p, call)
@@ -24066,7 +26091,7 @@ def cmd_hook(ctx, a):
                 except (OSError, IOError, ValueError) as exc:     # ValueError: a name the log cannot encode
                     hooks_log(p, "touched log not writable: %s" % exc)
             return EXIT_OK
-        policy = HookPolicy(p)
+        policy = HookPolicy(p, light=True)
         # 10.3: the rule files changed and the human has not accepted it (a command the hook could not read, a
         # project-wide replace, a branch switch): said once per change, in the log, the touched-files log and the
         # overlay. The change cannot make the rules looser (effective_rules), so this is news, not an alarm
@@ -24074,10 +26099,8 @@ def cmd_hook(ctx, a):
             note_rules_change(p, call, policy.rules)
         except Exception as exc:  # noqa: BLE001 - never worth a failed hook
             hooks_log(p, "rules change not noted: %s: %s" % (type(exc).__name__, exc))
-        # post-tool: the touched-files log. Antigravity runs PostToolUse after a failed tool call too, with the error
-        # text in the input ("error": empty when the call worked): a failed edit or command changed nothing
-        failed = call.format == "antigravity" and isinstance(call.payload.get("error"), str) and \
-            call.payload["error"].strip()
+        # post-tool: the touched-files log. Skip when the tool call failed or was interrupted.
+        failed = _tool_call_failed(call)
         if overlay_on(p):
             my_actor = _norm_actor_id(call.actor_id) or _activity_who(call)
             last = _last_log_line(activity_path(p), session=call.session or None, actor=my_actor)
@@ -24098,14 +26121,43 @@ def cmd_hook(ctx, a):
                         call.kind == "edit" and call.paths and all(is_agent_plan_file(x) for x in call.paths):
                     plan_report(p, call, dedupe=True)
             if call.kind == "edit" and call.paths:
-                append_touched(p, {"t": iso_now(), "event": "post-tool", "agent": call.agent, "who": _who(call),
-                                   "tool": call.tool, "kind": "edit",
-                                   "paths": [policy.rel(policy._abs(x, call.cwd)) for x in call.paths],
-                                   "session": call.session})
-            elif call.kind == "shell" and call.command and _VCS_LOG_RX.search(call.command):
-                append_touched(p, {"t": iso_now(), "event": "post-tool", "agent": call.agent, "who": _who(call),
-                                   "tool": call.tool, "kind": "vcs", "command": call.command[:300],
-                                   "session": call.session})
+                rec_root = os.path.realpath(p.dir)
+                rec_wt = os.path.normcase(os.path.realpath(getattr(p, "main_dir", p.dir))) != os.path.normcase(rec_root)
+                if not rec_wt and call.paths:
+                    raw0 = call.paths[0]
+                    if not os.path.isabs(raw0):
+                        raw0 = os.path.join(call.cwd if call.cwd and (os.path.isdir(call.cwd) or os.path.isabs(call.cwd)) else p.dir, raw0)
+                    wt_r, m_r = _git_worktree_main(raw0)
+                    if wt_r and m_r:
+                        rec_root = wt_r
+                        rec_wt = True
+                entry = {"t": iso_now(), "event": "post-tool", "agent": call.agent, "who": _who(call),
+                         "tool": call.tool, "kind": "edit",
+                         "paths": [policy.rel(policy._abs(x, call.cwd)) for x in call.paths],
+                         "session": call.session, "project_root": rec_root}
+                if rec_wt:
+                    entry["worktree"] = True
+                append_touched(p, entry)
+            elif call.kind == "shell" and call.command:
+                shell_paths = _shell_touched_paths(policy, call)
+                if shell_paths:
+                    rec_root = os.path.realpath(p.dir)
+                    rec_wt = os.path.normcase(os.path.realpath(getattr(p, "main_dir", p.dir))) != os.path.normcase(rec_root)
+                    if not rec_wt and call.cwd:
+                        wt_r, m_r = _git_worktree_main(call.cwd)
+                        if wt_r and m_r:
+                            rec_root = wt_r
+                            rec_wt = True
+                    entry = {"t": iso_now(), "event": "post-tool", "agent": call.agent, "who": _who(call),
+                             "tool": call.tool, "kind": "edit", "paths": shell_paths,
+                             "command": call.command[:300], "session": call.session, "project_root": rec_root}
+                    if rec_wt:
+                        entry["worktree"] = True
+                    append_touched(p, entry)
+                if _VCS_LOG_RX.search(call.command):
+                    append_touched(p, {"t": iso_now(), "event": "post-tool", "agent": call.agent, "who": _who(call),
+                                       "tool": call.tool, "kind": "vcs", "command": call.command[:300],
+                                       "session": call.session})
         if call.format in EMPTY_JSON_FORMATS:
             print("{}")
         return EXIT_OK
@@ -24387,6 +26439,15 @@ def _task_changelist_status(project, number):
     return ""
 
 
+def _p4_escape_path(path):
+    """Escape Perforce wildcard/revision characters in a local filesystem path (% first, then @, #, *)."""
+    return (str(path)
+            .replace("%", "%25")
+            .replace("@", "%40")
+            .replace("#", "%23")
+            .replace("*", "%2A"))
+
+
 def _p4_open_state(project, rels):
     """{rel: "default" | changelist number | "" (not opened) | None (not in Perforce)} from `p4 -ztag fstat`, and
     the depot paths of the task's files. A p4 failure that answers for no file at all is an error, not "not in
@@ -24395,7 +26456,7 @@ def _p4_open_state(project, rels):
     for i in range(0, len(rels), 100):
         chunk = rels[i:i + 100]
         rc, out, err = _p4(project, ["-ztag", "fstat", "-T", "clientFile,depotFile,change,action"] +
-                           [_local_path(project, r) for r in chunk])
+                           [_p4_escape_path(_local_path(project, r)) for r in chunk])
         if rc != 0 and "... " not in out and not re.search(r"no such file|not on client|not under client", err, re.I):
             raise UakError("p4 fstat failed: %s" % (err.strip() or out.strip())[:300], EXIT_ENV)
         current = {}
@@ -24479,8 +26540,8 @@ def cmd_cl(ctx, a):
             raise UakError("%s: AgentKit's files are local to this computer (setup choice vcs_files: local), so they "
                            "never go in a changelist" % ", ".join(kit), EXIT_USAGE,
                            hint="Name only the task's project files.")
-        # depot paths (//depot/...) pass through as they are; local paths are made absolute
-        files = [f if f.startswith("//") else norm_user_path(f) for f in a.reopen]
+        # depot paths (//depot/...) pass through as they are; local paths are made absolute and wildcard-escaped
+        files = [f if f.startswith("//") else _p4_escape_path(norm_user_path(f)) for f in a.reopen]
         cmd = ["reopen", "-c", current["number"]] + files
         announce(["p4"] + cmd)
         if OUT.dry_run:
@@ -24902,9 +26963,6 @@ _IMPACT_SCRIPT_BEFORE_RX = _rx(r"/script/[a-z0-9_]+\.$", re.I)     # text right 
 _IMPACT_NATIVE_RX = _rx(rb"NativeParentClass\x00.{4}[^'\x00]{0,96}'(/Script/[A-Za-z0-9_]+\.[A-Za-z0-9_]+)'", re.S)
 _IMPACT_ANSI_RUN_RX = _rx(rb"[\x20-\x7e]{2,1024}\x00")
 _IMPACT_MACRO_RX = _rx(r"\b(UCLASS|USTRUCT|UINTERFACE|UENUM|UPROPERTY|UFUNCTION)\s*\(")
-_IMPACT_TYPE_RX = _rx(r"\s*(?:template\s*<[^>]*>\s*)?(class|struct|enum)\s+(?:class\s+|struct\s+)?"
-                             r"(?:[A-Z0-9_]+_API\s+)?(\w+)(?:\s+final)?\s*"
-                             r"(?::\s*(?:public\s+|protected\s+|private\s+)?(?:\w+\s*::\s*)*(\w+))?")
 _IMPACT_MEMBER_END_RX = _rx(r"(\w+)\s*(?:\[[^\]]*\]\s*)?(?::\s*\d+\s*)?$")
 _IMPACT_TYPE_PREFIXES = {"class": "AU", "struct": "F", "interface": "UI"}
 _IMPACT_WIN = []                 # CreateFileW, CloseHandle, open_osfhandle, get_last_error, invalid handle (lazy)
@@ -25349,9 +27407,9 @@ def impact_cache_load(path):
 
 def _impact_lock(path, wait=10.0, stale=60.0):
     """Take a lock file (created exclusively) for one cache save; wait up to `wait` s, and take over a lock older than
-    `stale` s (a run that died). False when it could not be taken: the caller saves anyway, as before locks."""
+    `stale` s (a run that died). Kept for backwards compatibility; impact_cache_save uses _LocalLock."""
     try:
-        ensure_dir(os.path.dirname(path))       # the first save in a new AgentKit/.local/ needs the lock too
+        ensure_dir(os.path.dirname(path))
     except OSError:
         pass
     end = time.time() + wait
@@ -25437,6 +27495,145 @@ def _impact_balanced_end(text, i):
     return -1
 
 
+def _impact_skip_cpp_trivia(text, pos, allow_api=False):
+    """Advance `pos` past whitespace, comments, C++ [[...]] attributes, UE_DEPRECATED(...), alignas(...),
+    PRAGMA_*_DEPRECATION_WARNINGS, and (when allow_api=True) *_API export macros."""
+    n = len(text)
+    while pos < n:
+        c = text[pos]
+        if c in " \t\r\n":
+            pos += 1
+            continue
+        if text.startswith("//", pos):
+            nl = text.find("\n", pos + 2)
+            pos = n if nl < 0 else nl + 1
+            continue
+        if text.startswith("/*", pos):
+            end_c = text.find("*/", pos + 2)
+            pos = n if end_c < 0 else end_c + 2
+            continue
+        if text.startswith("[[", pos):
+            end_a = text.find("]]", pos + 2)
+            if end_a >= 0:
+                pos = end_a + 2
+                continue
+        m_attr = re.match(r"(?:UE_DEPRECATED|DEPRECATED|alignas|__declspec)\s*\(", text[pos:])
+        if m_attr:
+            end_p = _impact_balanced_end(text, pos + m_attr.end() - 1)
+            if end_p > pos:
+                pos = end_p
+                continue
+        m_pragma = re.match(r"PRAGMA_(?:DISABLE|ENABLE)_DEPRECATION_WARNINGS\b", text[pos:])
+        if m_pragma:
+            pos += m_pragma.end()
+            continue
+        if allow_api:
+            m_api = re.match(r"[A-Z0-9_]+_API\b", text[pos:])
+            if m_api:
+                pos += m_api.end()
+                continue
+        break
+    return pos
+
+
+def _impact_parse_type_head(text, pos):
+    """Parse a UCLASS/USTRUCT/UINTERFACE/UENUM header starting at `pos` (after the macro's ')').
+    Handles template<...>, *_API, UE_DEPRECATED(...), [[deprecated(...)]] before or after class/struct/enum.
+    Returns (cpp_name, base_name, end_pos) or None."""
+    pos = _impact_skip_cpp_trivia(text, pos, allow_api=False)
+    m_tpl = re.match(r"template\s*<[^>]*>", text[pos:])
+    if m_tpl:
+        pos = _impact_skip_cpp_trivia(text, pos + m_tpl.end(), allow_api=False)
+    m_kw = re.match(r"(class|struct|enum)(?:\s+(?:class|struct))?\b", text[pos:])
+    if not m_kw:
+        return None
+    pos = _impact_skip_cpp_trivia(text, pos + m_kw.end(), allow_api=True)
+    m_name = re.match(r"(\w+)(?:\s+final\b)?", text[pos:])
+    if not m_name:
+        return None
+    cpp = m_name.group(1)
+    pos = _impact_skip_cpp_trivia(text, pos + m_name.end(), allow_api=False)
+    base = ""
+    if pos < len(text) and text[pos] == ":":
+        m_base = re.match(r":\s*(?:public\s+|protected\s+|private\s+)?(?:\w+\s*::\s*)*(\w+)", text[pos:])
+        if m_base:
+            base = m_base.group(1)
+            pos += m_base.end()
+    return cpp, base, pos
+
+
+def _impact_body_span(text, pos):
+    """Find the (open_brace, close_brace) span of a class/struct body starting after its header at `pos`.
+    Returns None for forward declarations (';' before '{'); returns (open, len(text)) if unclosed."""
+    n = len(text)
+    i = pos
+    open_at = -1
+    while i < n:
+        c = text[i]
+        if c == "/" and i + 1 < n:
+            if text[i + 1] == "/":
+                nl = text.find("\n", i + 2)
+                i = n if nl < 0 else nl + 1
+                continue
+            if text[i + 1] == "*":
+                ec = text.find("*/", i + 2)
+                i = n if ec < 0 else ec + 2
+                continue
+        if c in ("'", '"'):
+            q = c
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if c == ";":
+            return None
+        if c == "{":
+            open_at = i
+            break
+        i += 1
+    if open_at < 0:
+        return None
+    depth = 0
+    i = open_at
+    while i < n:
+        c = text[i]
+        if c == "/" and i + 1 < n:
+            if text[i + 1] == "/":
+                nl = text.find("\n", i + 2)
+                i = n if nl < 0 else nl + 1
+                continue
+            if text[i + 1] == "*":
+                ec = text.find("*/", i + 2)
+                i = n if ec < 0 else ec + 2
+                continue
+        if c in ("'", '"'):
+            q = c
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return open_at, i
+        i += 1
+    return open_at, n
+
+
 def _impact_module_of(rel, build_dirs=None):
     """The module a Source file belongs to: the nearest folder above it with a <Module>.Build.cs (build_dirs maps
     lowered folders to module names), else the folder right under Source."""
@@ -25455,7 +27652,7 @@ def _impact_module_of(rel, build_dirs=None):
 def impact_declarations(rel, text, build_dirs=None):
     """Reflected declarations in one C++ file: UCLASS/USTRUCT/UINTERFACE/UENUM types and UPROPERTY/UFUNCTION
     members, each with its reflected name (the A/U/F/I prefix removed the way UHT does), owner, base and line."""
-    out, types = [], []
+    out, types, scopes = [], [], []
     module = _impact_module_of(rel, build_dirs)
     line, at = 1, 0
     for m in _IMPACT_MACRO_RX.finditer(text):
@@ -25469,16 +27666,20 @@ def impact_declarations(rel, text, build_dirs=None):
         line += text.count("\n", at, m.start())
         at = m.start()
         if macro in ("UCLASS", "USTRUCT", "UINTERFACE", "UENUM"):
-            t = _IMPACT_TYPE_RX.match(text, end)
-            if not t:
+            parsed = _impact_parse_type_head(text, end)
+            if not parsed:
                 continue
+            cpp, base, head_end = parsed
             kind = {"UCLASS": "class", "USTRUCT": "struct", "UINTERFACE": "interface", "UENUM": "enum"}[macro]
-            cpp = t.group(2)
             prefixes = _IMPACT_TYPE_PREFIXES.get(kind, "")
             name = cpp[1:] if len(cpp) > 2 and cpp[0] in prefixes and cpp[1].isupper() else cpp
-            decl = {"kind": kind, "cpp": cpp, "name": name, "owner": "", "base": t.group(3) or "",
+            decl = {"kind": kind, "cpp": cpp, "name": name, "owner": "", "base": base,
                     "file": rel, "line": line, "module": module, "pos": m.start()}
             types.append(decl)
+            if kind != "enum":
+                span = _impact_body_span(text, head_end)
+                if span is not None:
+                    scopes.append((span[0], span[1], decl))
             out.append(decl)
             continue
         stop = text.find("(" if macro == "UFUNCTION" else ";", end)
@@ -25494,8 +27695,12 @@ def impact_declarations(rel, text, build_dirs=None):
             name = mm.group(1) if mm else ""
         if not name or name[0].isdigit():
             continue
-        owner = [d for d in types if d["pos"] < m.start()]
-        owner = owner[-1] if owner else None
+        enclosing = [s for s in scopes if s[0] < m.start() < s[1]]
+        if enclosing:
+            owner = max(enclosing, key=lambda s: s[0])[2]
+        else:
+            non_enum = [d for d in types if d["pos"] < m.start() and d["kind"] != "enum"]
+            owner = non_enum[-1] if non_enum else None
         out.append({"kind": "function" if macro == "UFUNCTION" else "property", "cpp": name, "name": name,
                     "owner": owner["name"] if owner else "", "owner_cpp": owner["cpp"] if owner else "",
                     "owner_kind": owner["kind"] if owner else "", "base": "", "file": rel, "line": line,
@@ -26660,23 +28865,17 @@ class ImpactRun(object):
 
     def write_cache(self, skip=()):
         """Save the cache now, under the lock: two runs at once, one merges, writes and renames (skip: merge_saved)."""
-        locked = _impact_lock(self.cache_path + ".lock")
-        try:
-            _impact_drop_stale_temps(self.cache_path)
-            if _impact_stat(self.cache_path) != self.cache_stat:
-                self.merge_saved(self.new_cache, skip)
-            impact_cache_save(self.cache_path, self.new_cache,
-                              lambda done, total: self.progress("cache MB written", done, total))
-            self.cache_stat = _impact_stat(self.cache_path)     # this run's own save: nothing to merge next time
-            self.cache_written, self.cache_changed, self.cache_error = True, False, None
-        except (OSError, IOError) as e:
-            self.cache_error = str(e)
-        finally:
-            if locked:
-                try:
-                    os.remove(self.cache_path + ".lock")
-                except OSError:
-                    pass
+        with _LocalLock(self.cache_path + ".lock", timeout=10.0, best_effort=True, cleanup=True):
+            try:
+                _impact_drop_stale_temps(self.cache_path)
+                if _impact_stat(self.cache_path) != self.cache_stat:
+                    self.merge_saved(self.new_cache, skip)
+                impact_cache_save(self.cache_path, self.new_cache,
+                                  lambda done, total: self.progress("cache MB written", done, total))
+                self.cache_stat = _impact_stat(self.cache_path)     # this run's own save: nothing to merge next time
+                self.cache_written, self.cache_changed, self.cache_error = True, False, None
+            except (OSError, IOError) as e:
+                self.cache_error = str(e)
 
     def save_cache(self, skip=()):
         """Count what was not read, save the cache when it changed, and take the current records outside --under."""
@@ -27414,8 +29613,11 @@ class ImpactRun(object):
             state = "not saved (%s)" % self.cache_error
         elif OUT.dry_run and self.cache_changed:
             state = "not saved (--dry-run)"
-        return "cache: %s, %d packages (%s)" % (os.path.relpath(self.cache_path, self.p.dir).replace("\\", "/"),
-                                                self.cache_size, state)
+        try:
+            cache_disp = os.path.relpath(self.cache_path, self.p.dir).replace("\\", "/")
+        except ValueError:
+            cache_disp = self.cache_path.replace("\\", "/")
+        return "cache: %s, %d packages (%s)" % (cache_disp, self.cache_size, state)
 
     def folder_counts(self, indices):
         """Packages per top folder (/Game/Characters), most first."""
@@ -27857,8 +30059,8 @@ def record_uak_error(exc, command=None):
         project_dir = locate_project_dir()
         if not project_dir:
             return
-        local = os.path.join(project_dir, "AgentKit", ".local")
-        if not os.path.isdir(os.path.join(project_dir, "AgentKit")):
+        local = resolve_local_dir(project_dir)
+        if not os.path.isdir(os.path.join(project_dir, "AgentKit")) and not os.path.isdir(os.path.dirname(local)):
             return
         ensure_dir(local)
         path = os.path.join(local, ERRORS_FILE)
@@ -28382,19 +30584,44 @@ def tidy_survey(project):
           "housekeeper",
           [{"path": f[0], "bytes": f[1]} for f in mem[:40]])
     # 3. scratch files
-    scratch = _tidy_files(os.path.join(agentkit, ".local", "scratch"))
+    scratch = _tidy_files(os.path.join(project.local_dir, "scratch"))
     old = [f for f in scratch if now - f[2] > TIDY_SCRATCH_OLD_DAYS * 86400]
     sc_findings = (["%d older than %d days" % (len(old), TIDY_SCRATCH_OLD_DAYS)] if old else [])
     sc_total = sum(f[1] for f in scratch)
     if sc_total > TIDY_SCRATCH_BIG:
         sc_findings.append("%s total in scratch (over 25 MB)" % human_size(sc_total))
+    def _sc_rel(fp):
+        try:
+            return os.path.relpath(fp, project.dir).replace(os.sep, "/")
+        except ValueError:
+            return fp.replace(os.sep, "/")
     group("scratch", "Scratch files (AgentKit/.local/scratch/)", scratch, sc_findings,
           "The Housekeeper deletes the ones the human picks (all, or those older than %d days)."
           % TIDY_SCRATCH_OLD_DAYS, "housekeeper",
-          [{"path": os.path.relpath(f[0], project.dir).replace(os.sep, "/"), "bytes": f[1],
+          [{"path": _sc_rel(f[0]), "bytes": f[1],
             "days": int((now - f[2]) // 86400)} for f in sorted(scratch, key=lambda f: f[2])[:40]])
-    # 4. setup's copies next to files the owner changed
+    # 4. setup's copies next to files the owner changed (also inside AgentKitBridge/AgentKitGraph Content/Python)
     new = [f for f in _tidy_files(workspace) if f[0].endswith(".agentkit-new")]
+    seen_new = set(os.path.normcase(os.path.realpath(f[0])) for f in new)
+    for plug in ("AgentKitBridge", "AgentKitGraph"):
+        pdir = os.path.join(project.dir, "Plugins", plug)
+        if not os.path.isdir(pdir):
+            continue
+        for cur, dirs, files in os.walk(pdir):
+            dirs[:] = [x for x in dirs if x.lower() not in ("binaries", "intermediate", "saved", "deriveddatacache", ".git")]
+            for name in files:
+                if not name.endswith(".agentkit-new"):
+                    continue
+                full = os.path.join(cur, name)
+                real = os.path.normcase(os.path.realpath(full))
+                if real in seen_new:
+                    continue
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                seen_new.add(real)
+                new.append((full, st.st_size, st.st_mtime))
     group("agentkit_new", "Setup's newer copies (*.agentkit-new, next to files you changed)", new,
           ["%d waiting" % len(new)] if new else [],
           "For each: keep your file (the Housekeeper deletes the .agentkit-new copy) or take setup's (you merge or "
@@ -28647,7 +30874,7 @@ def cleanup_findings(project):
             out.append("Claude Code's memory index (MEMORY.md) is %d lines" % lines)
             break
     now = time.time()
-    scratch = _tidy_files(os.path.join(project.dir, "AgentKit", ".local", "scratch"))
+    scratch = _tidy_files(os.path.join(project.local_dir, "scratch"))
     old = [f for f in scratch if now - f[2] > TIDY_SCRATCH_OLD_DAYS * 86400]
     if len(old) >= TIDY_REMIND_SCRATCH:
         out.append("%d scratch files are older than %d days" % (len(old), TIDY_SCRATCH_OLD_DAYS))
@@ -28960,6 +31187,8 @@ def build_parser(json_errors=False):
                         "popups (inspect dialogs), or popup (act on a popup)")
     p.add_argument("--map", default=None)
     p.add_argument("--no-mcp", action="store_true", help="do not start the native MCP server")
+    p.add_argument("--focus", action="store_true",
+                   help="open: bring an already-running Unreal Editor window to the front")
     p.add_argument("--save", action="store_true",
                    help="close/restart: back up and save unsaved editor assets/maps first (`uak save`)")
     p.add_argument("--timeout", type=int, default=None,
@@ -29048,6 +31277,8 @@ def build_parser(json_errors=False):
                         "other LogScript script errors, Blueprint Runtime Error, LogBlueprint compile warnings); "
                         "repeats folded, errors first, --tail lines of whole messages")
     p.add_argument("--crash", action="store_true")
+    p.add_argument("--no-mark", action="store_true",
+                   help="with --crash, inspect new crashes without marking them seen")
     p.add_argument("--name", default=None)
 
     p = add("jobs", cmd_jobs, "list background jobs, or show one (uak jobs ID)")
@@ -29206,7 +31437,7 @@ def main(argv=None):
     ctx = Context(args)
     try:
         rc = int(args.func(ctx, args) or 0)
-        if args.command == "build" and not getattr(args, "background", False):
+        if args.command == "build" and not getattr(args, "background", False) and rc in (EXIT_OK, EXIT_FAIL):
             try:
                 note_result(ctx.project(), "build", ok=rc == EXIT_OK)
             except UakError:

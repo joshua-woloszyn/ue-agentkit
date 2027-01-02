@@ -22,10 +22,63 @@ def _backup_rel(project, path):
     full = os.path.realpath(norm_user_path(path))
     root = os.path.realpath(project.dir)
     if os.path.normcase(full).startswith(os.path.normcase(root) + os.sep):
-        return os.path.relpath(full, root).replace(os.sep, "/"), full
+        try:
+            return os.path.relpath(full, root).replace(os.sep, "/"), full
+        except ValueError:
+            pass
     import hashlib
     tag = hashlib.sha1(os.path.normcase(full).encode("utf-8", "surrogateescape")).hexdigest()[:8]
     return "_outside_/%s/%s" % (tag, os.path.basename(full)), full
+
+
+def _backup_is_worktree(project):
+    return os.path.normcase(os.path.realpath(getattr(project, "main_dir", project.dir))) != \
+        os.path.normcase(os.path.realpath(project.dir))
+
+
+def _backup_worktree_prefix(project):
+    """Subfolder inside a backup stamp dir when snapshotting from a linked git worktree so main/worktree snapshots
+    never collide on the same relative path in the same second."""
+    if not _backup_is_worktree(project):
+        return ""
+    import hashlib
+    cur = os.path.normcase(os.path.realpath(project.dir))
+    return "_wt_%s" % hashlib.sha1(cur.encode("utf-8", "surrogateescape")).hexdigest()[:8]
+
+
+def _snapshot_belongs_to_project(project, entry):
+    """True when an index record belongs to `project.dir` (isolating linked git worktrees from the main repo and from
+    other worktrees, while keeping moved/renamed main-repo snapshots portable)."""
+    if not isinstance(entry, dict):
+        return False
+    cur_real = os.path.realpath(project.dir)
+    cur_norm = os.path.normcase(cur_real)
+    in_wt = _backup_is_worktree(project)
+    rec_root = entry.get("project_root")
+    rec_wt = bool(entry.get("worktree"))
+    if isinstance(rec_root, str) and rec_root.strip():
+        try:
+            rr_norm = os.path.normcase(os.path.realpath(rec_root))
+        except (TypeError, ValueError, OSError):
+            rr_norm = os.path.normcase(rec_root)
+        if rr_norm == cur_norm:
+            return True
+        if in_wt or rec_wt:
+            return False
+        # Main repo: allow legacy/moved main-repo snapshots only if the recorded old project root no longer exists.
+        return not os.path.isdir(rec_root)
+    if rec_wt and not in_wt:
+        return False
+    src = str(entry.get("source") or "")
+    if in_wt:
+        if not src:
+            return False
+        try:
+            src_norm = os.path.normcase(os.path.realpath(src))
+        except (TypeError, ValueError, OSError):
+            return False
+        return src_norm.startswith(cur_norm + os.sep)
+    return True
 
 
 def _same_file(a, b):
@@ -129,15 +182,29 @@ def _snapshot_problem(project, snap):
     return ""
 
 
-def _new_stamp(root):
-    """A snapshot folder's name: the time to the second, with -2, -3 ... when that folder exists already (6.9: a
-    second snapshot in the same second used to land in the first one's folder and replace its copy)."""
+def _new_stamp(root, make=True, suffix=""):
+    """A snapshot folder's name: the time to the second, with -2, -3 ... when that folder exists already (6.9 / 10.55).
+    When make=True, creates the folder atomically via os.mkdir so concurrent backups in the same second never collide."""
     base = timestamp()
-    stamp, n = base, 2
-    while os.path.exists(os.path.join(root, stamp)):
-        stamp = "%s-%d" % (base, n)
+    n = 1
+    while True:
+        if suffix:
+            stamp = ("%s%s" % (base, suffix)) if n == 1 else ("%s%s-%d" % (base, suffix, n))
+        else:
+            stamp = base if n == 1 else ("%s-%d" % (base, n))
+        full = os.path.join(root, stamp)
+        if not make:
+            if not os.path.exists(full):
+                return stamp
+        else:
+            try:
+                _backup_io_retry(lambda r=root: ensure_dir(r))
+                os.mkdir(full)
+                return stamp
+            except OSError as exc:
+                if exc.errno != errno.EEXIST or n > 999:
+                    raise UakError("cannot create snapshot folder %s: %s" % (full, exc), EXIT_ENV)
         n += 1
-    return stamp
 
 
 def _new_run_dir(root, make=True):
@@ -254,7 +321,7 @@ def _read_backup_index(project):
             obj = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(obj, dict):
+        if not isinstance(obj, dict) or not _snapshot_belongs_to_project(project, obj):
             continue
         resolved = _resolve_backup_dest(project, obj)
         raw = str(obj.get("dest") or "")
@@ -359,21 +426,27 @@ def _backup_snapshot_files(p, files, note="", keep=None):
     keep_n = keep if keep is not None else _backups_keep()
     if not resolved_files:
         return None, [], keep_n
-    stamp = _new_stamp(root)
+    stamp = _new_stamp(root, make=not OUT.dry_run)
+    created_stamp = not OUT.dry_run
+    wt_prefix = _backup_worktree_prefix(p)
+    proj_root_real = os.path.realpath(p.dir)
+    in_wt = _backup_is_worktree(p)
     done = []
+    lock_path = os.path.join(os.path.dirname(root), "backups.lock")
     for _f, rel, full in resolved_files:
         try:
             size = _backup_io_retry(lambda f_src=full: os.path.getsize(f_src))
         except (OSError, IOError) as exc:
-            if not done:
+            if created_stamp and not done:
                 shutil.rmtree(os.path.join(root, stamp), ignore_errors=True)
             raise UakError("cannot snapshot %s: %s" % (rel, exc), EXIT_ENV,
                            hint="Close any program holding the file open (such as Unreal Editor) or check folder "
                                 "permissions, then retry.")
         if size > BACKUP_WARN_MB * 1024 * 1024:
             OUT.warn("%s is %d MB; the snapshot takes as much disk" % (rel, size // (1024 * 1024)))
-        dest_rel = "%s/%s" % (stamp, rel)
-        dest = os.path.join(root, stamp, *rel.split("/"))
+        rel_dest_parts = ([wt_prefix] if wt_prefix else []) + rel.split("/")
+        dest_rel = "/".join([stamp] + rel_dest_parts)
+        dest = os.path.join(root, stamp, *rel_dest_parts)
         announce(["copy", full, dest])
         if not OUT.dry_run:
             copied = False
@@ -390,15 +463,19 @@ def _backup_snapshot_files(p, files, note="", keep=None):
                         pass
                 digest = _backup_io_retry(lambda d=dest: _file_sha256(d))
                 rec = {"t": iso_now(), "ts": round(time.time(), 3), "stamp": stamp, "rel": rel,
-                       "source": full, "dest": dest, "dest_rel": dest_rel, "size": size, "sha256": digest}
+                       "source": full, "dest": dest, "dest_rel": dest_rel, "size": size, "sha256": digest,
+                       "project_root": proj_root_real}
+                if in_wt:
+                    rec["worktree"] = True
                 if fmode is not None:
                     rec["mode"] = fmode
                 if note:
                     rec["note"] = note
                 line = json.dumps(rec, sort_keys=True) + "\n"
                 def _append_idx(ln=line):
-                    with open(_backup_index(p), "a", encoding="utf-8") as idx:
-                        idx.write(ln)
+                    with _LocalLock(lock_path, timeout=10.0, best_effort=True, cleanup=True):
+                        with open(_backup_index(p), "a", encoding="utf-8") as idx:
+                            idx.write(ln)
                 _backup_io_retry(_append_idx)
             except (OSError, IOError) as exc:
                 if copied:
@@ -406,14 +483,15 @@ def _backup_snapshot_files(p, files, note="", keep=None):
                         os.remove(dest)
                     except OSError:
                         pass
-                if not done:
+                if created_stamp and not done:
                     shutil.rmtree(os.path.join(root, stamp), ignore_errors=True)
                 raise UakError("cannot snapshot %s: %s" % (rel, exc), EXIT_ENV,
                                hint="Close any program holding the file open (such as Unreal Editor) or check folder "
                                     "permissions, then retry.")
         done.append({"file": rel, "snapshot": dest, "size": size})
     if not OUT.dry_run:
-        _prune_backups(p, keep_n, keep_stamp=stamp)
+        with _LocalLock(lock_path, timeout=10.0, best_effort=True, cleanup=True):
+            _prune_backups(p, keep_n, keep_stamp=stamp)
     return stamp, done, keep_n
 
 
@@ -431,7 +509,7 @@ def _backup_take(p, a):
 
 
 def _read_backup_index_raw(project):
-    """Every snapshot line of the index, also those whose file was pruned since."""
+    """Every snapshot line of the index for this project/worktree, also those whose file was pruned since."""
     out = []
     path = _backup_index(project)
     if os.path.isfile(path):
@@ -445,7 +523,7 @@ def _read_backup_index_raw(project):
                 obj = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(obj, dict) and obj.get("rel"):
+            if isinstance(obj, dict) and obj.get("rel") and _snapshot_belongs_to_project(project, obj):
                 out.append(obj)
     return out
 
@@ -490,7 +568,7 @@ def _backup_restore_task(ctx, a, p):
     changed, first_change = [], {}
     for e in read_touched(p):
         if in_task(e) and e.get("event") == "post-tool" and e.get("kind") == "edit" \
-                and e.get("tool") != "backup --restore --task":
+                and e.get("tool") != "backup --restore --task" and _snapshot_belongs_to_project(p, e):
             for rel in e.get("paths") or []:
                 k = key_of(rel)
                 if k not in first_change and not rel.lower().startswith("agentkit/.local/"):
@@ -573,18 +651,19 @@ def _backup_restore_task(ctx, a, p):
     safety = None
     if plan and not OUT.dry_run:
         root = backups_root(p)
-        safety = timestamp() + "-before-undo"
-        n = 2
-        while os.path.exists(os.path.join(root, safety)):        # a second undo in the same second keeps the first
-            safety = "%s-before-undo-%d" % (timestamp(), n)
-            n += 1
+        safety = _new_stamp(root, make=True, suffix="-before-undo")
+        lock_path = os.path.join(os.path.dirname(root), "backups.lock")
+        wt_prefix = _backup_worktree_prefix(p)
+        proj_root_real = os.path.realpath(p.dir)
+        in_wt = _backup_is_worktree(p)
         safety_written = 0
         try:
             for rel, full, _snap, _sdest in plan:
                 if not os.path.isfile(full):
                     continue
-                dest_rel = "%s/%s" % (safety, rel)
-                dest = os.path.join(root, safety, *rel.split("/"))
+                rel_dest_parts = ([wt_prefix] if wt_prefix else []) + rel.split("/")
+                dest_rel = "/".join([safety] + rel_dest_parts)
+                dest = os.path.join(root, safety, *rel_dest_parts)
                 _backup_io_retry(lambda d=dest: ensure_dir(os.path.dirname(d)))
                 _backup_io_retry(lambda f_src=full, d=dest: shutil.copyfile(f_src, d))
                 fmode = _backup_posix_mode(full)
@@ -597,13 +676,16 @@ def _backup_restore_task(ctx, a, p):
                 digest = _backup_io_retry(lambda d=dest: _file_sha256(d))
                 rec = {"t": iso_now(), "ts": round(time.time(), 3), "stamp": safety, "rel": rel,
                        "source": full, "dest": dest, "dest_rel": dest_rel, "size": fsize, "sha256": digest,
-                       "note": "before task undo"}
+                       "note": "before task undo", "project_root": proj_root_real}
+                if in_wt:
+                    rec["worktree"] = True
                 if fmode is not None:
                     rec["mode"] = fmode
                 line = json.dumps(rec, sort_keys=True) + "\n"
                 def _append_safety(ln=line):
-                    with open(_backup_index(p), "a", encoding="utf-8") as idx:
-                        idx.write(ln)
+                    with _LocalLock(lock_path, timeout=10.0, best_effort=True, cleanup=True):
+                        with open(_backup_index(p), "a", encoding="utf-8") as idx:
+                            idx.write(ln)
                 _backup_io_retry(_append_safety)
                 safety_written += 1
         except (OSError, IOError) as exc:

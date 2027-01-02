@@ -437,13 +437,11 @@ Every change must keep these. Breaking one is at least a severity 4, most are a 
   holds its own table of every agent's read-only and no-delegation fields (`READONLY_WALLS`, `NO_DELEGATION_WALLS`)
   and checks the generated files against it; change that table only to tighten a wall. One exception: a widening
   the owner asked for that stays off until the owner turns it on ships as a minor release, because a project without
-  it keeps every wall as it was (6.1 `--readonly-mcp`, the owner's "yes" to Question 1 of the 6.0 report). A second
-  one, by the owner's words in 7.1 ("the read only agents keep asking for permission to use python to read and check
-  work ... cut down by default so it doesn't ask unless actually needed or changing game files"): a read-only role's
-  Python runs without a question when the hook has read all of its code and found nothing that writes, deletes,
-  starts a program it does not know, goes to the network or runs code it cannot read (`python_code_effect`). Any
-  doubt is a question, as before, and a redirect into a file stays denied. Never make that reader guess "it only
-  reads".
+  it keeps every wall as it was (6.1 `--readonly-mcp`, the owner's "yes" to Question 1 of the 6.0 report). Read-only
+  roles' Python is judged by a strict read-only allowlist (`python_code_effect`): only proven read-only stdlib calls
+  pass AgentKit's hook neutrally (no forced auto-approval, so the host's own permission prompt still applies and
+  planted modules cannot bypass it). Any doubt is a question, and a redirect into a file stays denied. Never make
+  that reader guess "it only reads".
 - **Ask unless known harmless** (7.1). A version control command the kit does not know, and a tool of another
   program whose own name does not clearly read, count as ones that may change something. New commands and tools go
   on the "harmless" lists one by one (`_GIT_SAFE`, `_P4_SAFE`, `_CM_SAFE`, `_GH_SAFE_VERBS`, the read words of
@@ -963,7 +961,7 @@ questions waiting for the owner, what is not tested, and ideas not done. Replace
 the history.
 
 ## Current state
-- **Work:** finished: 10.54 is released (`UE_AgentKit_v10.54`). The public repository is
+- **Work:** finished: 10.55 is released (`UE_AgentKit_v10.55`). The public repository is
   https://github.com/joshua-woloszyn/ue-agentkit (no dash at the end since 10.4): its `AGENTS.md` holds the
   authoritative standing maintainer rules, its `releases/` folder holds the published version (`latest.json` says
   which), and its `dev/` folder holds this tree (`dev/tree/`), the tools and fixtures (`dev/tools/`) and the docs.
@@ -971,23 +969,28 @@ the history.
   (two decimal places, or more when the owner asks) on push/ship/publish. Use Branch + PR with squash merge (one clean
   commit per release), the owner's GitHub no-reply email, and placeholder names (`devuser`,
   `DevPC`, `Dev_Main`).
-- **Version:** 10.54 (after 10.53; the next one is 10.55). Only bump `+0.01` with two decimal places on push / ship /
-  publish (`10.41` -> `10.42` -> ... -> `10.53` -> `10.54` -> `10.55`; `11.00` -> `11.01`). Larger minor bumps
+- **Version:** 10.55 (after 10.54; the next one is 10.56). Only bump `+0.01` with two decimal places on push / ship /
+  publish (`10.41` -> `10.42` -> ... -> `10.54` -> `10.55` -> `10.56`; `11.00` -> `11.01`). Larger minor bumps
   require `--owner-approved-bump`, and major bumps (`X.00`) are always the owner's decision
   (`BUNDLE_FLAGS=--owner-approved-major`) with no breaking change to project updates. The kit's version is its own
   number, not an engine version: `CHECKED_ENGINE` is still 5.8.
-- **What changed in 10.54:**
-  - **Phantom `"Director"` specialist fix (`80_overlay_subagents.py`, `overlay.py`, `test_60.py` `CS-1`):** normalizes `director`, `uak-director`, `main`, and `unknown` in `cmd_now` / `_activity_who` and `overlay.py` (`is_director`, `role_label`, `Feed.add`, `Board._feed_of`) so passing `--who Director` or reading legacy `"uak-director"` logs never creates a duplicate specialist badge in `TEAM` (verified with Xvfb screenshot).
-  - **Agent-facing Unreal crash cleanup & popup actions (`10_project.py`, `40_check_graph.py`, `70_hooks_parse.py`, `75_hooks_policy.py`, `80_overlay_subagents.py`, `90_cli.py`, rules/roles/skills, `test_60.py` `CS-2`):** adds project-scoped `list_project_unreal_processes`, `uak editor cleanup` (terminates only crashed/hung Unreal processes & `CrashReportClient`/`WerFault`, never a healthy editor), `uak editor popups [--screenshot]` (Win32 + UIA + log hints + stdlib PNG capture), and `uak editor popup` (`--click`, `--key`, `--click-at`, `--close`), gating destructive choices (*Don't Save*, *Discard*, *Delete*, confirming Delete, or blind `--key`/`--click-at` on Save/Delete dialogs) to allow without asking in `autonomous` mode and ask by default in `balanced` / `ask` modes.
-  - **Live "Always (no approval)" for extra subagents (`75_hooks_policy.py`, `director.md`, `hookrules.py`, `profile.py`, `test_60.py` `CS-3`):** announces the live `spawn_agents` setting from `project.json` on every session start and clarifies the Project Rules label as **Always (no approval)** (verified with Xvfb screenshot; isolated branch/worktree clones still ask).
-  - **Custom rules & custom skills contradiction review in cleanup (`90_cli.py`, `overlay.py`, `uak-cleanup/SKILL.md`, `housekeeper.md`, `test_60.py` `CS-4`):** `uak tidy` and `/uak-cleanup` list active custom rules, custom skills, built-in overrides, `hooks.json` lists, and disabled hook checks, and offer a read-only contradiction review by the Housekeeper (Housekeeper write walls strictly unchanged).
-  - Earlier maintainer handoff notes (releases 6.1 through 10.3) are archived in `dev/HISTORY.md`; 10.41–10.53 details are in `dev/CHANGELOG.md`.
+- **What changed in 10.55:**
+  - **7-wave security, runtime, setup, editor, and UI hardening (`W1`–`W7` in `test_60.py`):** worktree safety rule enforcement & isolated worktree backups, disabled Python auto-approval (`PINNED` in `test57_handoff.py` updated on purpose to match the new Python rule in `MAINTAINING.md`), shell parser & fixed literal-mention allowlist, Housekeeper never-touch enforcement, subagent persistence & Codex `UAK_HUMAN_OK=1` gating, `PostToolUse` terminal file logging, full session UUIDs, non-editor MCP classification, multi-agent hook parity, setup/format/hookrules/local-mode fixes, retired `agent_scope: personal`, on-demand specialist skill loading, headless `uak report` chat fallback, editor popup/cleanup/Bridge/Graph/Impact fixes, same-pgrp-safe `kill_tree`, atomic portable backups (`AgentKit/.local/backups.lock`), launcher guards, two-pass AST undefined-name check, overlay Compare/view/GDI fixes, and Phone Companion incremental DOM + multi-option plans.
+  - **Unified Unreal node graph layout rule (`ue-graph-layout.md`):** replaced `ue-blueprint-format.md` with deterministic layout/hygiene rules across Blueprints, UMG, AnimBP, Materials, Control Rig, MetaSounds, PCG, and Niagara Scratch Pads, plus default-on real editor before/after graph snapshot guidance.
+  - **Quick-open Unreal Editor button in overlay top bar (`overlay.py`, `40_check_graph.py`, `90_cli.py`, `A71-9`, `A71-18`):** vector Unreal `u` icon button left of History calling `uak editor --focus --json` off-thread (verified with Xvfb screenshots).
+  - **Keep `uak backup` snapshots on uninstall & POSIX symlink guard (`cli.py`, `state.py`, `util.py`, `US-1`–`US-7`):** preserves `AgentKit/.local/backups/` on uninstall and fixes `rmtree_force` not to follow symlinks or strip directory `+x`.
+  - Earlier maintainer handoff notes (releases 6.1 through 10.3) are archived in `dev/HISTORY.md`; 10.41–10.54 details are in `dev/CHANGELOG.md`.
 - **Fixed:**
-  - [2] `uak now --who Director` rendered a phantom `"Director"` specialist badge in the Overlay `TEAM` panel - `80_overlay_subagents.py`, `overlay.py` (`CS-1`) - normalizes Director aliases on write and renders legacy `"uak-director"` entries as the main Director
+  - [5] Linked and nested git worktrees skipped safety blocks and custom rules - `75_hooks_policy.py`, `10_project.py`, `60_backup.py` (`W1-1`, `W1-2`) - resolves main-repo project rules and custom lists in worktrees while isolating worktree backups
+  - [5] Read-only Python hook auto-approval could pass destructive or module-shadowed code - `75_hooks_policy.py`, `70_hooks_parse.py` (`W1-3`) - turns off Python auto-approval (`neutral` pass) and tightens AST inspection against escapes and shadowing
+  - [4] POSIX backtick-quote parsing, literal mentions, multiline commits/patch, subagent persistence, and Codex `UAK_HUMAN_OK=1` - `70_hooks_parse.py`, `75_hooks_policy.py`, `80_overlay_subagents.py` (`W1-4`–`W1-10`) - hardens shell parsing, fixed literal allowlist, subagent persistence, and Codex read-only walls
+  - [4] Missing terminal file-change logging, truncated session IDs, and MCP/host hook parity gaps - `75_hooks_policy.py`, `80_overlay_subagents.py`, `90_cli.py`, `adapters.py` (`W2-1`–`W2-6`) - logs shell writes/moves/deletes in `PostToolUse`, keeps full session IDs, and aligns multi-agent hooks
+  - [3] Heavy specialist skill preloads, headless `uak report` invisibility, `rmtree_force` symlink `chmod 0o600`, and setup/editor/runtime/UI bugs - `adapters.py`, `util.py`, `cli.py`, `40_check_graph.py`, `60_backup.py`, `overlay.py`, `app.py`, `companion.py` (`W3`–`W7`, `US-7`) - loads skills on demand, guards symlinks, and resolves setup, editor, backup, overlay, and companion issues
+  - [2] Housekeeper shell deletes skipping `never_touch`, `clean_entry` wildcards, non-portable/mode-losing/pruned backups, and off-game-thread Bridge log flush - `75_hooks_policy.py`, `hookrules.py`, `60_backup.py`, `bridge_plugin` - fixed and removed from `OPEN_BUGS.md`
 - **Open bugs:** kept in their own file, `OPEN_BUGS.md` next to this one (in the tree:
   `tree/content/kit/OPEN_BUGS.md`), as a severity list. A bug that is fixed moves from there to "Fixed" above.
 - **Questions for the owner:** none open (the 6.0 report answers are archived in `dev/HISTORY.md`).
-- **Not tested:** the owner explicitly requested skipping the full `run_tests.sh` suite for 10.54; targeted checks (`build_uak.py --check`, `validate_content.py`, `lint_agent_files.py`, `test57_handoff.py`, `test_hooks58.py`, `test_90_app.py`, `test_60.py` `t_cleanup_sessions_director_spawn` / `t_796_housekeeper` / `t_797_cleanup_reminders` / `t_1046_antigravity_and_ephemeral`, plus Xvfb UI screenshot proofs) all passed with 0 failures and 0 warnings. Still untested are everything under "Known limits": real Windows 10/11 PC (installer, desktop app, frameless windows, live Win32 `PrintWindow`/UIA/`BM_CLICK`/`SendInput` popup actions and `CrashReportClient` cleanup on a real Unreal Editor, taskbar preview/button, `PassThrough`, `Get-CimInstance`, `WM_CLOSE`, `uak.cmd`, PowerShell hooks, real Git Bash + Perforce), real macOS, real Perforce server, real Unreal Editor (4.26–5.9), and real Antigravity, Claude Code, Codex CLI 0.179+ / GPT-6.3 Astra, Qwen Code, Factory Droid, and Goose sessions (per-release details in `dev/HISTORY.md`).
+- **Not tested:** all 23 test suites (`build`, `validate_content`, `lint_agent_files --strict`, `test_graph_screenshot`, `test_impact`, `test54_w1`–`test55_fill`, `test56_local` including `10.54 -> 10.55` `PREV_CHANGED` & upgrades, `test57_handoff`, `test_hooks58`, all 136 groups of `test_60`, `test_90_app`, `integration`) and Xvfb/Playwright UI screenshots passed with 0 failures and 0 warnings. Still untested are everything under "Known limits": real Windows 10/11 PC (installer, desktop app, frameless windows, live Win32 `PrintWindow`/UIA/`BM_CLICK`/`SendInput` popup actions, `_win_focus_hwnd` editor focus, `CrashReportClient` cleanup on a real Unreal Editor, taskbar preview/button, `PassThrough`, `Get-CimInstance`, `WM_CLOSE`, `uak.cmd`, PowerShell hooks, real Git Bash + Perforce), real macOS, real Perforce server, real Unreal Editor (4.26–5.9), and real Antigravity, Claude Code, Codex CLI 0.179+ / GPT-6.3 Astra, Qwen Code, Factory Droid, and Goose sessions (per-release details in `dev/HISTORY.md`).
 - **Ideas not done:** try the tests on a Mac, in WSL and in Git Bash; a check that every Python file in the tree
   compiles on the oldest supported Python (3.8); one shared hook line that both `sh` and cmd.exe can run for
   Antigravity, and one for Gemini CLI that bash and PowerShell can both run (each needs a Windows PC to try);

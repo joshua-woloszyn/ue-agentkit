@@ -1,6 +1,6 @@
 ---
 name: uak-async
-description: "Use when writing or auditing multithreaded Unreal C++ code: enforcing Game Thread UObject/UWorld/Slate boundaries, UE::Tasks::Launch and FPipe chains, marshalling back via AsyncTask with TWeakObjectPtr guards, ParallelFor, FRunnable shutdown safety, FTSTicker, and deadlock/race audits."
+description: "Use when writing/auditing multithreaded UE C++: Game Thread, UE::Tasks, AsyncTask, ParallelFor, FTSTicker."
 requires: [cpp]
 roles: [systems-engineer, gameplay-engineer, code-reviewer]
 ---

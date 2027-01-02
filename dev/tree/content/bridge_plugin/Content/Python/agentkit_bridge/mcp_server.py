@@ -79,7 +79,7 @@ class Tool(object):
     """
 
     def __init__(self, name, description, input_schema, handler, game_thread=True,
-                 timeout=None, title=None, annotations=None):
+                 timeout=None, title=None, annotations=None, after_dispatch=None):
         self.name = name
         self.description = description
         self.input_schema = input_schema
@@ -88,6 +88,7 @@ class Tool(object):
         self.timeout = timeout
         self.title = title
         self.annotations = annotations
+        self.after_dispatch = after_dispatch
 
     def describe(self):
         info = collections.OrderedDict()
@@ -441,16 +442,21 @@ class McpApp(object):
         runner = functools.partial(run_tool, tool, args, CallContext(session_id, name))
         if not tool.game_thread or self.dispatcher is None:
             is_error, text = runner()
-            return tool_result(text, is_error)
-        timeout = tool.timeout or self.default_timeout
-        try:
-            is_error, text = self.dispatcher.call(runner, timeout)
-        except DispatchTimeout as exc:
-            return tool_result("%s timed out: %s" % (name, exc), True)
-        except DispatcherStopped as exc:
-            return tool_result("%s: %s" % (name, exc), True)
-        except Exception as exc:
-            return tool_result("%s failed on the game thread: %s" % (name, exc), True)
+        else:
+            timeout = tool.timeout or self.default_timeout
+            try:
+                is_error, text = self.dispatcher.call(runner, timeout)
+            except DispatchTimeout as exc:
+                return tool_result("%s timed out: %s" % (name, exc), True)
+            except DispatcherStopped as exc:
+                return tool_result("%s: %s" % (name, exc), True)
+            except Exception as exc:
+                return tool_result("%s failed on the game thread: %s" % (name, exc), True)
+        if not is_error and tool.after_dispatch is not None:
+            try:
+                is_error, text = tool.after_dispatch(args, is_error, text)
+            except Exception as exc:
+                return tool_result("%s post-step failed: %s" % (name, exc), True)
         return tool_result(text, is_error)
 
 

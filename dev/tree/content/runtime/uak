@@ -5,21 +5,71 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 3
 script="$here/uak.py"
 
 works() {
-  [ -n "$1" ] && "$1" -c 'import sys' >/dev/null 2>&1
+  [ -n "$1" ] && "$1" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1
 }
 
 py=""
-# 1. AgentKit/.local/python.txt (one line, written by AgentKit setup; a Windows path under Git Bash is fine)
-if [ -f "$here/../.local/python.txt" ]; then
-  IFS= read -r py < "$here/../.local/python.txt" || true
-  py=$(printf '%s' "$py" | tr -d '\r')
-  works "$py" || py=""
+# 1. AgentKit/.local/python.txt (one line, written by AgentKit setup; linked git worktrees fall back to main repo)
+pytxt="$here/../.local/python.txt"
+if [ ! -f "$pytxt" ]; then
+  wt_cur=$(CDPATH= cd -- "$here/../.." 2>/dev/null && pwd) || wt_cur=""
+  wt_rel=""
+  wt_i=0
+  while [ -n "$wt_cur" ] && [ "$wt_i" -lt 12 ]; do
+    [ -d "$wt_cur/.git" ] && break
+    if [ -f "$wt_cur/.git" ]; then
+      IFS= read -r gline < "$wt_cur/.git" || gline=""
+      gline=$(printf '%s' "$gline" | tr -d '\r')
+      case "$gline" in
+        [Gg][Ii][Tt][Dd][Ii][Rr]:*)
+          gd=${gline#*:}
+          gd=${gd# }
+          case "$gd" in /*|[A-Za-z]:*) ;; *) gd="$wt_cur/$gd" ;; esac
+          mg=""
+          if [ -f "$gd/commondir" ]; then
+            IFS= read -r cm < "$gd/commondir" || cm=""
+            cm=$(printf '%s' "$cm" | tr -d '\r')
+            case "$cm" in /*|[A-Za-z]:*) mg="$cm" ;; *) mg="$gd/$cm" ;; esac
+          elif [ "$(basename -- "$(dirname -- "$gd")")" = "worktrees" ]; then
+            mg=$(dirname -- "$(dirname -- "$gd")")
+          fi
+          if [ -n "$mg" ] && [ -d "$mg" ]; then
+            mr=$(CDPATH= cd -- "$mg/.." 2>/dev/null && pwd) || mr=""
+            cand="$mr${wt_rel:+/$wt_rel}/AgentKit/.local/python.txt"
+            [ -f "$cand" ] && pytxt="$cand"
+          fi
+          ;;
+      esac
+      break
+    fi
+    wt_parent=$(dirname -- "$wt_cur")
+    [ "$wt_parent" = "$wt_cur" ] && break
+    wt_base=$(basename -- "$wt_cur")
+    wt_rel="$wt_base${wt_rel:+/$wt_rel}"
+    wt_cur="$wt_parent"
+    wt_i=$((wt_i + 1))
+  done
+fi
+if [ -f "$pytxt" ]; then
+  IFS= read -r py < "$pytxt" || true
+  py=$(printf '%s' "$py" | tr -d '\r"')
+  # Avoid spawning Python twice on every call when python.txt points to an executable file on disk.
+  if [ -n "$py" ] && [ -f "$py" ] && [ -x "$py" ]; then
+    :
+  else
+    works "$py" || py=""
+  fi
 fi
 # 2. $UAK_PYTHON
 if [ -z "$py" ] && [ -n "${UAK_PYTHON:-}" ]; then
-  py=$UAK_PYTHON
+  py=$(printf '%s' "$UAK_PYTHON" | tr -d '\r"')
+  if [ -n "$py" ] && [ -f "$py" ] && [ -x "$py" ]; then
+    :
+  else
+    works "$py" || py=""
+  fi
 fi
-# 3. python3, 4. python (skips interpreters that do not run, e.g. the Windows Store stub)
+# 3. python3, 4. python (skips interpreters older than 3.8 or that do not run, e.g. the Windows Store stub)
 for cand in python3 python; do
   [ -n "$py" ] && break
   if command -v "$cand" >/dev/null 2>&1 && works "$cand"; then
@@ -36,7 +86,7 @@ if [ -z "$py" ]; then
   done
 fi
 if [ -z "$py" ]; then
-  echo "uak: no working Python found. Re-run AgentKit setup, or set UAK_PYTHON (3.7 or newer)." >&2
+  echo "uak: no working Python found. Re-run AgentKit setup, or set UAK_PYTHON (3.8 or newer)." >&2
   exit 127
 fi
 
