@@ -28,7 +28,7 @@ docs/            Developer documentation (ARCHITECTURE.md, CONTRIBUTING.md)
 2. **Branch + Pull Request (PR):** in this git checkout, edit `dev/` directly on a new branch (e.g. `feat/<topic>`, `fix/<topic>`, `docs/<topic>`) — skip the old release-archive `_work` folder copy/extract steps — and open a PR against `main`.
 3. **UI screenshots required:** for any desktop app or overlay UI change, render and share screenshots (via `Xvfb` on Linux) so the owner can review and request changes before merging.
 4. **Only publish when asked:** never rebuild/push `releases/` or merge to `main` without the owner's explicit request. Pushing `releases/latest.json` triggers the live in-app auto-updater for users within ~5 minutes.
-5. **Squash merge & commit hygiene:** merge PRs to `main` via **squash merge** so each release is one clean commit (`UE AgentKit <version>`). Use the owner's GitHub no-reply email (`214880322+joshua-woloszyn@users.noreply.github.com`), plain messages, and no AI or `Co-Authored-By:` lines. No git tags or GitHub Releases unless asked.
+5. **Squash merge & commit hygiene:** merge PRs to `main` via **squash merge** so each release is one clean commit (`UE AgentKit <version>`). Use the owner's GitHub no-reply email (`214880322+joshua-woloszyn@users.noreply.github.com`) and plain messages. No git tags or GitHub Releases unless asked.
 
 ## Prerequisites
 
@@ -93,4 +93,4 @@ Only run when the owner explicitly asks to publish a new version:
    bash tools/package.sh tree /tmp/uak-releases UE_AgentKit_v<new_version>
    ```
 3. Copy `UE_AgentKit_Setup_<new_version>.exe` and `ue_agentkit_setup.cmd` into `releases/`, remove the previous `.exe`, update `releases/latest.json` (`version`, `file`, `sha256`, `size`), update root `README.md` links, and sync `dev/MAINTAINING.md` and `dev/OPEN_BUGS.md` from `dev/tree/content/kit/`. Never commit the release `.zip` archive.
-4. Push the branch, open a PR against `main`, and squash-merge as one clean commit (`UE AgentKit <new_version>`) with no AI attribution lines.
+4. Push the branch, open a PR against `main`, and squash-merge as one clean commit (`UE AgentKit <new_version>`).
