@@ -248,7 +248,25 @@ def locate_project_dir():
     here = os.path.dirname(os.path.abspath(__file__))
     if (os.path.basename(here).lower() == "tools"
             and os.path.basename(os.path.dirname(here)).lower() == "agentkit"):
-        return os.path.dirname(os.path.dirname(here))
+        from_file = os.path.dirname(os.path.dirname(here))
+        try:
+            cwd = os.getcwd()
+            wt_root, main_root = _git_worktree_main(cwd)
+            if wt_root and main_root:
+                ff_real = os.path.realpath(from_file)
+                ff_norm = os.path.normcase(ff_real)
+                wt_norm = os.path.normcase(wt_root).rstrip(os.sep)
+                main_norm = os.path.normcase(main_root).rstrip(os.sep)
+                in_wt = (ff_norm == wt_norm or ff_norm.startswith(wt_norm + os.sep))
+                in_main = (ff_norm == main_norm or ff_norm.startswith(main_norm + os.sep))
+                if in_main and not in_wt:
+                    rel_in_repo = os.path.relpath(ff_real, main_root)
+                    cand = os.path.normpath(os.path.join(wt_root, rel_in_repo))
+                    if os.path.isdir(cand):
+                        return os.path.abspath(cand)
+        except (OSError, ValueError):
+            pass
+        return from_file
     cur = os.path.abspath(os.getcwd())
     while True:
         if (os.path.isfile(os.path.join(cur, "AgentKit", "project.json"))
@@ -304,6 +322,30 @@ def _git_worktree_main(path):
             return None, None
         cur = parent
     return None, None
+
+
+def _worktree_main_project_dir(project_dir):
+    """Map a linked git worktree project dir back to its equivalent folder in the main repo, or return project_dir."""
+    pdir = os.path.abspath(project_dir)
+    wt_root, main_root = _git_worktree_main(pdir)
+    if wt_root and main_root:
+        try:
+            rel_wt = os.path.relpath(os.path.realpath(pdir), wt_root)
+            cand = os.path.normpath(os.path.join(main_root, rel_wt))
+            if os.path.isdir(cand):
+                return os.path.abspath(cand)
+        except (OSError, ValueError):
+            pass
+    return pdir
+
+
+def resolve_local_dir(project_dir):
+    """Unified AgentKit/.local path: maps linked git worktrees back to the main repo's AgentKit/.local when present."""
+    pdir = os.path.abspath(project_dir)
+    main_dir = _worktree_main_project_dir(pdir)
+    if main_dir != pdir and os.path.isdir(os.path.join(main_dir, "AgentKit")):
+        return os.path.join(main_dir, "AgentKit", ".local")
+    return os.path.join(pdir, "AgentKit", ".local")
 
 
 class Project(object):

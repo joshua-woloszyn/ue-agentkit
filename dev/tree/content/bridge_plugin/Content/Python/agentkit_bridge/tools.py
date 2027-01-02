@@ -21,6 +21,7 @@ import traceback
 
 import unreal
 
+from . import settings
 from .mcp_server import Tool, ToolError
 
 INSTRUCTIONS = (
@@ -1156,7 +1157,7 @@ _CAPTURE_QUEUE = []
 
 
 def screenshot_dir(bridge):
-    return os.path.join(bridge.project_dir, "AgentKit", ".local", "screenshots")
+    return os.path.join(settings.local_dir(bridge.project_dir), "screenshots")
 
 
 def _file_part(text, fallback):

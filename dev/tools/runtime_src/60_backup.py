@@ -22,10 +22,63 @@ def _backup_rel(project, path):
     full = os.path.realpath(norm_user_path(path))
     root = os.path.realpath(project.dir)
     if os.path.normcase(full).startswith(os.path.normcase(root) + os.sep):
-        return os.path.relpath(full, root).replace(os.sep, "/"), full
+        try:
+            return os.path.relpath(full, root).replace(os.sep, "/"), full
+        except ValueError:
+            pass
     import hashlib
     tag = hashlib.sha1(os.path.normcase(full).encode("utf-8", "surrogateescape")).hexdigest()[:8]
     return "_outside_/%s/%s" % (tag, os.path.basename(full)), full
+
+
+def _backup_is_worktree(project):
+    return os.path.normcase(os.path.realpath(getattr(project, "main_dir", project.dir))) != \
+        os.path.normcase(os.path.realpath(project.dir))
+
+
+def _backup_worktree_prefix(project):
+    """Subfolder inside a backup stamp dir when snapshotting from a linked git worktree so main/worktree snapshots
+    never collide on the same relative path in the same second."""
+    if not _backup_is_worktree(project):
+        return ""
+    import hashlib
+    cur = os.path.normcase(os.path.realpath(project.dir))
+    return "_wt_%s" % hashlib.sha1(cur.encode("utf-8", "surrogateescape")).hexdigest()[:8]
+
+
+def _snapshot_belongs_to_project(project, entry):
+    """True when an index record belongs to `project.dir` (isolating linked git worktrees from the main repo and from
+    other worktrees, while keeping moved/renamed main-repo snapshots portable)."""
+    if not isinstance(entry, dict):
+        return False
+    cur_real = os.path.realpath(project.dir)
+    cur_norm = os.path.normcase(cur_real)
+    in_wt = _backup_is_worktree(project)
+    rec_root = entry.get("project_root")
+    rec_wt = bool(entry.get("worktree"))
+    if isinstance(rec_root, str) and rec_root.strip():
+        try:
+            rr_norm = os.path.normcase(os.path.realpath(rec_root))
+        except (TypeError, ValueError, OSError):
+            rr_norm = os.path.normcase(rec_root)
+        if rr_norm == cur_norm:
+            return True
+        if in_wt or rec_wt:
+            return False
+        # Main repo: allow legacy/moved main-repo snapshots only if the recorded old project root no longer exists.
+        return not os.path.isdir(rec_root)
+    if rec_wt and not in_wt:
+        return False
+    src = str(entry.get("source") or "")
+    if in_wt:
+        if not src:
+            return False
+        try:
+            src_norm = os.path.normcase(os.path.realpath(src))
+        except (TypeError, ValueError, OSError):
+            return False
+        return src_norm.startswith(cur_norm + os.sep)
+    return True
 
 
 def _same_file(a, b):
@@ -254,7 +307,7 @@ def _read_backup_index(project):
             obj = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(obj, dict):
+        if not isinstance(obj, dict) or not _snapshot_belongs_to_project(project, obj):
             continue
         resolved = _resolve_backup_dest(project, obj)
         raw = str(obj.get("dest") or "")
@@ -360,6 +413,9 @@ def _backup_snapshot_files(p, files, note="", keep=None):
     if not resolved_files:
         return None, [], keep_n
     stamp = _new_stamp(root)
+    wt_prefix = _backup_worktree_prefix(p)
+    proj_root_real = os.path.realpath(p.dir)
+    in_wt = _backup_is_worktree(p)
     done = []
     for _f, rel, full in resolved_files:
         try:
@@ -372,8 +428,9 @@ def _backup_snapshot_files(p, files, note="", keep=None):
                                 "permissions, then retry.")
         if size > BACKUP_WARN_MB * 1024 * 1024:
             OUT.warn("%s is %d MB; the snapshot takes as much disk" % (rel, size // (1024 * 1024)))
-        dest_rel = "%s/%s" % (stamp, rel)
-        dest = os.path.join(root, stamp, *rel.split("/"))
+        rel_dest_parts = ([wt_prefix] if wt_prefix else []) + rel.split("/")
+        dest_rel = "/".join([stamp] + rel_dest_parts)
+        dest = os.path.join(root, stamp, *rel_dest_parts)
         announce(["copy", full, dest])
         if not OUT.dry_run:
             copied = False
@@ -390,7 +447,10 @@ def _backup_snapshot_files(p, files, note="", keep=None):
                         pass
                 digest = _backup_io_retry(lambda d=dest: _file_sha256(d))
                 rec = {"t": iso_now(), "ts": round(time.time(), 3), "stamp": stamp, "rel": rel,
-                       "source": full, "dest": dest, "dest_rel": dest_rel, "size": size, "sha256": digest}
+                       "source": full, "dest": dest, "dest_rel": dest_rel, "size": size, "sha256": digest,
+                       "project_root": proj_root_real}
+                if in_wt:
+                    rec["worktree"] = True
                 if fmode is not None:
                     rec["mode"] = fmode
                 if note:
@@ -431,7 +491,7 @@ def _backup_take(p, a):
 
 
 def _read_backup_index_raw(project):
-    """Every snapshot line of the index, also those whose file was pruned since."""
+    """Every snapshot line of the index for this project/worktree, also those whose file was pruned since."""
     out = []
     path = _backup_index(project)
     if os.path.isfile(path):
@@ -445,7 +505,7 @@ def _read_backup_index_raw(project):
                 obj = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(obj, dict) and obj.get("rel"):
+            if isinstance(obj, dict) and obj.get("rel") and _snapshot_belongs_to_project(project, obj):
                 out.append(obj)
     return out
 
@@ -490,7 +550,7 @@ def _backup_restore_task(ctx, a, p):
     changed, first_change = [], {}
     for e in read_touched(p):
         if in_task(e) and e.get("event") == "post-tool" and e.get("kind") == "edit" \
-                and e.get("tool") != "backup --restore --task":
+                and e.get("tool") != "backup --restore --task" and _snapshot_belongs_to_project(p, e):
             for rel in e.get("paths") or []:
                 k = key_of(rel)
                 if k not in first_change and not rel.lower().startswith("agentkit/.local/"):
@@ -578,13 +638,17 @@ def _backup_restore_task(ctx, a, p):
         while os.path.exists(os.path.join(root, safety)):        # a second undo in the same second keeps the first
             safety = "%s-before-undo-%d" % (timestamp(), n)
             n += 1
+        wt_prefix = _backup_worktree_prefix(p)
+        proj_root_real = os.path.realpath(p.dir)
+        in_wt = _backup_is_worktree(p)
         safety_written = 0
         try:
             for rel, full, _snap, _sdest in plan:
                 if not os.path.isfile(full):
                     continue
-                dest_rel = "%s/%s" % (safety, rel)
-                dest = os.path.join(root, safety, *rel.split("/"))
+                rel_dest_parts = ([wt_prefix] if wt_prefix else []) + rel.split("/")
+                dest_rel = "/".join([safety] + rel_dest_parts)
+                dest = os.path.join(root, safety, *rel_dest_parts)
                 _backup_io_retry(lambda d=dest: ensure_dir(os.path.dirname(d)))
                 _backup_io_retry(lambda f_src=full, d=dest: shutil.copyfile(f_src, d))
                 fmode = _backup_posix_mode(full)
@@ -597,7 +661,9 @@ def _backup_restore_task(ctx, a, p):
                 digest = _backup_io_retry(lambda d=dest: _file_sha256(d))
                 rec = {"t": iso_now(), "ts": round(time.time(), 3), "stamp": safety, "rel": rel,
                        "source": full, "dest": dest, "dest_rel": dest_rel, "size": fsize, "sha256": digest,
-                       "note": "before task undo"}
+                       "note": "before task undo", "project_root": proj_root_real}
+                if in_wt:
+                    rec["worktree"] = True
                 if fmode is not None:
                     rec["mode"] = fmode
                 line = json.dumps(rec, sort_keys=True) + "\n"

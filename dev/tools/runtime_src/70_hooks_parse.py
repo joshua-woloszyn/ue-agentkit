@@ -440,37 +440,93 @@ _RESTORE_RX = _rx(_BIN + r"(?:uak|agentkit)(?:\.cmd|\.py)?[\"']?(?:\s+-\S+){0,16
                   re.I)
 
 
-def restore_targets(command):
+def restore_targets(command, powershell=False):
     """The files a `uak backup --restore FILE...` in the command line puts back (not --task, --list or --dry-run).
-    7.1: an option written in quotes ("--restore") counts; Windows paths keep their backslashes as separators; and
-    after a `cd` in the same line each file is given as written and inside that folder (the hook judges both)."""
-    import shlex
-    out, folders = [], []
-    text = re.sub(r"[\\`^][ \t]*\r?\n", " ", command or "")
-    for seg in re.split(r"\|\||&&|[;&|\n()]", text):
-        seg = re.sub(r"(?<![\w/\\.-])([\"'])(--?[A-Za-z][\w-]*)\1", r"\2", seg)
-        moved = re.match(r"^\s*(?:cd|chdir|pushd|set-location|sl)\s+(?:--\s+)?[\"']?([^\s\"']+)", seg, re.I)
-        if moved:
-            folders.append(moved.group(1).replace("\\", "/"))
-            continue
-        m = _RESTORE_RX.search(seg)
-        if not m or re.search(r"\s--(?:task|list|dry-run)\b", seg):
-            continue
-        rest = re.sub(r"\\(?![\s\"'\\])", "/", seg[m.end():])
-        try:
-            words = shlex.split(rest, posix=True)
-        except ValueError:
-            words = rest.split()
-        skip = False
-        for w in words:
-            if skip:
+    7.1 / 10.55: uses tokenized shell commands (with variable expansion) so non-executing text mentions (`echo`, `rg`)
+    do not trigger while quoted flags (`"--restore"`) and variable args (`F=--restore; uak backup $F FILE`) are caught.
+    Windows paths keep their separators, and after a `cd` in the same line each file is given as written and inside
+    that folder (the hook judges both)."""
+    out, seen = [], set()
+    cmd_text = str(command or "")
+    for text in [cmd_text] + nested_commands(cmd_text, powershell=powershell):
+        folders = []
+        assigned = {}
+        for _sep, seg in shell_segments(text, powershell):
+            words, _targets, _quoted = _shell_words(seg, powershell)
+            if not words:
+                continue
+            plain = words[1:] if words[0].lower() in ("export", "set", "local", "declare", "readonly",
+                                                      "typeset", "setx") else words
+            for w in plain:
+                m = re.match(r"^\$?(?:env:)?([A-Za-z_]\w*)=(.+)$", w, re.I)
+                if not m:
+                    break
+                assigned[m.group(1).lower()] = m.group(2)
+            if len(words) >= 3 and words[1] == "=" and re.match(r"^\$(?:env:)?[A-Za-z_]\w*$", words[0], re.I):
+                if len(words) == 3:
+                    assigned[words[0].lstrip("$").split(":")[-1].lower()] = words[2]
+                else:
+                    assigned.pop(words[0].lstrip("$").split(":")[-1].lower(), None)
+            rest = _command_words(words)
+            if rest and rest[0] in (".", "&") and len(rest) > 1:
+                rest = rest[1:]
+            elif rest and len(rest[0]) > 1 and rest[0][0] == "&":
+                rest = [rest[0][1:]] + rest[1:]
+            if not rest:
+                continue
+            verb = _plain_verb(rest[0])
+            if verb in ("cd", "chdir", "pushd", "set-location", "sl", "push-location"):
+                ops = [t for t in rest[1:] if not t.startswith("-")]
+                if ops:
+                    folders.append(ops[0].replace("\\", "/"))
+                continue
+            # Build original and variable-expanded readings of this segment's command
+            readings = [rest]
+            expanded = []
+            for idx, w in enumerate(rest):
+                m_ref = _VAR_REF_RX.match(w)
+                val = assigned.get((m_ref.group(1) or m_ref.group(2)).lower()) if m_ref else None
+                if idx == 0 and val and val[:1] not in "$`":
+                    expanded.extend([val] if re.search(r"[/\\]", val) else val.split())
+                elif idx > 0 and val is not None:
+                    expanded.append(val)
+                else:
+                    expanded.append(w)
+            if expanded != rest:
+                readings.append(expanded)
+            for cand in readings:
+                first = _program_name(cand[0])
+                at = 0 if first in _UAK_ALL_PROGRAMS else -1
+                if at < 0 and first not in _MENTION_COMMANDS and first not in _TEXT_COMMANDS:
+                    at = next((j for j, x in enumerate(cand) if j and not x.startswith("-") and
+                               _program_name(x) in _UAK_ALL_PROGRAMS), -1)
+                if at < 0:
+                    continue
+                args = list(cand[at + 1:])
+                lead = []
+                while args and args[0].startswith("-"):
+                    lead.append(args.pop(0).lower())
+                if not args or args[0].lower() != "backup":
+                    continue
+                sub_args = args[1:]
+                flags = set(lead) | set(a.lower().split("=", 1)[0] for a in sub_args if a.startswith("-"))
+                if "--restore" not in flags or (flags & {"--task", "--list", "--dry-run"}):
+                    continue
                 skip = False
-            elif w in ("--stamp", "--keep"):
-                skip = True
-            elif not w.startswith("-"):
-                out.append(w)
-                if not os.path.isabs(w) and not re.match(r"^[A-Za-z]:", w):
-                    out.extend(f.rstrip("/") + "/" + w for f in folders[-3:])
+                for w in sub_args:
+                    if skip:
+                        skip = False
+                    elif w.lower() in ("--stamp", "--keep"):
+                        skip = True
+                    elif not w.startswith("-"):
+                        w_norm = re.sub(r"\\(?![\s\"'\\])", "/", w)
+                        cands = [w_norm]
+                        if not os.path.isabs(w_norm) and not re.match(r"^[A-Za-z]:", w_norm):
+                            cands.extend(f.rstrip("/") + "/" + w_norm for f in folders[-3:])
+                        for item in cands:
+                            if item not in seen:
+                                seen.add(item)
+                                out.append(item)
     return out
 
 
@@ -567,12 +623,17 @@ _SHELL_SEG_CACHE = {}
 _SHELL_WORDS_CACHE = {}
 
 
-def shell_segments(command):
+_ARITH_PAREN_RX = _rx(r"\(\(\s*[A-Za-z0-9_$]+(?:\s*(?:[+\-*/%<>=!&|^~?:,]+)\s*[A-Za-z0-9_$]+)*\s*\)\)")
+
+
+def shell_segments(command, powershell=False):
     """The commands of a shell command line, as [(separator before it, text)]: split at ;, &&, ||, |, & and new lines,
     and at ( ) { } that group commands (subshells, sub-expressions, PowerShell script blocks), never inside quotes,
     a PowerShell here-string or a bash here-document (whose text is left out). Continued lines are joined first. The
     separator is "" for the first command, "|" after a pipe, "{" inside a block."""
-    cached = _SHELL_SEG_CACHE.get(command)
+    ps = bool(powershell)
+    cache_key = (command, ps)
+    cached = _SHELL_SEG_CACHE.get(cache_key)
     if cached is not None:
         return list(cached)
     text = _join_continued(command).replace("\r\n", "\n").replace("\r", "\n")
@@ -589,11 +650,12 @@ def shell_segments(command):
             pending[0] = sep
 
     i, n, quote, depth, heredocs = 0, len(text), "", 0, []
+    esc_chars = "\\`" if ps else "\\"
     while i < n:
         c = text[i]
         if quote in ("'", '"'):
             buf.append(c)
-            if quote == '"' and c in "\\`" and i + 1 < n:
+            if quote == '"' and c in esc_chars and i + 1 < n:
                 buf.append(text[i + 1])
                 i += 2
                 continue
@@ -671,6 +733,12 @@ def shell_segments(command):
             flush("&")
             i += 1
             continue
+        if not ps and c == "(" and text.startswith("((", i) and not "".join(buf).strip():
+            am = _ARITH_PAREN_RX.match(text, i)
+            if am:
+                buf.append(am.group(0))
+                i = am.end()
+                continue
         if c in ";()":
             flush(c)
             i += 1
@@ -701,28 +769,37 @@ def shell_segments(command):
     flush("")
     if len(_SHELL_SEG_CACHE) >= 64:
         _SHELL_SEG_CACHE.clear()
-    _SHELL_SEG_CACHE[command] = tuple(out)
+    _SHELL_SEG_CACHE[cache_key] = tuple(out)
     return out
 
 
-def _shell_words(segment):
+def _shell_words(segment, powershell=False):
     """(words, redirection targets, [each word was quoted]) of one command: words split at white space outside
     quotes, quotes removed; > and >> (any stream: 2>, &>, PowerShell's *> and 3>, bash's >|) are split off even where
     they touch a word, and their targets returned apart (a duplication such as 2>&1 has none); < input redirections
     and here-document markers are dropped. The quoted flag of a word is False, True (some part of it was in quotes) or
     2 (it began with a quote: in PowerShell that is a text value, not a command name)."""
-    cached = _SHELL_WORDS_CACHE.get(segment)
+    ps = bool(powershell)
+    cache_key = (segment, ps)
+    cached = _SHELL_WORDS_CACHE.get(cache_key)
     if cached is not None:
         return list(cached[0]), list(cached[1]), list(cached[2])
     words, targets, quoted = [], [], []
     cur, state = [], {"active": False, "quoted": False, "next": ""}
+    in_cond = False
+    in_arith = not ps and bool(_ARITH_PAREN_RX.match((segment or "").lstrip()))
 
     def push():
+        nonlocal in_cond
         if state["active"]:
             word = "".join(cur)
             if state["next"] == "target":
                 targets.append(word)
             elif state["next"] != "skip" and word != "":
+                if not ps and not words and word == "[[":
+                    in_cond = True
+                elif in_cond and word == "]]":
+                    in_cond = False
                 words.append(word)
                 quoted.append(state["quoted"])
             state["next"] = ""
@@ -735,7 +812,8 @@ def _shell_words(segment):
         if quote:
             if c == quote:
                 quote = ""
-            elif quote == '"' and c in "\\`" and i + 1 < n and segment[i + 1] in '"\\`$':
+            elif quote == '"' and ((c == "\\" and i + 1 < n and segment[i + 1] in '"\\`$') or
+                                   (ps and c == "`" and i + 1 < n and segment[i + 1] in '"\\`$')):
                 cur.append(segment[i + 1])
                 i += 2
                 continue
@@ -753,7 +831,7 @@ def _shell_words(segment):
             push()
             i += 1
             continue
-        if c == ">":
+        if c == ">" and not in_cond and not in_arith:
             if state["active"] and not (re.match(r"^(?:\d+|&|\*)$", "".join(cur)) and not state["quoted"]):
                 push()                              # word>file: the word ends here
             del cur[:]
@@ -765,7 +843,7 @@ def _shell_words(segment):
             if state["next"] == "":
                 state["next"] = "target"
             continue
-        if c == "<":
+        if c == "<" and not in_cond and not in_arith:
             push()
             m = re.match(r"<+(?:-)?", segment[i:])
             i += m.end()
@@ -777,7 +855,7 @@ def _shell_words(segment):
     push()
     if len(_SHELL_WORDS_CACHE) >= 64:
         _SHELL_WORDS_CACHE.clear()
-    _SHELL_WORDS_CACHE[segment] = (tuple(words), tuple(targets), tuple(quoted))
+    _SHELL_WORDS_CACHE[cache_key] = (tuple(words), tuple(targets), tuple(quoted))
     return words, targets, quoted
 
 
@@ -1080,11 +1158,11 @@ def line_commands(command, powershell=False):
     escaped space (git -C my\\ repo push) is given a second time with the space inside the word: the shell is not
     always known (a backslash ends a Windows path), and the checks ask when either reading fits."""
     out, assigned = [], {}
-    for _sep, seg in shell_segments(command):
+    for _sep, seg in shell_segments(command, powershell):
         if not powershell:
             for inner in _backquoted(seg):
                 out.extend(line_commands(inner, powershell))
-        words, _targets, quoted = _shell_words(seg)
+        words, _targets, quoted = _shell_words(seg, powershell)
         # what the line assigns: NAME=value (also after export, set, local, declare), $name = value, $name=value
         plain = words[1:] if words and words[0].lower() in ("export", "set", "local", "declare", "readonly",
                                                             "typeset", "setx") else words
@@ -1182,7 +1260,7 @@ def _named_paths(words):
     return out
 
 
-def line_variables(command):
+def line_variables(command, powershell=False):
     """({name: [values]}, {names whose values are a guess}) of the variables one shell line sets, lower-case names:
     NAME=value (also after export, set, local, declare), $name = value, a bash array (NAME=(A B C)), the variable of
     a loop (for NAME in A B C, foreach ($name in A, B)). A value may hold another variable ($D/*.md): it is put in
@@ -1191,7 +1269,7 @@ def line_variables(command):
     or the line names (_named_paths). Used for the write targets of a line (HookPolicy.target_decisions), never to
     allow anything."""
     out, guessed, named = {}, set(), []
-    segs = [(sep, _shell_words(seg)[0]) for sep, seg in shell_segments(command)]
+    segs = [(sep, _shell_words(seg, powershell)[0]) for sep, seg in shell_segments(command, powershell)]
 
     def from_command(value):
         # $(...) is split at its bracket: the word that starts it is a bare $ (F=$(ls DIR) -> "F=$", "ls DIR")
@@ -1300,10 +1378,10 @@ _PS_RECURSE_RX = _rx(r"^-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?(?::.*)?$", re.I)
 
 
 _VCS_WORD_PROGRAMS = frozenset(("git", "p4", "cm", "gh", "rm", "remove-item", "ri", "del", "erase", "rd", "rmdir"))
-def _git_checkout_discards(args):
+def _git_checkout_discards(args, cwd=None):
     """True when `git checkout ARGS` writes files of the working tree back to an older state (7.1): `checkout .`,
     `checkout -- FILE`, `checkout HEAD .`, `checkout HEAD~1 FILE`, `--ours`/`--theirs`, `-f`, `-p`. A plain change of
-    branch (`checkout main`, `checkout -b new origin/main`, `checkout --detach v1`) is not."""
+    branch (`checkout main`, `checkout source/feature-x`, `checkout -b new origin/main`, `checkout --detach v1`) is not."""
     plain, i, new_branch = [], 0, False
     while i < len(args):
         w = args[i]
@@ -1327,24 +1405,29 @@ def _git_checkout_discards(args):
         return False
     if len(plain) >= 2:
         return True
+    base = cwd if cwd and os.path.isdir(cwd) else os.getcwd()
     for w in plain:
         if w == "." or w.endswith(("/", "\\")) or re.search(r"[*?\[]", w) or w.startswith(("./", ".\\")):
             return True
-        if re.match(r"^(?:source|content|config|plugins)(?:[/\\]|$)", w, re.I):
+        cand = w if os.path.isabs(w) else os.path.join(base, w)
+        if ("/" in w or "\\" in w or "." in w) and os.path.lexists(cand):
             return True
-        if ("/" in w or "\\" in w or "." in w) and os.path.lexists(w):
+        if re.match(r"^(?:source|content|config|plugins)$", w, re.I):
+            return True
+        if re.match(r"^(?:source|content|config|plugins)[/\\]", w, re.I) and (
+                os.path.lexists(cand) or bool(os.path.splitext(os.path.basename(w))[1])):
             return True
     return False
 
 
-def _git_asks(sub, args, last, j, first):
+def _git_asks(sub, args, last, j, first, cwd=None):
     """The name of what `git SUB ARGS` does that needs the human's yes, or ""."""
     nxt = args[0].lower() if args else ""
     hit = sub in _GIT_ASK or (sub == "reset" and last.get("--hard", -1) > j) or \
         (sub == "branch" and last.get("delete", -1) > j) or (sub == "stash" and nxt in ("drop", "clear"))
     if hit:
         return _VCS_ASK_RULES[1][0]
-    if sub == "checkout" and _git_checkout_discards(args):
+    if sub == "checkout" and _git_checkout_discards(args, cwd=cwd):
         return "git checkout that puts files back to an older state (it throws away changes)"
     if sub == "switch" and any(w in ("--discard-changes", "--force") or
                                (re.match(r"^-[A-Za-z]+$", w) and "f" in w) for w in args):
@@ -1441,7 +1524,7 @@ def _vcs_last_flags(words):
     return last
 
 
-def _vcs_at(words, i, last, first=False):
+def _vcs_at(words, i, last, first=False, cwd=None):
     """The VCS_ASK_RULES name of the command that starts at words[i] (its program), or "". first: the program is
     the command's own first word, so a verb that is not known to be harmless is asked about too (7.1)."""
     verb = _plain_verb(words[i])
@@ -1487,32 +1570,32 @@ def _vcs_at(words, i, last, first=False):
         if verb == "p4":
             return _p4_asks(sub, args, last, j, first)
         if verb == "git":
-            return _git_asks(sub, args, last, j, first)
+            return _git_asks(sub, args, last, j, first, cwd=cwd)
         if verb == "gh":
             return _gh_asks(sub, args, first)
         return _cm_asks(sub, args, first)
     # behind other words (docker rm NAME -force, text that holds the word rm) only rm's own options count
     if verb == "rm" and last.get("rm-r" if i == 0 else "rm-r, rm's own", -1) > i:
-        return _VCS_ASK_RULES[3][0]
+        return _VCS_ASK_RULES[7][0]
     if last.get("ps-r", -1) > i:
-        return _VCS_ASK_RULES[3][0]
+        return _VCS_ASK_RULES[7][0]
     if verb in ("rmdir", "rd", "del", "erase") and last.get("/s", -1) > i:
-        return _VCS_ASK_RULES[3][0]
+        return _VCS_ASK_RULES[7][0]
     return ""
 
 
-def vcs_ask_words(words):
+def vcs_ask_words(words, cwd=None):
     """The VCS_ASK_RULES name that fits one command, judged by its words (the program first, quotes removed), or "".
     The patterns read the raw line, so they miss a verb or an option value written in quotes (git "push",
     git -C "my repo" push, p4 "submit") and a program put in from a variable; this reads the same verbs word by
     word."""
-    return _vcs_at(words, 0, _vcs_last_flags(words), first=True) if words else ""
+    return _vcs_at(words, 0, _vcs_last_flags(words), first=True, cwd=cwd) if words else ""
 
 
 _PROGRAM_PATH_RX = _rx(r"^(?:[A-Za-z]:)?[/\\]|^\.{1,2}[/\\]|^~")
 
 
-def vcs_ask_anywhere(words):
+def vcs_ask_anywhere(words, cwd=None):
     """vcs_ask_words for a program that stands at ANY place of a command's words, not only first. What stands before
     it need not be known: `watch git -C "my repo" push`, busybox, flock, strace, npx, `uv run`, `ssh host`, `docker
     run IMAGE`, `find -exec`, `cmd /c`, a wrapper nobody has listed yet. A careful reader sees the push in all of
@@ -1525,16 +1608,219 @@ def vcs_ask_anywhere(words):
     for i, word in enumerate(words):
         if ("/" in word or "\\" in word) and not _PROGRAM_PATH_RX.match(word):
             continue
-        name = _vcs_at(words, i, last)
+        name = _vcs_at(words, i, last, cwd=cwd)
         if name:
             return name
     return ""
 
 
 _HERE_TEXT_RX = _rx(r"<<<|<<-?[ \t]*(['\"]?)[A-Za-z_][\w.-]*\1")
+_QUOTED_HEREDOC_HDR_RX = _rx(r"<<(-?)[ \t]*'([A-Za-z_][\w.-]*)'")
+_VCS_SAFE_SEARCH_PROGS = frozenset(("rg", "grep", "egrep", "fgrep", "ag"))
+_VCS_SAFE_PRINT_PROGS = frozenset(("echo", "printf"))
 
 
-def command_word_lists(text, depth=0):
+def _literal_quoted_has_subst(raw, quote, powershell=False):
+    """True if a raw double-quoted string contains shell command substitution ($(...) or bash backticks)."""
+    if quote == "'":
+        return False
+    if "$(" in raw:
+        return True
+    if not powershell and "`" in raw:
+        return True
+    return False
+
+
+def _blank_segment_quoted(seg, mode, flag_set=(), powershell=False):
+    """Blank ONLY safe literal quoted arguments inside `seg` (never token 0, never strings with $(...) or bash
+    backticks). mode='all' blanks quoted args after token 0; mode='flags' blanks quoted values of `flag_set`."""
+    ps = bool(powershell)
+    esc_chars = "\\`" if ps else "\\"
+    out = []
+    i, n = 0, len(seg)
+    tok_idx = 0
+    expect_flag_val = False
+    while i < n:
+        c = seg[i]
+        if c.isspace():
+            out.append(c)
+            i += 1
+            continue
+        # Read one raw token span, tracking quotes
+        start = i
+        quote = ""
+        parts = []      # [(is_quoted, quote_char, raw_slice)]
+        cur_start = i
+        while i < n:
+            ch = seg[i]
+            if quote:
+                if quote == '"' and ch in esc_chars and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == quote:
+                    parts.append((True, quote, seg[cur_start:i + 1]))
+                    quote = ""
+                    i += 1
+                    cur_start = i
+                    continue
+                i += 1
+                continue
+            if ch.isspace():
+                break
+            if ch in ("'", '"'):
+                if i > cur_start:
+                    parts.append((False, "", seg[cur_start:i]))
+                quote = ch
+                cur_start = i
+                i += 1
+                continue
+            if not ps and ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            i += 1
+        if quote:
+            parts.append((False, "", seg[cur_start:i]))
+        elif i > cur_start:
+            parts.append((False, "", seg[cur_start:i]))
+        raw_tok = seg[start:i]
+        unq_tok = "".join(p[2][1:-1] if p[0] else p[2] for p in parts)
+        if tok_idx == 0:
+            out.append(raw_tok)
+            tok_idx += 1
+            continue
+        blank_this = False
+        if mode == "all":
+            if parts and all(p[0] and not _literal_quoted_has_subst(p[2], p[1], ps) for p in parts):
+                blank_this = True
+        elif mode == "flags":
+            if expect_flag_val:
+                expect_flag_val = False
+                if parts and all(p[0] and not _literal_quoted_has_subst(p[2], p[1], ps) for p in parts):
+                    blank_this = True
+            elif unq_tok in flag_set:
+                expect_flag_val = True
+            else:
+                # Handle --flag="val", --grep="val", -m"val"
+                for fl in flag_set:
+                    if raw_tok.startswith(fl + "=") or (len(fl) == 2 and fl.startswith("-") and raw_tok.startswith(fl) and len(raw_tok) > 2):
+                        pfx_len = len(fl) + (1 if raw_tok.startswith(fl + "=") else 0)
+                        rhs = raw_tok[pfx_len:]
+                        if len(rhs) >= 2 and rhs[0] in ("'", '"') and rhs[-1] == rhs[0] and \
+                                not _literal_quoted_has_subst(rhs, rhs[0], ps):
+                            out.append(raw_tok[:pfx_len] + "'_'")
+                            blank_this = None
+                        break
+        if blank_this is True:
+            out.append("'_'")
+        elif blank_this is False:
+            out.append(raw_tok)
+        tok_idx += 1
+    return "".join(out)
+
+
+def _is_uak_report_cmd(words):
+    if not words:
+        return False
+    prog = _program_name(words[0])
+    args = words[1:]
+    if prog in _INTERPRETERS:
+        script = next((j for j, x in enumerate(args) if not x.startswith("-") and x.lower() != "utf8"), None)
+        if script is None or _program_name(args[script]) not in _UAK_PROGRAMS:
+            return False
+        prog, args = "uak", args[script + 1:]
+    if prog not in _UAK_PROGRAMS:
+        return False
+    rest = [x for x in args if x not in ("--json", "--dry-run")]
+    return bool(rest and rest[0].lower() == "report")
+
+
+def _strip_safe_heredocs_for_vcs(text, powershell=False):
+    """Return (cleaned_text, kept_bodies): blank ONLY single-quoted heredoc bodies fed to `uak report` or unpiped
+    `cat`. All other heredocs (bash, sh, ssh, python, unquoted <<EOF, or piped `cat <<'EOF' | sh`) are collected in
+    `kept_bodies` so VCS/delete scanning still sees every line inside them even after shell_segments runs."""
+    if "<<" not in (text or ""):
+        return text or "", []
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out, kept_bodies = [], []
+    i, n = 0, len(lines)
+    while i < n:
+        line = lines[i]
+        out.append(line)
+        i += 1
+        # Find all real heredoc markers (not <<<) on this line in order
+        markers = [m for m in _HEREDOC_RX.finditer(line) if not line.startswith("<<<", m.start())]
+        if not markers:
+            continue
+        for m in markers:
+            tabs, quote_ch, delim = (m.group(1) == "-"), m.group(2), m.group(3)
+            is_safe_hd = False
+            if quote_ch == "'" and "|" not in line:
+                before = line[:m.start()]
+                segs = shell_segments(before, powershell)
+                if segs:
+                    words, _t, _q = _shell_words(segs[-1][1], powershell)
+                    cmd = _command_words(words, wrappers=False)
+                    if cmd:
+                        prog = _program_name(cmd[0])
+                        is_safe_hd = (prog == "cat" and len(segs) == 1) or _is_uak_report_cmd(cmd)
+            while i < n:
+                body_line = lines[i]
+                i += 1
+                if (body_line.lstrip("\t") if tabs else body_line) == delim:
+                    out.append(body_line)
+                    break
+                if is_safe_hd:
+                    out.append("")
+                else:
+                    out.append(body_line)
+                    kept_bodies.append(body_line)
+    return "\n".join(out), kept_bodies
+
+
+def _vcs_scan_text(text, powershell=False):
+    """Return a copy of `text` with ONLY the owner-approved non-executing literal text spans blanked (short fixed
+    allowlist: rg/grep/egrep/fgrep/ag/git grep patterns, git commit/tag -m, git log --grep, uak report text/<<'EOF',
+    unpiped echo/printf literals, unpiped cat <<'EOF'). Everything else (ssh, tmux, docker, watch, eval, bash -c,
+    python -c, variable assignments, piped commands, unquoted heredocs, $(...), unknown programs) stays intact."""
+    cleaned, kept_bodies = _strip_safe_heredocs_for_vcs(text or "", powershell)
+    segs = shell_segments(cleaned, powershell)
+    if not segs:
+        return cleaned
+    rebuilt = []
+    for idx, (sep, seg) in enumerate(segs):
+        next_sep = segs[idx + 1][0] if idx + 1 < len(segs) else ""
+        words, _t, _q = _shell_words(seg, powershell)
+        cmd = _command_words(words, wrappers=False)
+        new_seg = seg
+        if cmd:
+            prog = _program_name(cmd[0])
+            if prog in _VCS_SAFE_SEARCH_PROGS:
+                new_seg = _blank_segment_quoted(seg, "all", powershell=powershell)
+            elif prog in _VCS_SAFE_PRINT_PROGS and next_sep != "|":
+                new_seg = _blank_segment_quoted(seg, "all", powershell=powershell)
+            elif prog == "git":
+                j = 1
+                while j < len(cmd) and cmd[j].startswith("-"):
+                    j += 2 if cmd[j] in _GIT_VALUE_OPTS else 1
+                sub = cmd[j].lower() if j < len(cmd) else ""
+                if sub == "grep":
+                    new_seg = _blank_segment_quoted(seg, "all", powershell=powershell)
+                elif sub in ("commit", "tag"):
+                    new_seg = _blank_segment_quoted(seg, "flags", ("-m", "--message"), powershell=powershell)
+                elif sub == "log":
+                    new_seg = _blank_segment_quoted(seg, "flags", ("--grep",), powershell=powershell)
+            elif _is_uak_report_cmd(cmd):
+                new_seg = _blank_segment_quoted(seg, "all", powershell=powershell)
+        if sep:
+            rebuilt.append(" " + sep + " " if sep not in ("\n", "(", "{") else sep)
+        rebuilt.append(new_seg)
+    res = "".join(rebuilt)
+    if kept_bodies:
+        res = res + "\n" + "\n".join(kept_bodies)
+    return res
+
+
+def command_word_lists(text, depth=0, powershell=False):
     """The word lists of everything in `text` that may be a command, for vcs_ask_anywhere: the words of each command
     of the line (quotes removed), and, for every word that stood in quotes and holds white space, the same for that
     word read as a command line of its own, three levels deep. That is the text behind eval, `sh -c --`, `bash -o
@@ -1544,8 +1830,8 @@ def command_word_lists(text, depth=0):
     out = []
     if depth == 0:
         text = _HERE_TEXT_RX.sub(" ", text or "")
-    for _sep, seg in shell_segments(text):
-        words, _targets, quoted = _shell_words(seg)
+    for _sep, seg in shell_segments(text, powershell):
+        words, _targets, quoted = _shell_words(seg, powershell)
         if not words:
             continue
         out.append(words)
@@ -1553,31 +1839,31 @@ def command_word_lists(text, depth=0):
             continue
         for word, was_quoted in zip(words, quoted):
             if was_quoted and re.search(r"\s", word):
-                out.extend(command_word_lists(re.sub(r"^\$?[A-Za-z_][\w:]*=", "", word), depth + 1))
+                out.extend(command_word_lists(re.sub(r"^\$?[A-Za-z_][\w:]*=", "", word), depth + 1, powershell))
     return out
 
 
-def nested_commands(command, depth=0):
+def nested_commands(command, depth=0, powershell=False):
     """The command texts that programs in this command line run (bash -c, pwsh -Command, cmd /c, Invoke-Expression,
     Start-Process), nested ones included (up to three levels)."""
     if depth >= 3:
         return []
     out = []
-    for _sep, seg in shell_segments(command):
-        words, _t, _q = _shell_words(seg)
+    for _sep, seg in shell_segments(command, powershell):
+        words, _t, _q = _shell_words(seg, powershell)
         inner = _inner_command(_command_words(words))
         if inner:
             out.append(inner)
-            out.extend(nested_commands(inner, depth + 1))
+            out.extend(nested_commands(inner, depth + 1, powershell))
     return out
 
 
-def encoded_powershell(command):
+def encoded_powershell(command, powershell=False):
     """True when the command line starts PowerShell with an encoded command (-EncodedCommand, -enc, -ec, -e), whose
     text the hook cannot read."""
-    for text in [command] + nested_commands(command):
-        for _sep, seg in shell_segments(text):
-            words = _command_words(_shell_words(seg)[0])
+    for text in [command] + nested_commands(command, powershell=powershell):
+        for _sep, seg in shell_segments(text, powershell):
+            words = _command_words(_shell_words(seg, powershell)[0])
             if words and _plain_verb(words[0]) in _PS_PROGRAMS:
                 for a in words[1:]:
                     low = a.lower().split(":", 1)[0]
@@ -1612,16 +1898,16 @@ def _dotnet_targets(text):
     return out
 
 
-def bulk_delete(command):
+def bulk_delete(command, powershell=False):
     """A short description when the command deletes files whose names it does not spell out: names that come from a
     pipe (... | Remove-Item, ForEach-Object { Remove-Item $_ }, $_.Delete()), from find (-delete, -exec rm) or from
     xargs; else ""."""
-    texts = [command] + nested_commands(command)
+    texts = [command] + nested_commands(command, powershell=powershell)
     for text in texts:
         if re.search(r"\$(?:_|PSItem)\.Delete\s*\(", _join_continued(text), re.I):
             return "it deletes each file a pipe hands it ($_.Delete())"
-        for sep, seg in shell_segments(text):
-            words = _shell_words(seg)[0]
+        for sep, seg in shell_segments(text, powershell):
+            words = _shell_words(seg, powershell)[0]
             for _n in range(4):                                 # timeout 60 find . -delete, nice xargs rm
                 if not words or os.path.basename(words[0].replace("\\", "/")).lower() not in _WRAPPERS:
                     break
@@ -1663,24 +1949,24 @@ def _ps_slashes(call, targets):
     """7.1: PowerShell takes a backslash as a folder separator on every system, Python's path code only on Windows:
     on Mac and Linux a PowerShell line that wrote AgentKit\\project.json was judged as one odd file name in the
     project folder. The targets of a PowerShell call get forward slashes there."""
-    if os.sep == "\\" or str(call.tool or "").lower() != "powershell":
+    if os.sep == "\\" or not _is_powershell_call(call):
         return targets
     return [(v, t.replace("\\", "/") if isinstance(t, str) else t) for v, t in targets]
 
 
-def shell_write_targets(command, cwd=None, _depth=0, where=None):
+def shell_write_targets(command, cwd=None, _depth=0, where=None, powershell=False):
     """[(verb, path)] of the files a shell command line writes or deletes, as far as a tokenizer can tell: the
     target of > and >> redirections (in any shell's form), the destination of cp/mv/install/ln (and, when it is a
     folder, the file each source becomes inside it), the sources of mv/move (they leave their place: a delete), every
-    operand of rm/del/touch/truncate/tee, the files of `sed -i`, the -Path (or first) operand of Set-Content, Add-Content,
-    Out-File and Export-Csv, -OutFile and -DestinationPath, .NET file calls, and the same inside commands that run
-    other command text (bash -c, pwsh -Command, cmd /c, Start-Process). Every command of the line counts: those after
-    ;, &&, |, a new line or inside a script block too. A `cd` before a command makes its relative targets relative to
-    that folder, also when the folder is given through $PWD or a variable the line sets (D=DIR; cd $D). A PowerShell
-    cmdlet that writes what a pipe hands it (... | Clear-Content) has the target `$_`. cwd resolves whether a
-    destination without a trailing separator is an existing folder. where: a list that gets, for each target, the
-    folder `cd` went to before its command ("" = nowhere, None = a folder the hook cannot read): a target that
-    starts with a variable is not joined to it here, so target_decisions needs it."""
+    operand of rm/del/touch/truncate/tee, the files of `sed -i`, `dd of=`, `tar -x`, the -Path (or first) operand of
+    Set-Content, Add-Content, Out-File and Export-Csv, -OutFile and -DestinationPath, .NET file calls, and the same
+    inside commands that run other command text (bash -c, pwsh -Command, cmd /c, Start-Process). Every command of the
+    line counts: those after ;, &&, |, a new line or inside a script block too. A `cd` before a command makes its
+    relative targets relative to that folder, also when the folder is given through $PWD or a variable the line sets
+    (D=DIR; cd $D). A PowerShell cmdlet that writes what a pipe hands it (... | Clear-Content) has the target `$_`.
+    cwd resolves whether a destination without a trailing separator is an existing folder. where: a list that gets,
+    for each target, the folder `cd` went to before its command ("" = nowhere, None = a folder the hook cannot read):
+    a target that starts with a variable is not joined to it here, so target_decisions needs it."""
     out = []
     if _depth == 0:
         out.extend(_dotnet_targets(_join_continued(command)))
@@ -1692,7 +1978,7 @@ def shell_write_targets(command, cwd=None, _depth=0, where=None):
     # go back, and a cd can fail (`cd X; cmd` runs cmd where it was). `also` holds the other folders the next
     # commands may run in: their relative targets are judged in each (the strongest answer counts).
     also, dirs, before, cd_before = [], [], "", None
-    segments = shell_segments(command)
+    segments = shell_segments(command, powershell)
     grouped = any(sep == "(" for sep, _seg in segments)     # a subshell somewhere: where it ends is not kept
 
     def other(folder):
@@ -1706,7 +1992,7 @@ def shell_write_targets(command, cwd=None, _depth=0, where=None):
                 # the folder is the old one again
                 other(cd_before)
             cd_before = None
-        words, redirects, _quoted = _shell_words(segment)
+        words, redirects, _quoted = _shell_words(segment, powershell)
         first = 1 if words and words[0] in ("export", "local", "declare", "readonly", "typeset") else 0
         for w in words[first:]:                     # NAME=value in front of a command, or alone
             m = re.match(r"^([A-Za-z_]\w*)=([^$`]+)$", w)
@@ -1750,7 +2036,7 @@ def shell_write_targets(command, cwd=None, _depth=0, where=None):
             here = cwd
             if prefix and cwd:
                 here = prefix if os.path.isabs(prefix) else os.path.join(cwd, prefix)
-            own = _command_targets(rest, verb, raw, here, _depth)
+            own = _command_targets(rest, verb, raw, here, _depth, powershell)
             if sep == "|" and not own and verb in _PS_PIPE_WRITERS:
                 own = [(_PS_PIPE_WRITERS[verb], "$_")]
             found.extend(own)
@@ -1772,7 +2058,7 @@ def shell_write_targets(command, cwd=None, _depth=0, where=None):
     return out
 
 
-def _command_targets(rest, verb, raw, cwd, depth):
+def _command_targets(rest, verb, raw, cwd, depth, powershell=False):
     """shell_write_targets for one command (rest: its words, verb: the command's name)."""
     out = []
     for j, t in enumerate(rest[1:], 1):                         # -OutFile x, -DestinationPath:x (any command)
@@ -1791,7 +2077,9 @@ def _command_targets(rest, verb, raw, cwd, depth):
                 out.append(("write", t.split("=", 1)[1]))
     inner = _inner_command(rest)
     if inner and depth < 3:
-        out.extend(shell_write_targets(inner, cwd, depth + 1))
+        inner_ps = True if verb in _PS_PROGRAMS or verb in ("invoke-expression", "iex") else (
+            False if verb in _SHELL_PROGRAMS else powershell)
+        out.extend(shell_write_targets(inner, cwd, depth + 1, powershell=inner_ps))
         out.extend(_dotnet_targets(inner))
         return out
     if verb in _PS_WRITE_CMDLETS:
@@ -1829,6 +2117,28 @@ def _command_targets(rest, verb, raw, cwd, depth):
         if in_place:
             out.extend(("sed", o) for o in files if "/" in o or "\\" in o or "." in o or o[:1] in "$%" or
                        re.search(r"[*?\[]", o))
+    elif verb == "dd":
+        for t in rest[1:]:
+            if t.startswith("of=") and len(t) > 3 and t[3:] not in _NULL_TARGETS:
+                out.append(("dd", t[3:]))
+    elif verb in ("tar", "bsdtar"):
+        first_opt = next((w for w in rest[1:] if not w.startswith("--")), "")
+        extracts = bool(re.match(r"^-?[A-Za-z]*x", first_opt)) or any(w in ("--extract", "--get") for w in rest[1:])
+        if extracts:
+            dest_dir = "."
+            j = 1
+            while j < len(rest):
+                t = rest[j]
+                if t in ("-C", "--directory") and j + 1 < len(rest):
+                    dest_dir = rest[j + 1]
+                    j += 2
+                    continue
+                if t.startswith("--directory="):
+                    dest_dir = t.split("=", 1)[1] or "."
+                elif t.startswith("-C") and len(t) > 2:
+                    dest_dir = t[2:]
+                j += 1
+            out.append(("tar", dest_dir))
     elif verb in _PS_SET_CMDLETS and raw != "sc.exe":
         named, positional = _ps_args(rest)
         target = next((named[k][0] for k in _PS_PATH_PARAMS if named.get(k)), None) or \
@@ -2319,17 +2629,45 @@ class HookCall(object):
         if isinstance(own, str) and own.strip():
             self.cwd = own.strip() if os.path.isabs(own.strip()) or not self.cwd else \
                 os.path.join(self.cwd, own.strip())
+        # 10.55 (M17): on hosts without native "ask" (Codex, Gemini, Goose, Cursor), parse & strip POSIX,
+        # PowerShell ($env:UAK_HUMAN_OK=1; ...), and cmd.exe (set UAK_HUMAN_OK=1 && ...) prefixes BEFORE patch and
+        # segment checks so Windows overrides work cleanly and never bypass "deny" or read-only checks.
+        self.human_ok = False
+        self.human_ok_ps = False
+        if self.kind == "shell" and isinstance(self.command, str) and not self.native_ask:
+            ok_pfx, stripped_cmd, is_ps_pfx = _strip_human_ok_prefix(self.command)
+            if ok_pfx:
+                self.human_ok = True
+                self.human_ok_ps = is_ps_pfx
+                self.command = stripped_cmd
         # 10.1: a shell line that applies a patch (apply_patch, `git apply`, `git am`, `patch`): the patch may be in
         # the line (a here-document) or in a file the line names (`git apply fix.patch`, `patch -p1 < fix.patch`),
         # which is opened and read; its files are judged as an edit's. [] : the patch cannot be read
-        if self.kind == "shell" and isinstance(self.command, str) and shell_runs_patch(self.command):
-            self.shell_patch_paths = []
-            for path, verb in shell_patch_targets(self.command, self.cwd):
-                if path not in self.shell_patch_paths:
-                    self.shell_patch_paths.append(path)
-                if verb:
-                    self.shell_patch_verbs[path] = verb
+        if self.kind == "shell" and isinstance(self.command, str):
+            is_ps = _is_powershell_call(self)
+            if shell_runs_patch(self.command, powershell=is_ps):
+                self.shell_patch_paths = []
+                for path, verb in shell_patch_targets(self.command, self.cwd, powershell=is_ps):
+                    if path not in self.shell_patch_paths:
+                        self.shell_patch_paths.append(path)
+                    if verb:
+                        self.shell_patch_verbs[path] = verb
         self.format = spec["format"]
+
+
+_HUMAN_OK_POSIX_RX = _rx(r"^\s*UAK_HUMAN_OK=1(?:\s+|;\s*|&&\s*)")
+_HUMAN_OK_PS_RX = _rx(r"^\s*\$[Ee][Nn][Vv]:UAK_HUMAN_OK\s*=\s*(?:1|\"1\"|'1')\s*(?:;|&&)\s*")
+_HUMAN_OK_CMD_RX = _rx(r"^\s*[Ss][Ee][Tt]\s+(?:UAK_HUMAN_OK=1|\"UAK_HUMAN_OK=1\")\s*(?:&&|&)\s*")
+
+
+def _strip_human_ok_prefix(command):
+    """Return (matched, stripped_command, is_powershell_prefix) for POSIX, PowerShell, or cmd.exe HUMAN_OK prefix."""
+    text = str(command or "")
+    for rx, is_ps in ((_HUMAN_OK_POSIX_RX, False), (_HUMAN_OK_PS_RX, True), (_HUMAN_OK_CMD_RX, False)):
+        m = rx.match(text)
+        if m and text[m.end():].strip():
+            return True, text[m.end():], is_ps
+    return False, text, False
 
 
 # 9.9 (review): the hosts read these lines with spaces in front too, so the hook does
@@ -2341,8 +2679,9 @@ _SHELL_PATCH_RX = _rx(r"(?:^|[;|&(`\n]|&&|\|\||\b(?:sudo|env|command|time|xargs|
                       r"(?P<prog>apply_patch(?:\.exe)?|patch(?:\.exe)?|"
                       r"git(?:\.exe)?(?:\s+-[cC]\s+\S+|\s+--[\w-]+(?:=\S+)?)*\s+(?P<git>apply|am))"
                       r"(?=$|[\s<;|&)])(?P<rest>[^;|&\n]*)")
-_PATCH_ONLY_LOOKS_RX = _rx(r"(?:^|\s)(?:--check|--stat|--numstat|--summary|--dry-run|--show-current-patch|--help|"
-                           r"--version|-v\b|--abort|--skip|--quit)(?:\s|=|$)")
+_PATCH_ONLY_LOOKS_OPTS = frozenset((
+    "--check", "--stat", "--numstat", "--summary", "--dry-run", "--show-current-patch",
+    "--help", "--version", "--abort", "--skip", "--quit"))
 _DIFF_FILE_RX = _rx(r"^(?:(?P<old>---)|(?P<new>\+\+\+)) (?P<path>[^\t\r\n]+)", re.M)
 _DIFF_GIT_RX = _rx(r"^diff --git (?:\"?a/(?P<a>.+?)\"?) (?:\"?b/(?P<b>.+?)\"?)[ \t]*$", re.M)
 _DIFF_MOVE_RX = _rx(r"^(?P<what>rename from|rename to|copy to|Index:) (?P<path>[^\r\n]+?)[ \t]*$", re.M)
@@ -2437,62 +2776,150 @@ def patch_targets(text, strip=None):
     return out
 
 
-def shell_runs_patch(command):
+def _patch_cmd_info(words):
+    """If parsed command `words` (program first) applies a patch (`apply_patch`, `patch`, `git apply`, `git am`)
+    and does not only inspect/dry-run it, return (kind, git_dir_opt, rest_words); else None."""
+    if not words:
+        return None
+    verb = _plain_verb(words[0])
+    if verb in ("apply_patch", "patch"):
+        rest = words[1:]
+        if any(w.split("=", 1)[0] in _PATCH_ONLY_LOOKS_OPTS or w == "-v" for w in rest):
+            return None
+        return verb, "", rest
+    if verb == "git":
+        git_dir = ""
+        j = 1
+        while j < len(words) and words[j].startswith("-"):
+            if words[j] == "-C" and j + 1 < len(words):
+                step = words[j + 1]
+                git_dir = step if os.path.isabs(step) else os.path.join(git_dir, step)
+                j += 2
+                continue
+            j += 2 if words[j] in _GIT_VALUE_OPTS else 1
+        if j < len(words) and words[j].lower() in ("apply", "am"):
+            rest = words[j + 1:]
+            if any(w.split("=", 1)[0] in _PATCH_ONLY_LOOKS_OPTS for w in rest):
+                return None
+            return "git-" + words[j].lower(), git_dir, rest
+    return None
+
+
+def shell_runs_patch(command, powershell=False):
     """True when a shell line applies a patch (apply_patch, patch, git apply, git am) and does not only look at
-    one (--check, --stat, --dry-run ...)."""
-    for m in _SHELL_PATCH_RX.finditer(str(command or "")):
-        if not _PATCH_ONLY_LOOKS_RX.search(m.group("rest") or ""):
-            return True
+    one (--check, --stat, --dry-run ...). Parsed via shell segments/words so multiline quoted commit messages and
+    heredoc bodies whose lines happen to start with `patch` do not trigger false positives."""
+    cmd = str(command or "")
+    for text in [cmd] + nested_commands(cmd, powershell=powershell):
+        for words in line_commands(text, powershell):
+            if _patch_cmd_info(words):
+                return True
     return False
 
 
-def shell_patch_targets(command, cwd=None):
+def shell_patch_targets(command, cwd=None, powershell=False):
     """[(path, verb)] of the files the patch of a shell line changes: from the patch in the line itself (a
     here-document, a quoted text) and from every patch FILE the line names (`git apply fix.patch`, `patch -p1 <
     fix.patch`, `cat fix.patch | apply_patch`), which is opened and read. [] when no patch can be read: it comes
-    from another program (`curl ... | git apply`), or its file is not there, too large or no patch."""
+    from another program (`curl ... | git apply`), or its file is not there, too large or no patch. Resolves `cd`,
+    `git -C`, `patch -d`, and `--directory=` BEFORE opening patch files on disk."""
     command = str(command or "")
+    texts = [command] + nested_commands(command, powershell=powershell)
+    cd_prefix = ""
+    dir_prefix = ""
+    git_c_prefix = ""
     strip = None
-    m = re.search(r"(?:^|\s)-p\s*(\d)\b|--strip[= ](\d)\b", command)
-    if m and re.search(r"(?:^|[\s;|&(])patch(?:\.exe)?\s", command):
-        strip = int(m.group(1) or m.group(2))       # `patch -pN`: N folders go off each name (git's -p1 is a/ b/)
-    found = list(patch_targets(command))
-    try:
-        words = shlex.split(command, posix=False)
-    except ValueError:
-        words = command.split()
-    base = cwd if cwd and os.path.isdir(cwd) else os.getcwd()
-    for word in words:
-        word = word.strip("\"'").lstrip("<").strip("\"'")
-        if not word or word.startswith("-") or len(word) > 1024 or "\n" in word:
-            continue
-        full = word if os.path.isabs(word) else os.path.join(base, word)
-        try:
-            if not os.path.isfile(full) or os.path.getsize(full) > PATCH_FILE_MAX:
+    patch_kind = ""
+    # First pass: locate the patch command segment, any prior `cd`, and `-p`/`-d`/`--directory`/`-C` options
+    for text in texts:
+        cur_cd = ""
+        found_in_text = False
+        for _sep, seg in shell_segments(text, powershell):
+            words, _targets, _quoted = _shell_words(seg, powershell)
+            rest = _command_words(words)
+            if not rest:
                 continue
-            with open(full, "rb") as f:
-                text = f.read(PATCH_FILE_MAX).decode("utf-8", "replace")
-        except (OSError, IOError, ValueError):
-            continue
-        if looks_like_patch(text):
-            found += patch_targets(text, strip)
-    # 10.3: where the patch is applied. `cd AgentKit/custom && patch -p1 <<...` and `patch -d DIR`, `git apply
-    # --directory=DIR`, `git -C DIR apply` put the patch's names below another folder; 10.2 read them from the
-    # call's own folder, so such a patch changed files the hook judged under other names
-    m = _SHELL_PATCH_RX.search(command)
-    prefix = ""
-    if m:
-        for cd in re.finditer(r"(?:^|[;&|(\n])\s*(?:cd|chdir|pushd|Set-Location|sl)\s+(\"[^\"\n]+\"|'[^'\n]+'|[^\s;&|]+)",
-                              command[:m.start()], re.I):
-            step = cd.group(1).strip("\"'")
-            prefix = step if os.path.isabs(step) else os.path.join(prefix, step)
-        rest = command[m.start():].split("\n", 1)[0]
-        d = re.search(r"(?:\s-d\s*|\s--directory[= ]|\s-C\s+)(\"[^\"\n]+\"|'[^'\n]+'|[^\s;&|<]+)", " " + rest)
-        if d:
-            step = d.group(1).strip("\"'")
+            verb = _plain_verb(rest[0])
+            if verb in ("cd", "chdir", "pushd", "set-location", "sl", "push-location"):
+                ops = [t for t in rest[1:] if not t.startswith("-")]
+                if ops:
+                    step = ops[0]
+                    cur_cd = step if os.path.isabs(step) else os.path.join(cur_cd, step)
+                continue
+            info = _patch_cmd_info(rest)
+            if info:
+                patch_kind, git_c_prefix, p_rest = info
+                cd_prefix = cur_cd
+                j = 0
+                while j < len(p_rest):
+                    tok = p_rest[j]
+                    if patch_kind == "patch":
+                        if tok in ("-p", "--strip") and j + 1 < len(p_rest) and p_rest[j + 1].isdigit():
+                            strip = int(p_rest[j + 1])
+                            j += 2
+                            continue
+                        m_p = re.match(r"^(?:-p|--strip=)(\d+)$", tok)
+                        if m_p:
+                            strip = int(m_p.group(1))
+                    if tok in ("-d", "--directory") and j + 1 < len(p_rest):
+                        step = p_rest[j + 1]
+                        dir_prefix = step if os.path.isabs(step) else os.path.join(dir_prefix, step)
+                        j += 2
+                        continue
+                    if tok.startswith("--directory="):
+                        step = tok.split("=", 1)[1]
+                        dir_prefix = step if os.path.isabs(step) else os.path.join(dir_prefix, step)
+                    elif patch_kind == "patch" and tok.startswith("-d") and len(tok) > 2:
+                        step = tok[2:]
+                        dir_prefix = step if os.path.isabs(step) else os.path.join(dir_prefix, step)
+                    j += 1
+                found_in_text = True
+                break
+        if found_in_text:
+            break
+    # Combine target directory prefix: cd_prefix -> git_c_prefix -> dir_prefix
+    prefix = cd_prefix
+    for step in (git_c_prefix, dir_prefix):
+        if step:
             prefix = step if os.path.isabs(step) else os.path.join(prefix, step)
     if prefix and re.search(r"[$`%*?]", prefix):
         return []                   # a folder the hook cannot name: the patch counts as one it cannot read
+    found = list(patch_targets(command, strip))
+    base = cwd if cwd and os.path.isdir(cwd) else os.getcwd()
+    # Search patch files in cd_base first, then git -C/prefix base, then original cwd
+    search_bases = []
+    for pfx in (cd_prefix, os.path.join(cd_prefix, git_c_prefix) if git_c_prefix and not os.path.isabs(git_c_prefix) else git_c_prefix, prefix, ""):
+        cand_base = base if not pfx else (pfx if os.path.isabs(pfx) else os.path.join(base, pfx))
+        if cand_base not in search_bases and os.path.isdir(cand_base):
+            search_bases.append(cand_base)
+    if not search_bases:
+        search_bases = [base]
+    seen_files = set()
+    for text in texts:
+        try:
+            words = shlex.split(text, posix=False)
+        except ValueError:
+            words = text.split()
+        for word in words:
+            word = word.strip("\"'").lstrip("<").strip("\"'")
+            if not word or word.startswith("-") or len(word) > 1024 or "\n" in word:
+                continue
+            for sb in search_bases:
+                full = word if os.path.isabs(word) else os.path.join(sb, word)
+                norm = os.path.normcase(os.path.normpath(full))
+                if norm in seen_files:
+                    break
+                try:
+                    if not os.path.isfile(full) or os.path.getsize(full) > PATCH_FILE_MAX:
+                        continue
+                    seen_files.add(norm)
+                    with open(full, "rb") as f:
+                        body = f.read(PATCH_FILE_MAX).decode("utf-8", "replace")
+                except (OSError, IOError, ValueError):
+                    continue
+                if looks_like_patch(body):
+                    found += patch_targets(body, strip)
+                break
     out, seen = [], set()
     for path, verb in found:
         if prefix and not os.path.isabs(path):
@@ -2726,34 +3153,42 @@ def text_values(value, depth=0):
 
 
 def uak_editor_code(words):
-    """("py", CODE) or ("console", COMMAND) when one command (its words, the program first) hands uak editor Python
-    or a console command on the command line: `uak [options] py ... -c CODE`, `uak [options] console COMMAND`, also
-    as `sh AgentKit/tools/uak ...`, `python3 -X utf8 AgentKit/tools/uak.py ...`, `AgentKit/tools/uak.py ...` or behind
-    a wrapper program (`timeout 60 AgentKit/tools/uak ...`); ("proxy", "") for `uak mcp-proxy`, which passes on
-    whatever MCP calls it is fed; else None. `uak py FILE` is not read (the shell check is a seatbelt, see the note
-    on read-only roles)."""
+    """("py", CODE), ("console", COMMAND), ("proxy", ""), or ("save", DESC) when one command (its words, the program
+    first) hands uak editor Python, a console command, mcp-proxy, or an editor save/keep command (`uak save`,
+    `uak editor close|restart --save`, `uak graph-selftest --keep`) on the command line, also behind interpreters or
+    wrappers; else None."""
     if not words:
         return None
     # the launcher may be the program itself or stand behind others: an interpreter (python3 -X utf8 .../uak.py), a
     # wrapper (timeout 60, nice -n 10, stdbuf -oL, sudo -u me, xvfb-run ...). A command whose words are text or a
     # search pattern (grep, echo, git commit -m ...) is no call of it.
     first = _program_name(words[0])
-    at = 0 if first in _UAK_PROGRAMS else -1
+    at = 0 if first in _UAK_ALL_PROGRAMS else -1
     if at < 0 and first not in _MENTION_COMMANDS and first not in _TEXT_COMMANDS:
         at = next((j for j, x in enumerate(words) if j and not x.startswith("-") and
-                   _program_name(x) in _UAK_PROGRAMS), -1)
+                   _program_name(x) in _UAK_ALL_PROGRAMS), -1)
     if at < 0:
         return None
     args = list(words[at + 1:])
+    lead_opts = []
     while args and args[0].startswith("-"):         # uak's own options before the command (--json, --dry-run)
-        args = args[1:]
+        lead_opts.append(args.pop(0).lower())
     if not args:
         return None
     sub, rest = args[0].lower(), args[1:]
+    rest_low = [x.lower() for x in rest]
+    has_dry = "--dry-run" in lead_opts or "--dry-run" in rest_low
     if sub == "console":
         return "console", " ".join(rest)
     if sub == "mcp-proxy":
         return "proxy", ""
+    if not has_dry:
+        if sub == "save":
+            return "save", "uak save"
+        if sub == "editor" and rest_low[:1] in (["close"], ["restart"]) and "--save" in rest_low:
+            return "save", "uak editor %s --save" % rest_low[0]
+        if sub == "graph-selftest" and "--keep" in rest_low:
+            return "save", "uak graph-selftest --keep"
     if sub == "py":
         for j, x in enumerate(rest):
             if x == "-c" and j + 1 < len(rest):
@@ -2761,6 +3196,45 @@ def uak_editor_code(words):
             if x.startswith("-c") and len(x) > 2 and not x.startswith("--"):
                 return "py", x[2:]
     return None
+
+
+def uak_guarded_commands(words):
+    """Frozenset of guarded `uak` action tags invoked by tokenized command `words`:
+    'rules-accept', 'restore-task', 'backup-keep', 'clear-log', 'clear-history', 'handoff-clear'.
+    Non-executing mention/text commands (`echo`, `rg`, `git commit -m`) return an empty frozenset."""
+    if not words:
+        return frozenset()
+    first = _program_name(words[0])
+    at = 0 if first in _UAK_ALL_PROGRAMS else -1
+    if at < 0 and first not in _MENTION_COMMANDS and first not in _TEXT_COMMANDS:
+        at = next((j for j, x in enumerate(words) if j and not x.startswith("-") and
+                   _program_name(x) in _UAK_ALL_PROGRAMS), -1)
+    if at < 0:
+        return frozenset()
+    args = list(words[at + 1:])
+    lead = []
+    while args and args[0].startswith("-"):
+        lead.append(args.pop(0).lower())
+    if not args:
+        return frozenset()
+    sub = args[0].lower()
+    sub_args = [a.lower() for a in args[1:]]
+    flags = set(lead) | set(a.split("=", 1)[0] for a in sub_args if a.startswith("-"))
+    tags = set()
+    if sub == "rules" and ("--accept" in flags or "--seal" in flags):
+        tags.add("rules-accept")
+    if sub == "backup":
+        if "--restore" in flags and "--task" in flags and "--dry-run" not in flags:
+            tags.add("restore-task")
+        if "--keep" in flags:
+            tags.add("backup-keep")
+    if sub == "touched" and "--clear" in flags:
+        tags.add("clear-log")
+    if sub == "overlay" and ("--clear-history" in flags or "--delete-task" in flags):
+        tags.add("clear-history")
+    if sub == "handoff" and ("--done" in flags or "--clear-open" in flags):
+        tags.add("handoff-clear")
+    return frozenset(tags)
 
 
 # The same call read from the raw text of one command, as the first build of 6.0 read it: the launcher's name, then
@@ -2941,6 +3415,7 @@ _UAK_READ = frozenset(("doctor", "info", "status", "logs", "impact", "build", "t
                        "--version", "--help", "-h", "now"))
 _UAK_NAMES = ("uak", "uak.cmd", "uak.py")
 _UAK_PROGRAMS = ("uak", "uak.py")           # the same as _program_name gives them (it drops .cmd, not .py)
+_UAK_ALL_PROGRAMS = frozenset(("uak", "uak.py", "uak_main", "uak_main.py", "uak_start", "uak_start.py", "agentkit"))
 # commands whose words are text to show or to search for, never a program to run (find, sed and xargs are not among
 # them: find -exec and xargs run their words)
 _MENTION_COMMANDS = frozenset(("echo", "printf", "grep", "egrep", "fgrep", "rg", "findstr", "select-string", "sls",
@@ -3275,121 +3750,312 @@ _PS_RUNS_TEXT_RX = _rx(r"\.(?:InvokeCommand|InvokeScript|Invoke(?:ReturnAsIs|Wit
                               r"AddScript|AddCommand|NewScriptBlock)\b", re.I)
 
 
-# ---- 7.1: Python run by a read-only role -----------------------------------------------------------------------------
-# The owner's request: read-only roles (the code reviewer, the Kit Doctor) use Python to read and check work, and the
-# hook asked about every such call. Python that only reads is let through now; it is asked about when its code may
-# change a file, run another program or reach the network, or when the hook cannot read it. Like the rest of the
-# read-only check this reads the text: a seatbelt, not a lock (code that hides what it does is not caught).
-_PY_OS_CHANGES = frozenset((
-    "remove", "unlink", "rmdir", "removedirs", "rename", "renames", "replace", "mkdir", "makedirs", "chmod", "chown",
-    "lchown", "truncate", "symlink", "link", "utime", "system", "popen", "startfile", "kill", "killpg", "open",
-    "write", "mkfifo", "mknod", "putenv", "unsetenv", "fork", "forkpty", "abort", "chroot", "setuid", "setgid"))
+# ---- 7.1 / 10.55: Python run by a read-only role (strict fail-closed allowlist) --------------------------------------
+# Python that only reads passes the hook neutrally (no forced auto-approval); anything outside the strict read-only
+# allowlist, any env/module hijack (PYTHONPATH, planted ./<mod>.py), or any code the hook cannot trace is asked about.
+_PY_ALLOWED_IMPORTS = frozenset((
+    "ast", "base64", "bisect", "calendar", "cmath", "codecs", "collections", "collections.abc", "configparser", "copy",
+    "csv", "dataclasses", "datetime", "decimal", "difflib", "enum", "errno", "fnmatch", "fractions", "functools",
+    "glob", "gzip", "hashlib", "heapq", "hmac", "html", "html.parser", "inspect", "io", "ipaddress", "itertools",
+    "json", "keyword", "linecache", "math", "ntpath", "numbers", "operator", "os", "os.path", "pathlib", "platform",
+    "posixpath", "pprint", "re", "reprlib", "shlex", "shutil", "stat", "statistics", "string", "struct", "subprocess",
+    "sys", "sysconfig", "textwrap", "time", "tokenize", "types", "typing", "unicodedata", "urllib.parse", "uuid",
+    "warnings", "xml.etree.ElementTree", "zlib"))
+_PY_OS_READS = frozenset((
+    "listdir", "walk", "scandir", "stat", "lstat", "getcwd", "fspath", "fsdecode", "fsencode", "access", "readlink",
+    "cpu_count", "getpid", "sep", "altsep", "extsep", "pathsep", "linesep", "curdir", "pardir", "name", "path"))
 _PY_SHUTIL_READS = frozenset(("which", "disk_usage", "get_terminal_size", "get_archive_formats",
                               "get_unpack_formats"))
-_PY_RISKY_MODULES = {
-    "socket": "the network", "urllib.request": "the network", "http": "the network", "requests": "the network",
-    "httpx": "the network", "aiohttp": "the network", "ftplib": "the network", "smtplib": "the network",
-    "telnetlib": "the network", "paramiko": "the network", "xmlrpc": "the network", "websocket": "the network",
-    "ctypes": "the system directly", "winreg": "the Windows registry", "_winapi": "the system directly",
-    "sqlite3": "a database file", "shelve": "a database file", "dbm": "a database file",
-    "webbrowser": "another program", "pty": "another program", "runpy": "other code", "importlib": "other code",
-    "pip": "the Python installation", "venv": "the Python installation", "ensurepip": "the Python installation",
-    "multiprocessing": "other processes", "unreal": "the Unreal editor"}
-_PY_METHOD_CHANGES = frozenset((
-    "write_text", "write_bytes", "unlink", "rmdir", "mkdir", "touch", "rename", "symlink_to", "hardlink_to",
-    "link_to", "chmod", "lchmod", "rmtree", "truncate", "extractall", "copyfile", "copytree", "move"))
-_PY_SAVERS = frozenset(("to_csv", "to_excel", "to_json", "to_parquet", "to_pickle", "savefig", "save", "savetxt",
-                        "tofile", "dump_to_file"))
+_PY_IO_READS = frozenset(("open", "StringIO", "BytesIO", "TextIOWrapper", "BufferedReader", "DEFAULT_BUFFER_SIZE"))
+_PY_CODECS_READS = frozenset(("open", "decode", "encode", "lookup", "BOM_UTF8", "BOM_UTF16", "BOM_UTF16_LE",
+                              "BOM_UTF16_BE"))
+_PY_GZIP_READS = frozenset(("open", "decompress"))
+_PY_SYS_READS = frozenset(("argv", "version", "version_info", "platform", "executable", "maxsize", "byteorder",
+                           "stdin", "stdout", "stderr", "exit", "getsizeof", "implementation", "prefix", "base_prefix"))
+_PY_SUBPROCESS_RUNS = frozenset(("run", "check_output", "call", "check_call", "Popen"))
+_PY_FORBIDDEN_NAMES = frozenset((
+    "eval", "exec", "compile", "__import__", "getattr", "setattr", "delattr", "vars", "globals", "locals", "builtins",
+    "__builtins__", "breakpoint", "input", "memoryview", "__loader__", "__spec__"))
+_PY_SAFE_BUILTINS = frozenset((
+    "print", "len", "range", "enumerate", "zip", "sorted", "reversed", "min", "max", "sum", "any", "all", "abs",
+    "round", "divmod", "pow", "bool", "int", "float", "str", "bytes", "bytearray", "list", "tuple", "dict", "set",
+    "frozenset", "ord", "chr", "hex", "oct", "bin", "repr", "ascii", "format", "hash", "id", "isinstance",
+    "issubclass", "iter", "next", "slice", "map", "filter", "callable", "dir", "object", "super", "staticmethod",
+    "classmethod", "property", "complex", "Exception", "ValueError", "TypeError", "KeyError", "IndexError",
+    "OSError", "IOError", "RuntimeError", "StopIteration", "AttributeError", "FileNotFoundError", "UnicodeError",
+    "UnicodeDecodeError", "ZeroDivisionError", "LookupError", "SyntaxError", "AssertionError"))
+_PY_SENSITIVE_FUNCS = frozenset((
+    "open", "io.open", "codecs.open", "gzip.open", "subprocess.run", "subprocess.Popen", "subprocess.call",
+    "subprocess.check_call", "subprocess.check_output", "os.system", "os.popen"))
+_PY_SAFE_METHODS = frozenset((
+    # Path / file readers
+    "read", "readline", "readlines", "close", "seek", "tell", "readable", "seekable", "getvalue",
+    "read_text", "read_bytes", "exists", "is_file", "is_dir", "is_symlink", "is_absolute", "glob", "rglob", "iterdir",
+    "stat", "lstat", "resolve", "relative_to", "with_name", "with_suffix", "with_stem", "joinpath", "match",
+    "as_posix", "as_uri", "samefile", "expanduser", "home", "cwd", "open",
+    # str / bytes
+    "strip", "lstrip", "rstrip", "split", "rsplit", "splitlines", "partition", "rpartition", "join", "replace",
+    "lower", "upper", "title", "capitalize", "casefold", "swapcase", "startswith", "endswith", "find", "rfind",
+    "index", "rindex", "count", "encode", "decode", "format", "format_map", "zfill", "center", "ljust", "rjust",
+    "expandtabs", "isalnum", "isalpha", "isascii", "isdecimal", "isdigit", "isidentifier", "islower", "isnumeric",
+    "isprintable", "isspace", "istitle", "isupper", "removeprefix", "removesuffix", "maketrans", "translate",
+    # containers / collections
+    "append", "extend", "insert", "pop", "clear", "copy", "sort", "reverse", "get", "keys", "values", "items",
+    "setdefault", "update", "popitem", "add", "discard", "union", "intersection", "difference",
+    "symmetric_difference", "issubset", "issuperset", "isdisjoint", "most_common", "elements", "subtract",
+    "appendleft", "popleft", "extendleft", "rotate", "bit_length", "to_bytes", "from_bytes", "hex", "fromhex",
+    # re / match
+    "search", "fullmatch", "findall", "finditer", "sub", "subn", "compile", "escape", "group", "groups", "groupdict",
+    "start", "end", "span", "expand",
+    # json / csv / configparser / xml / hashlib / datetime / difflib / ast / etc.
+    "loads", "load", "dumps", "reader", "DictReader", "read_string", "sections", "options", "has_section",
+    "has_option", "fromstring", "parse", "getroot", "iter", "findtext", "hexdigest", "digest", "now", "utcnow",
+    "fromtimestamp", "strftime", "strptime", "isoformat", "fromisoformat", "total_seconds", "date", "time",
+    "unified_diff", "ndiff", "context_diff", "get_close_matches", "ratio", "walk", "dump", "literal_eval", "unparse",
+    "generate_tokens", "quote", "b64decode", "b64encode", "decompress", "compress", "unpack", "calcsize", "fnmatch",
+    "fnmatchcase", "filter", "iglob", "chain", "groupby", "islice", "product", "combinations", "permutations",
+    "accumulate", "reduce", "partial", "lru_cache", "dedent", "indent", "fill", "wrap", "shorten", "pformat",
+    "urlparse", "urlsplit", "parse_qs", "parse_qsl", "unquote", "unquote_plus", "sqrt", "ceil", "floor", "log",
+    "log2", "log10", "mean", "median", "stdev", "fabs", "isnan", "isinf", "isfinite", "gcd", "isclose",
+    "sha256", "sha1", "md5", "blake2b", "new", "abspath", "realpath", "normpath", "normcase", "relpath", "dirname",
+    "basename", "splitext", "splitdrive", "commonpath", "commonprefix", "isfile", "isdir", "islink", "isabs",
+    "lexists", "getsize", "getmtime", "getctime", "getatime", "expandvars", "sameopenfile", "is_mount",
+    "S_ISREG", "S_ISDIR", "S_ISLNK", "S_IMODE", "filemode", "getsource", "signature", "getmembers", "isfunction",
+    "isclass", "ismethod", "defaultdict", "Counter", "OrderedDict", "deque", "namedtuple", "Path", "PurePath",
+    "PurePosixPath", "PureWindowsPath", "ConfigParser", "HTMLParser", "SequenceMatcher", "StringIO", "BytesIO",
+    "Decimal", "Fraction", "timedelta", "timezone", "UUID", "ip_address", "ip_network", "Enum", "IntEnum",
+    "dataclass", "asdict", "astuple", "fields", "escape", "unescape", "perf_counter", "monotonic", "gmtime",
+    "localtime", "mktime", "getline", "getlines", "python_version", "system", "machine", "node", "release"))
 _PY_SAFE_MODULES = frozenset(("json.tool", "ast", "tokenize", "platform", "sysconfig", "site", "pydoc", "calendar",
                               "this"))
 _PY_HEREDOC_RX = _rx(r"<<-?[ \t]*(['\"]?)([A-Za-z_][\w.-]*)\1[^\n]*\n(.*?)\n[ \t]*\2[ \t]*(?=\n|$)", re.S)
+_ENV_INJECT_VARS = frozenset((
+    "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "PYTHONINSPECT", "PYTHONUSERBASE", "PYTHONEXECUTABLE",
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH",
+    "GIT_EXTERNAL_DIFF", "GIT_SSH_COMMAND", "GIT_EDITOR", "GIT_EXEC_PATH", "PAGER", "EDITOR", "VISUAL",
+    "BASH_ENV", "ENV", "CDPATH", "PATH", "IFS", "PERL5OPT", "PERL5LIB", "RUBYOPT", "NODE_OPTIONS"))
 
 
-def python_code_effect(code, judge=None, depth=0):
-    """"" when Python source only reads (files, the screen), else a few plain words on what it may change or why the
-    hook cannot tell. judge: a function that gives (decision, why) for a shell command the code runs with fixed
-    words (subprocess.run(["git", "diff"])), so a command from the read-only list passes."""
+def _python_imported_tops(code):
+    """Top-level module names imported by `code`, or None if unparseable."""
     import ast
     try:
         tree = ast.parse(code)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
-        return "its Python code cannot be read by the hook"
-    names = {}          # the name the code uses -> the dotted name it stands for (import os as o; from os import remove)
+        return None
+    tops = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
-                names[(a.asname or a.name).split(".")[0] if not a.asname else a.asname] = \
-                    a.name if a.asname else a.name.split(".")[0]
-                risky = next((m for m in _PY_RISKY_MODULES if a.name == m or a.name.startswith(m + ".")), "")
-                if risky:
-                    return "its Python code uses %s (`import %s`)" % (_PY_RISKY_MODULES[risky], a.name)
+                top = (a.name or "").split(".")[0]
+                if top and top not in tops:
+                    tops.append(top)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            top = (node.module or "").split(".")[0]
+            if top and top not in tops:
+                tops.append(top)
+    return tops
+
+
+def _python_shadowed_module(code, search_dirs):
+    """First imported top-level module name shadowed by a .py file or package folder in `search_dirs`, else ''."""
+    tops = _python_imported_tops(code)
+    if not tops:
+        return ""
+    for folder in search_dirs:
+        if not folder or not os.path.isdir(folder):
+            continue
+        for top in tops:
+            if os.path.isfile(os.path.join(folder, top + ".py")) or os.path.isdir(os.path.join(folder, top)):
+                return top
+    return ""
+
+
+def python_code_effect(code, judge=None, depth=0):
+    """"" when Python source is proven strictly read-only by an AST allowlist, else plain words explaining why it is
+    not proven read-only. Fail-closed: any unknown import, reflection, aliased file opener, dynamic open mode, star
+    import, dunder access, or unallowlisted call returns a reason."""
+    import ast
+    import shlex as _shlex
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return "its Python code cannot be read by the hook"
+    names = {}          # local binding name -> dotted module/symbol name
+    user_defs = set()
+    user_methods = set()
+    has_pathlib = False
+    imported_modules = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            user_defs.add(node.name)
+            if isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        user_methods.add(item.name)
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                mod = a.name or ""
+                if mod not in _PY_ALLOWED_IMPORTS:
+                    return "its Python code imports `%s`, which is not on the read-only allowlist" % mod
+                imported_modules.add(mod)
+                if mod == "pathlib":
+                    has_pathlib = True
+                if a.asname:
+                    names[a.asname] = mod
+                else:
+                    top = mod.split(".")[0]
+                    names[top] = top
+                    if "." in mod:
+                        names[mod] = mod
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
             if node.level:
                 return "its Python code imports the project's own code, which the hook did not read"
-            risky = next((m for m in _PY_RISKY_MODULES if mod == m or mod.startswith(m + ".")), "")
-            if risky:
-                return "its Python code uses %s (`from %s import ...`)" % (_PY_RISKY_MODULES[risky], mod)
+            if mod not in _PY_ALLOWED_IMPORTS:
+                return "its Python code imports from `%s`, which is not on the read-only allowlist" % mod
+            imported_modules.add(mod)
+            if mod == "pathlib":
+                has_pathlib = True
             for a in node.names:
-                names[a.asname or a.name] = "%s.%s" % (mod, a.name)
+                if a.name == "*":
+                    return "its Python code uses a wildcard import (`from %s import *`), which the hook cannot trace" % mod
+                full_sym = "%s.%s" % (mod, a.name)
+                if mod == "os" and a.name not in _PY_OS_READS:
+                    return "its Python code imports `%s`, which is not on the read-only allowlist" % full_sym
+                if mod == "shutil" and a.name not in _PY_SHUTIL_READS:
+                    return "its Python code imports `%s`, which is not on the read-only allowlist" % full_sym
+                if mod == "io" and a.name not in _PY_IO_READS:
+                    return "its Python code imports `%s`, which is not on the read-only allowlist" % full_sym
+                if mod == "codecs" and a.name not in _PY_CODECS_READS:
+                    return "its Python code imports `%s`, which is not on the read-only allowlist" % full_sym
+                if mod == "gzip" and a.name not in _PY_GZIP_READS:
+                    return "its Python code imports `%s`, which is not on the read-only allowlist" % full_sym
+                if mod == "sys" and a.name not in _PY_SYS_READS:
+                    return "its Python code imports `%s`, which is not on the read-only allowlist" % full_sym
+                if mod == "subprocess" and a.name not in _PY_SUBPROCESS_RUNS and a.name not in ("PIPE", "STDOUT",
+                                                                                                 "DEVNULL",
+                                                                                                 "CompletedProcess",
+                                                                                                 "TimeoutExpired",
+                                                                                                 "CalledProcessError"):
+                    return "its Python code imports `%s`, which is not on the read-only allowlist" % full_sym
+                names[a.asname or a.name] = full_sym
 
-    def dotted(func):
+    def dotted(expr):
         parts = []
-        while isinstance(func, ast.Attribute):
-            parts.append(func.attr)
-            func = func.value
-        if isinstance(func, ast.Name):
-            parts.append(names.get(func.id, func.id))
+        cur = expr
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            parts.append(names.get(cur.id, cur.id))
             return ".".join(reversed(parts))
         return "." + ".".join(reversed(parts)) if parts else ""
 
     def text_of(node):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             return node.value
-        if node.__class__.__name__ == "Str":        # Python 3.7's own node for a text
+        if node.__class__.__name__ == "Str":
             return node.s
         return None
 
     def writes_mode(call, attribute):
-        """True when an open(...) call may write: its mode names w, a, x or +, or the mode is not a fixed text."""
+        """True when an open(...) call may write or has non-literal/starred mode arguments."""
+        if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
+            return True
         mode = next((k.value for k in call.keywords if k.arg == "mode"), None)
         if mode is None:
-            if attribute:
-                fixed = [text_of(a) for a in call.args]
-                modes = [m for m in fixed if m is not None and re.match(r"^[rwaxbtU+]{1,4}$", m)]
-                return any(re.search(r"[wax+]", m) for m in modes)
-            if len(call.args) < 2:
+            idx = 0 if attribute else 1
+            if len(call.args) <= idx:
                 return False
-            mode = call.args[1]
+            mode = call.args[idx]
         fixed = text_of(mode)
-        return fixed is None or bool(re.search(r"[wax+]", fixed))
+        return fixed is None or not bool(re.match(r"^[rbtU]+$", fixed))
+
+    call_funcs = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            call_funcs.add(id(node.func))
+
+    # Block reflection, dunder attributes, restricted module attrs, and aliasing of file-opening/exec functions.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            if node.id in _PY_FORBIDDEN_NAMES:
+                return "its Python code uses `%s`, which the hook cannot verify as read-only" % node.id
+            resolved = names.get(node.id, node.id)
+            if id(node) not in call_funcs and resolved in _PY_SENSITIVE_FUNCS:
+                return "its Python code aliases or passes `%s`, which the hook cannot trace" % resolved
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("__") and node.attr.endswith("__"):
+                return "its Python code accesses special attribute `.%s`, which the hook cannot verify" % node.attr
+            full_attr = dotted(node)
+            root = full_attr.split(".")[0]
+            if id(node) not in call_funcs and full_attr in _PY_SENSITIVE_FUNCS:
+                return "its Python code aliases or passes `%s`, which the hook cannot trace" % full_attr
+            if root == "os" and full_attr.count(".") == 1 and node.attr not in _PY_OS_READS:
+                return "its Python code accesses `%s`, which is not on the read-only allowlist" % full_attr
+            if root == "sys" and full_attr.count(".") == 1 and node.attr not in _PY_SYS_READS:
+                return "its Python code accesses `%s`, which is not on the read-only allowlist" % full_attr
+            if root == "io" and full_attr.count(".") == 1 and node.attr not in _PY_IO_READS:
+                return "its Python code accesses `%s`, which is not on the read-only allowlist" % full_attr
+            if root == "shutil" and full_attr.count(".") == 1 and node.attr not in _PY_SHUTIL_READS:
+                return "its Python code accesses `%s`, which is not on the read-only allowlist" % full_attr
+            if root == "codecs" and full_attr.count(".") == 1 and node.attr not in _PY_CODECS_READS:
+                return "its Python code accesses `%s`, which is not on the read-only allowlist" % full_attr
+            if root == "gzip" and full_attr.count(".") == 1 and node.attr not in _PY_GZIP_READS:
+                return "its Python code accesses `%s`, which is not on the read-only allowlist" % full_attr
 
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
+        if not isinstance(node.func, (ast.Name, ast.Attribute)):
+            return "its Python code makes a dynamic call the hook cannot verify as read-only"
         name = dotted(node.func)
         last = name.rsplit(".", 1)[-1]
-        if name in ("open", "io.open", "codecs.open", "builtins.open"):
-            if writes_mode(node, False):
-                return "its Python code opens a file for writing"
-            continue
-        if name in ("eval", "exec", "compile", "__import__", "builtins.eval", "builtins.exec"):
-            return "its Python code runs text as code (`%s`), which the hook cannot read" % name
-        if name in ("getattr", "setattr", "delattr") and node.args and isinstance(node.args[0], ast.Name) and \
-                names.get(node.args[0].id, node.args[0].id).split(".")[0] in ("os", "shutil", "subprocess",
-                                                                              "builtins", "pathlib"):
-            return "its Python code picks a function of `%s` by a name the hook cannot see" % node.args[0].id
         root = name.split(".")[0]
-        if root == "os" and (last in _PY_OS_CHANGES or last.startswith(("exec", "spawn", "posix_spawn"))) and \
-                name.count(".") == 1:
+        if name in ("open", "io.open", "codecs.open", "gzip.open"):
+            if writes_mode(node, False):
+                return "its Python code opens a file for writing or with a non-literal mode"
+            continue
+        if name == "type" and len(node.args) != 1:
+            return "its Python code creates a type dynamically (`type(...)`), which the hook cannot verify"
+        if root == "os":
+            if name.count(".") == 1 and last not in _PY_OS_READS:
+                return "its Python code calls `%s`" % name
+            if name.startswith("os.path.") and last not in _PY_SAFE_METHODS:
+                return "its Python code calls `%s`" % name
+            continue
+        if root == "shutil":
+            if last not in _PY_SHUTIL_READS:
+                return "its Python code calls `%s`" % name
+            continue
+        if root == "io":
+            if last not in _PY_IO_READS:
+                return "its Python code calls `%s`" % name
+            continue
+        if root == "codecs":
+            if last not in _PY_CODECS_READS:
+                return "its Python code calls `%s`" % name
+            continue
+        if root == "gzip":
+            if last not in _PY_GZIP_READS:
+                return "its Python code calls `%s`" % name
+            continue
+        if root == "sys":
+            if name in ("sys.stdout.write", "sys.stderr.write", "sys.stdout.flush", "sys.stderr.flush", "sys.exit",
+                        "sys.getsizeof"):
+                continue
             return "its Python code calls `%s`" % name
-        if root == "shutil" and last not in _PY_SHUTIL_READS:
-            return "its Python code calls `%s`" % name
-        if root == "subprocess" or name in ("os.system", "os.popen"):
+        if root == "subprocess":
+            if last not in _PY_SUBPROCESS_RUNS:
+                return "its Python code calls `%s`" % name
+            if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
+                return "its Python code passes dynamic arguments to `%s`" % name
             first = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "args"), None)
             words = None
             if isinstance(first, (ast.List, ast.Tuple)) and all(text_of(e) is not None for e in first.elts):
-                words = " ".join(_shell_quote(text_of(e)) for e in first.elts)
+                words = " ".join(_shlex.quote(text_of(e)) for e in first.elts)
             elif text_of(first) is not None:
                 words = text_of(first)
             if words is None or judge is None or depth >= 2:
@@ -3398,16 +4064,34 @@ def python_code_effect(code, judge=None, depth=0):
             if verdict:
                 return "its Python code runs `%s`, and %s" % (words[:80], why)
             continue
-        if root in ("logging",) and (last == "FileHandler" or
-                                     (last == "basicConfig" and any(k.arg == "filename" for k in node.keywords))):
-            return "its Python code writes a log file"
-        if isinstance(node.func, ast.Attribute):
-            if last == "open" and root not in ("webbrowser",) and writes_mode(node, True):
-                return "its Python code opens a file for writing"
-            if last in _PY_METHOD_CHANGES and not (root == "os" and name.count(".") >= 2):
-                return "its Python code calls `.%s(...)`, which changes files" % last
-            if last in _PY_SAVERS and (node.args or node.keywords):
-                return "its Python code calls `.%s(...)`, which writes a file" % last
+        if isinstance(node.func, ast.Name):
+            raw_id = node.func.id
+            if raw_id in _PY_SAFE_BUILTINS or raw_id in user_defs or raw_id == "type":
+                continue
+            if raw_id in names:
+                sym = names[raw_id]
+                sym_mod = sym.rsplit(".", 1)[0] if "." in sym else sym
+                sym_attr = sym.rsplit(".", 1)[-1]
+                if sym_mod in _PY_ALLOWED_IMPORTS and sym_attr in _PY_SAFE_METHODS:
+                    continue
+            return "its Python code calls `%s`, which is not on the read-only allowlist" % raw_id
+        # ast.Attribute call
+        if last == "open":
+            if writes_mode(node, True):
+                return "its Python code opens a file for writing or with a non-literal mode"
+            continue
+        if last == "replace":
+            # Path.replace(target) takes 1 arg and overwrites a file; str.replace(old, new[, count]) takes 2-3 args.
+            if has_pathlib and (len(node.args) < 2 or "path" in name.lower()):
+                return "its Python code calls `.replace(...)` with pathlib in scope, which can overwrite files"
+            continue
+        if last == "system" and root != "platform":
+            return "its Python code calls `.system(...)`, which may run another program"
+        if last == "dump" and root != "ast":
+            return "its Python code calls `.dump(...)`, which may write a file"
+        if last in _PY_SAFE_METHODS or last in user_methods:
+            continue
+        return "its Python code calls `.%s(...)`, which is not on the read-only allowlist" % last
     return ""
 
 
@@ -3416,16 +4100,23 @@ def _readonly_python(args, context):
     here-documents of the line still unused, "segment": this command's text, "cwd": the folder it runs in, "python":
     set to True when Python code was read and found to only read}."""
     context = context if context is not None else {}
+    cwd = context.get("cwd") or os.getcwd()
+    isolated = False
     i, n = 0, len(args)
     while i < n and re.match(r"^-\d", args[i]):       # the py launcher's -3, -3.12
         i += 1
 
     def judge(command):
-        return readonly_shell_verdict(command, cwd=context.get("cwd"), _depth=context.get("depth", 0) + 1)
+        return readonly_shell_verdict(command, cwd=cwd, _depth=context.get("depth", 0) + 1)
 
-    def read(code, what):
+    def read(code, what, extra_dirs=()):
         if len(code) > 400000:
             return "ask", "%s is too long for the hook to read" % what
+        if not isolated:
+            shadow = _python_shadowed_module(code, list(extra_dirs) + [cwd])
+            if shadow:
+                return "ask", ("%s imports `%s`, which is shadowed by a local file or folder in this directory"
+                               % (what, shadow))
         why = python_code_effect(code, judge if context.get("depth", 0) < 2 else None, context.get("depth", 0))
         if why:
             return "ask", why
@@ -3435,14 +4126,26 @@ def _readonly_python(args, context):
         a = args[i]
         if a in ("-V", "--version", "-h", "--help", "-VV", "-?"):
             return None
+        if a in ("-I", "-P") or (a.startswith("-") and not a.startswith("--") and not a.startswith("-c") and
+                                 ("I" in a[1:] or "P" in a[1:])):
+            isolated = True
+            i += 1
+            continue
         if a == "-c":
             return read(args[i + 1], "its Python code") if i + 1 < n else None
         if a.startswith("-c") and len(a) > 2 and not a.startswith("--"):
             return read(a[2:], "its Python code")
         if a == "-m":
-            if i + 1 < n and args[i + 1] in _PY_SAFE_MODULES:
+            mod = args[i + 1] if i + 1 < n else ""
+            if mod in _PY_SAFE_MODULES:
+                top = mod.split(".")[0]
+                if not isolated and (os.path.isfile(os.path.join(cwd, top + ".py")) or
+                                     os.path.isdir(os.path.join(cwd, top))):
+                    return "ask", "`python -m %s` could load a local module `%s` in this directory" % (mod, top)
+                if mod == "json.tool" and len(args) > i + 3:
+                    return "ask", "`python -m json.tool` with an output file writes a file"
                 return None
-            return "ask", "`python -m %s` is not on the read-only list" % (args[i + 1] if i + 1 < n else "")
+            return "ask", "`python -m %s` is not on the read-only list" % mod
         if a in ("-X", "-W"):
             i += 2
             continue
@@ -3455,28 +4158,15 @@ def _readonly_python(args, context):
         if "<<" in (context.get("segment") or "") and bodies:
             return read(bodies.pop(0), "its Python code")
         return "ask", "it runs Python code that comes from a pipe or the keyboard, which the hook cannot read"
-    path = script if os.path.isabs(script) else os.path.join(context.get("cwd") or os.getcwd(), script)
+    path = script if os.path.isabs(script) else os.path.join(cwd, script)
     try:
         if os.path.getsize(path) > 400000:
             return "ask", "the Python file %s is too long for the hook to read" % script
         code = read_text(path)
     except (OSError, IOError, UnicodeError):
         return "ask", "it runs the Python file %s, which the hook cannot read" % script
-    import ast
-    try:
-        local = [node for node in ast.walk(ast.parse(code)) if isinstance(node, (ast.Import, ast.ImportFrom))]
-    except (SyntaxError, ValueError, RecursionError, MemoryError):
-        local = []
     folder = os.path.dirname(path)
-    for node in local:
-        mods = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
-        for mod in mods:
-            top = mod.split(".")[0]
-            if top and (os.path.isfile(os.path.join(folder, top + ".py")) or
-                        os.path.isdir(os.path.join(folder, top))):
-                return "ask", ("the Python file %s imports the project's own code (%s), which the hook did not read"
-                               % (script, top))
-    return read(code, "the Python file %s" % script)
+    return read(code, "the Python file %s" % script, extra_dirs=(folder,))
 
 
 def _readonly_segment(tokens, quoted=None, powershell=False, context=None):
@@ -3487,6 +4177,11 @@ def _readonly_segment(tokens, quoted=None, powershell=False, context=None):
         return None                                 # `command -v git`: which program a name runs
     stripped = _command_words(tokens, wrappers=False)
     offset = len(tokens) - len(stripped)
+    for tok in tokens[:offset]:
+        if "=" in tok and not tok.startswith("-"):
+            vname = tok.split("=", 1)[0].strip().upper()
+            if vname in _ENV_INJECT_VARS:
+                return "ask", "it sets `%s`, which can load or run other code" % vname
     flags = (list(quoted or []) + [False] * len(tokens))[offset:len(tokens)]
     # PowerShell's call operator & and its dot-source operator . run what comes after them, whatever it is: a quoted
     # path (& "C:\Program Files\Git\bin\git.exe" push), a variable (& $tool), a script (. .\setup.ps1)
@@ -3503,6 +4198,8 @@ def _readonly_segment(tokens, quoted=None, powershell=False, context=None):
     if not called and first.lower() in ("for", "foreach", "case", "esac", "done", "fi", "switch", "catch",
                                         "function", "in", "{", "}"):
         return None                                 # the loop's list, a case label, a closing word: no command
+    if not powershell and first == "[[" and tokens[-1] == "]]":
+        return None                                 # bash conditional expression (owner-approved)
     if called and first[:1] in ("$", "(", "[", "@", "{"):
         return "ask", "it runs the command named by `%s`, which the hook cannot see" % first
     if first.startswith("$") and not powershell:
@@ -3533,6 +4230,10 @@ def _readonly_segment(tokens, quoted=None, powershell=False, context=None):
                 return "ask", "`%s` is not on the read-only list" % first
             return None                             # an expression: $_.Length -gt 10, 'text', [int]$x
     verb, args = _plain_verb(first), tokens[1:]
+    if verb == "sleep":
+        if len(args) == 1 and re.match(r"^\d+(?:\.\d+)?[smhd]?$", args[0]):
+            return None
+        return "ask", "`sleep %s` is not on the read-only list" % " ".join(args)
     if verb == "timeout":
         # 7.94 (a session report: five questions for `timeout 60 git diff ...`): GNU timeout only runs the command
         # after its time limit with a deadline, so that command is what is judged. Windows' timeout.exe (timeout /t
@@ -3711,9 +4412,10 @@ def _closing_paren(text, i):
     return None
 
 
-def _unquoted(text):
+def _unquoted(text, powershell=False):
     """The command text with what is inside quotes blanked, for the checks that must not match a search pattern."""
-    return re.sub(r"\"(?:[^\"\\`]|[\\`].)*\"|'[^']*'", '""', text or "")
+    rx = r"\"(?:[^\"\\`]|[\\`].)*\"|'[^']*'" if powershell else r"\"(?:[^\"\\]|\\.)*\"|'[^']*'"
+    return re.sub(rx, '""', text or "")
 
 
 def readonly_shell_verdict(command, powershell=False, cwd=None, context=None, _depth=0):
@@ -3734,15 +4436,38 @@ def readonly_shell_verdict(command, powershell=False, cwd=None, context=None, _d
             v = readonly_shell_verdict(part, powershell, cwd, None, _depth + 1)
             if v[0]:
                 return v[0], v[1] + " (inside a command substitution)"
-    if powershell and _PS_WRITE_METHOD_RX.search(_unquoted(text)):
+    if powershell and _PS_WRITE_METHOD_RX.search(_unquoted(text, True)):
         return "deny", "it calls a .NET method that changes files (Delete, MoveTo, CopyTo, Create, Save, ...)"
     verdicts = []
     context = context if context is not None else {}
     context.update(cwd=cwd, depth=_depth, heredocs=[m.group(3) for m in _PY_HEREDOC_RX.finditer(text)])
-    for _sep, seg in shell_segments(text):
-        words, _targets, quoted = _shell_words(seg)
+    uak_vars = {}
+    for _sep, seg in shell_segments(text, powershell):
+        words, _targets, quoted = _shell_words(seg, powershell)
+        if not powershell:
+            plain = words[1:] if words and words[0].lower() in ("export", "local", "declare", "readonly",
+                                                                "typeset") else words
+            for w in plain:
+                m = re.match(r"^([A-Za-z_]\w*)=(.*)$", w)
+                if not m:
+                    break
+                vname, vval = m.group(1), m.group(2)
+                if vval and not re.search(r"[$`(]|UAKSUBST", vval) and _program_name(vval) in _UAK_ALL_PROGRAMS:
+                    uak_vars[vname] = vval
+                else:
+                    uak_vars.pop(vname, None)
+        eff_words, eff_quoted = words, quoted
+        if not powershell and uak_vars and words:
+            stripped = _command_words(words, wrappers=False)
+            off = len(words) - len(stripped)
+            if stripped:
+                m_ref = re.match(r"^\$\{?([A-Za-z_]\w*)\}?$", stripped[0])
+                if m_ref and m_ref.group(1) in uak_vars:
+                    val = uak_vars[m_ref.group(1)]
+                    eff_words = list(words[:off]) + [val] + list(stripped[1:])
+                    eff_quoted = list(quoted[:off]) + [False] + list(quoted[off + 1:])
         context["segment"] = seg
-        v = _readonly_segment(words, quoted, powershell, context)
+        v = _readonly_segment(eff_words, eff_quoted, powershell, context)
         if v:
             verdicts.append(v)
     for want in ("deny", "ask"):

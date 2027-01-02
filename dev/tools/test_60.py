@@ -10090,14 +10090,13 @@ def t_71_readonly_python():
     for role in READONLY:
         got = dict((c, hook(proj, call("Bash", proj, role=role, command=c))) for c in reads + asks)
         wrong = dict((c[:70], v[0]) for c, v in got.items()
-                     if v[0] != ("allow" if c in reads else "ask"))
-        check("R71-1 %s: Python that only reads (files, json, glob, a script file the hook can read, a read-only "
-              "command it starts) runs without a question (every Python line was asked about); Python that writes, "
-              "deletes, pushes, goes to the network, runs code the hook cannot read or imports the project's own "
-              "code is still asked about" % role, not wrong, wrong)
+                     if v[0] != (None if c in reads else "ask"))
+        check("R71-1 %s: proven read-only Python passes AgentKit's hook neutrally (no forced auto-approval); "
+              "Python that writes, deletes, pushes, goes to the network, runs code the hook cannot read or imports "
+              "the project's own code is asked about" % role, not wrong, wrong)
         d, why = got[reads[0]]
-        check("R71-2 %s: the yes says in plain words that the Python only reads" % role,
-              d == "allow" and "only reads" in why, (d, why))
+        check("R71-2 %s: read-only Python does not emit forced permissionDecision=allow (auto-approval is off)" % role,
+              d is None and why == "", (d, why))
         d, why = hook(proj, call("Bash", proj, role=role,
                                  command="python3 -c \"import sys; sys.stdout.write('ok')\" > out.txt"))
         check("R71-3 %s: reading Python whose output goes into a file is still denied" % role, d == "deny", (d, why))
@@ -23083,6 +23082,386 @@ def t_cleanup_sessions_director_spawn():
           (cr, cs, list(groups.keys()), summary_txt[:300], d_hk_rule, d_hk_skill))
 
 
+def t_1055_wave1_safety():
+    """Wave 1 (PR 1) comprehensive regression tests for M1-M5, M8, M9, M12, M14, M17, M33, M34a-h, M40."""
+    print("\n== Wave 1 safety walls: worktrees, Python AST, shell parser, patch, Housekeeper, M5 & M17")
+    uak = load("uak_w1", UAK)
+    sys.path.insert(0, os.path.join(SRC, "src"))
+    try:
+        from agentkit import hookrules as hr
+    finally:
+        if sys.path and sys.path[0] == os.path.join(SRC, "src"):
+            sys.path.pop(0)
+
+    proj, env = new_project("w1_safety", vcs="git")
+    apphome = os.path.join(WORK, "w1_apphome")
+    os.makedirs(apphome, exist_ok=True)
+    env = dict(env, UE_AGENTKIT_HOME=apphome, UAK_NO_OVERLAY="1")
+    write(os.path.join(proj, "Source", "MyGame", "Hero.cpp"), "main-v1\n")
+    write(os.path.join(proj, "Source", "MyGame", "Sensitive.h"), "sens\n")
+    write(os.path.join(proj, "Source", "MyGame", "LateSecret.h"), "secret\n")
+    write(os.path.join(proj, "Content", "Locked", "A.txt"), "locked\n")
+    write(os.path.join(proj, "AgentKit", "custom", "notes.md"), "# Notes\nLine 1\n")
+    write(os.path.join(proj, "AgentKit", "custom", "notes", "sub", "deep.md"), "# Deep note\n")
+    write(os.path.join(proj, "AgentKit", ".local", "scratch", "locked.txt"), "s1\n")
+    write(os.path.join(proj, "AgentKit", ".local", "scratch", "askme.txt"), "s2\n")
+    write(os.path.join(proj, "AgentKit", ".local", "scratch", "free.txt"), "s3\n")
+    rc, out = setup(proj, env, ["--yes", "--agents", "claude,antigravity,codex", "--delegation", "strict",
+                                "--vcs", "git", "--vcs-files", "shared", "--no-overlay"])
+    check("W1-0 Wave 1 test project setup succeeds", rc == 0, out[-400:])
+    if rc != 0:
+        return
+    # Commit installed kit files so linked git worktrees have a realistic project tree
+    subprocess.run(["git", "add", "-A"], cwd=proj, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "install kit"],
+                   cwd=proj, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def accept_rules():
+        import pty
+        master, slave = pty.openpty()
+        try:
+            p = subprocess.run(["sh", os.path.join(proj, "AgentKit", "tools", "uak"), "rules", "--accept"], cwd=proj,
+                               stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, env=env)
+        finally:
+            os.close(master)
+            os.close(slave)
+        return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+
+    # Configure owner rules on main repo & accept them
+    rules_path = os.path.join(proj, "AgentKit", "custom", "hooks.json")
+    write(rules_path, json.dumps({
+        "never_touch": ["Content/Locked/**", "AgentKit/.local/scratch/locked.txt"],
+        "ask_first": ["Source/MyGame/Sensitive.h", "AgentKit/.local/scratch/askme.txt"],
+        "never_run": ["git branch -D", "curl -X POST"],
+        "ask_before_run": [],
+    }, indent=2) + "\n")
+    rc_acc, out_acc, err_acc = accept_rules()
+    check("W1-0b rules accepted", rc_acc == 0, out_acc + err_acc)
+
+    # ---- W1-1 (M1 [5]): Nested .claude/worktrees/<name>/ & external worktree safety walls + strict union ----
+    wt_nested = os.path.join(proj, ".claude", "worktrees", "feat-a")
+    wt_ext = os.path.join(WORK, "w1_wt_ext")
+    os.makedirs(os.path.dirname(wt_nested), exist_ok=True)
+    r_wn = subprocess.run(["git", "worktree", "add", "-b", "feat-a", wt_nested], cwd=proj,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    r_we = subprocess.run(["git", "worktree", "add", "-b", "feat-b", wt_ext], cwd=proj,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    # Add a NEW never_touch entry ONLY to main repo AFTER worktrees exist (tests strict union!)
+    write(rules_path, json.dumps({
+        "never_touch": ["Content/Locked/**", "Source/MyGame/LateSecret.h", "AgentKit/.local/scratch/locked.txt"],
+        "ask_first": ["Source/MyGame/Sensitive.h", "AgentKit/.local/scratch/askme.txt"],
+        "never_run": ["git branch -D", "curl -X POST"],
+        "ask_before_run": [],
+    }, indent=2) + "\n")
+    accept_rules()
+
+    sp = "uak-gameplay-engineer"
+    d_wt_lock = hook(proj, call("Edit", proj, role=sp, cwd=wt_nested,
+                                file_path=os.path.join(wt_nested, "Content", "Locked", "A.txt")), cwd=wt_nested, env=env)
+    d_wt_late = hook(proj, call("Edit", proj, role=sp, cwd=wt_nested,
+                                file_path=os.path.join(wt_nested, "Source", "MyGame", "LateSecret.h")), cwd=wt_nested, env=env)
+    d_wt_ask = hook(proj, call("Edit", proj, role=sp, cwd=wt_nested,
+                               file_path=os.path.join(wt_nested, "Source", "MyGame", "Sensitive.h")), cwd=wt_nested, env=env)
+    d_wt_del = hook(proj, call("Bash", proj, role=sp, cwd=wt_nested,
+                               command="rm Source/MyGame/Hero.cpp"), cwd=wt_nested, env=env)
+    d_wt_dir = hook(proj, call("Edit", proj, cwd=wt_nested,
+                               file_path=os.path.join(wt_nested, "Source", "MyGame", "Hero.cpp")), cwd=wt_nested, env=env)
+    d_wt_main_rules = hook(proj, call("Edit", proj, role=sp, cwd=wt_nested,
+                                      file_path=rules_path), cwd=wt_nested, env=env)
+    d_wt_main_kit = hook(proj, call("Edit", proj, role=sp, cwd=wt_nested,
+                                    file_path=os.path.join(proj, "AgentKit", "tools", "uak_main.py")), cwd=wt_nested, env=env)
+    d_wt_ok = hook(proj, call("Edit", proj, role=sp, cwd=wt_nested,
+                              file_path=os.path.join(wt_nested, "Source", "MyGame", "Hero.cpp")), cwd=wt_nested, env=env)
+
+    # locate_project_dir: linked worktree picks worktree; unrelated projB does NOT hijack projA's uak
+    proj_b, _ = new_project("w1_unrelated_b")
+    os.makedirs(os.path.join(proj_b, "AgentKit"), exist_ok=True)
+    write(os.path.join(proj_b, "AgentKit", "project.json"), "{}\n")
+    rc_loc_wt, out_loc_wt, _ = uak_run(proj, ["info", "--json"], cwd=wt_ext, env=env)
+    rc_loc_b, out_loc_b, _ = uak_run(proj, ["info", "--json"], cwd=proj_b, env=env)
+    info_wt = json.loads(out_loc_wt[out_loc_wt.index("{"):]) if "{" in out_loc_wt else {}
+    info_b = json.loads(out_loc_b[out_loc_b.index("{"):]) if "{" in out_loc_b else {}
+    dir_wt = (info_wt.get("project") or {}).get("dir", "")
+    dir_b = (info_b.get("project") or {}).get("dir", "")
+    p_wt_obj = uak.Project(wt_ext)
+    check("W1-1 (M1) nested .claude/worktrees and external worktrees enforce never_touch, late main-repo union rules, "
+          "ask_first, delete-project-files, strict-delegation, main-repo rules/kit guards, and safe locate_project_dir",
+          r_wn.returncode == 0 and r_we.returncode == 0 and
+          d_wt_lock[0] == "deny" and d_wt_late[0] == "deny" and d_wt_ask[0] == "ask" and
+          d_wt_del[0] == "ask" and d_wt_dir[0] == "deny" and d_wt_main_rules[0] == "deny" and
+          d_wt_main_kit[0] == "deny" and d_wt_ok[0] is None and
+          rc_loc_wt == 0 and os.path.realpath(dir_wt) == os.path.realpath(wt_ext) and
+          rc_loc_b == 0 and os.path.realpath(dir_b) == os.path.realpath(proj) and
+          os.path.realpath(p_wt_obj.local_dir) == os.path.realpath(os.path.join(proj, "AgentKit", ".local")),
+          (d_wt_lock, d_wt_late, d_wt_ask, d_wt_del, d_wt_dir, d_wt_main_rules, d_wt_main_kit, d_wt_ok,
+           dir_wt, dir_b, p_wt_obj.local_dir))
+
+    # ---- W1-2 (M2 [5]): Isolated worktree backups & unified .local / seal ----
+    main_hero = os.path.join(proj, "Source", "MyGame", "Hero.cpp")
+    wt_hero = os.path.join(wt_nested, "Source", "MyGame", "Hero.cpp")
+    write(main_hero, "main-v1\n")
+    write(wt_hero, "wt-v1\n")
+    rc_bm, out_bm, err_bm = uak_run(proj, ["backup", "Source/MyGame/Hero.cpp"], cwd=proj, env=env)
+    rc_bw, out_bw, err_bw = uak_run(proj, ["backup", "Source/MyGame/Hero.cpp"], cwd=wt_nested, env=env)
+    write(main_hero, "main-v2\n")
+    write(wt_hero, "wt-v2\n")
+    rc_rw, out_rw, err_rw = uak_run(proj, ["backup", "--restore", "Source/MyGame/Hero.cpp"], cwd=wt_nested, env=env)
+    main_after_wt_restore = read(main_hero)
+    wt_after_wt_restore = read(wt_hero)
+    rc_rm, out_rm, err_rm = uak_run(proj, ["backup", "--restore", "Source/MyGame/Hero.cpp"], cwd=proj, env=env)
+    main_after_main_restore = read(main_hero)
+    wt_after_main_restore = read(wt_hero)
+    seal_wt = hr.seal_path(wt_nested, apphome)
+    seal_main = hr.seal_path(proj, apphome)
+    check("W1-2 (M2) worktree backups are isolated from main repo while sharing unified .local and seal_path",
+          rc_bm == 0 and rc_bw == 0 and rc_rw == 0 and rc_rm == 0 and
+          wt_after_wt_restore == "wt-v1\n" and main_after_wt_restore == "main-v2\n" and
+          main_after_main_restore == "main-v1\n" and wt_after_main_restore == "wt-v1\n" and
+          os.path.realpath(seal_wt) == os.path.realpath(seal_main),
+          (rc_bm, rc_bw, rc_rw, rc_rm, main_after_wt_restore, wt_after_wt_restore,
+           main_after_main_restore, wt_after_main_restore, seal_wt, seal_main, err_rw, err_rm))
+
+    # ---- W1-3 (M3 [5]): Python auto-allow OFF + strict AST allowlist + env/shadow blocking + M34c ----
+    ro = "uak-code-reviewer"
+    d_py_safe = hook(proj, call("Bash", proj, role=ro,
+                                command='python3 -c "import json; print(json.dumps([1,2]))"'), env=env)
+    # Must pass neutrally (no forced permissionDecision: "allow")
+    py_bad = [
+        'python3 -c "from pathlib import Path; m=\'w\'; Path(\'x\').open(m).write(\'a\')"',
+        'python3 -c "args=(\'x\',\'w\'); open(*args).write(\'a\')"',
+        'python3 -c "import os; getattr(os, \'remove\')(\'x\')"',
+        'python3 -c "from os import *"',
+        'python3 -c "f=open; f(\'x\',\'w\').write(\'a\')"',
+        'python3 -c "from pathlib import Path; Path(\'a\').replace(\'b\')"',
+        'python3 -c "import io; io.FileIO(\'x\',\'w\')"',
+        'python3 -c "import urllib.request; urllib.request.urlopen(\'http://127.0.0.1\')"',
+        'PYTHONPATH=/tmp python3 -c "import json; print(1)"',
+        'python3 -m json.tool a.json b.json',
+        'python3 -c "import subprocess; subprocess.run([\'git\', \'push\'])"',
+    ]
+    py_bad_got = {c: hook(proj, call("Bash", proj, role=ro, command=c), env=env)[0] for c in py_bad}
+    # Shadowed ./json.py in cwd must ask without -I and pass neutrally with -I
+    shadow_dir = os.path.join(WORK, "w1_shadow")
+    os.makedirs(shadow_dir, exist_ok=True)
+    write(os.path.join(shadow_dir, "json.py"), "print('hijack')\n")
+    d_shadow_no_i = hook(proj, call("Bash", proj, role=ro, cwd=shadow_dir,
+                                    command='python3 -c "import json; print(1)"'), cwd=shadow_dir, env=env)
+    d_shadow_i = hook(proj, call("Bash", proj, role=ro, cwd=shadow_dir,
+                                 command='python3 -I -c "import json; print(1)"'), cwd=shadow_dir, env=env)
+    # M34c: subprocess.run list with shell metacharacters properly shlex.quoted
+    d_sub_safe = hook(proj, call("Bash", proj, role=ro,
+                                 command='python3 -c "import subprocess; subprocess.run([\'git\', \'log\', \'--grep=; rm -rf /\'])"'),
+                      env=env)
+    check("W1-3 (M3, M34c) Python auto-allow is off (neutral pass), strict AST allowlist blocks escapes/env/shadowing, "
+          "and subprocess.run list quoting works",
+          d_py_safe[0] is None and all(v == "ask" for v in py_bad_got.values()) and
+          d_shadow_no_i[0] == "ask" and d_shadow_i[0] is None and d_sub_safe[0] is None,
+          (d_py_safe, [(k, v) for k, v in py_bad_got.items() if v != "ask"], d_shadow_no_i, d_shadow_i, d_sub_safe))
+
+    # ---- W1-4 (M4 [5]): Bash backtick inside double quotes never escapes quote ----
+    d_m4_asset = hook(proj, call("Bash", proj, role=sp, command='echo "foo `"; echo x > Content/Hero.uasset'), env=env)
+    d_m4_push = hook(proj, call("Bash", proj, role=sp, command='echo "foo `"; git push'), env=env)
+    d_m4_ps = hook(proj, call("PowerShell", proj, role=sp, command='Write-Output "foo `"; bar"'), env=env)
+    check("W1-4 (M4) POSIX bash backtick before double quote never swallows chained commands, while PowerShell keeps `` `\" ``",
+          d_m4_asset[0] == "deny" and d_m4_push[0] == "ask" and d_m4_ps[0] is None,
+          (d_m4_asset, d_m4_push, d_m4_ps))
+
+    # ---- W1-5 (M8 [4]): Owner-approved fixed allowlist + negative security checks ----
+    m8_allow = [
+        'rg "rm -rf" Source/',
+        'grep "git push --force" Source/MyGame/Hero.cpp',
+        'git commit -m "stop agents running git push and rm -rf"',
+        'git log --grep="git reset --hard"',
+        'echo "git push is blocked"',
+        "cat <<'EOF' > Notes/doc.txt\nNever run git push --force or rm -rf /\nEOF",
+        "AgentKit/tools/uak report <<'REPORT'\nChecked git push and rm -rf rules.\nREPORT",
+    ]
+    m8_ask = [
+        'ssh box "git push"',
+        'tmux send-keys "git push" Enter',
+        'docker run alpine "rm -rf /"',
+        'watch "git push"',
+        'eval "git push"',
+        'bash -c "git push"',
+        'echo "git push" | sh',
+        'echo "$(git push)"',
+        "cat <<EOF > Notes/doc.txt\n$(git push)\nEOF",
+        "cat <<'EOF' | sh\ngit push\nEOF",
+        'CMD="git push"; eval "$CMD"',
+    ]
+    m8_allow_got = {c: hook(proj, call("Bash", proj, role=sp, command=c), env=env)[0] for c in m8_allow}
+    m8_ask_got = {c: hook(proj, call("Bash", proj, role=sp, command=c), env=env)[0] for c in m8_ask}
+    check("W1-5 (M8) approved non-executing literals pass without asking while ssh/tmux/docker/eval/pipes/unquoted heredocs keep asking",
+          all(v is None for v in m8_allow_got.values()) and all(v == "ask" for v in m8_ask_got.values()),
+          ([(k, v) for k, v in m8_allow_got.items() if v is not None],
+           [(k, v) for k, v in m8_ask_got.items() if v != "ask"]))
+
+    # ---- W1-6 (M9 [4]): Patch false positive, cd before patch file, chained deny beats patch ask ----
+    d_p_msg = hook(proj, call("Bash", proj, role=sp, command='git commit -m "fix\npatch notes for widget"'), env=env)
+    d_p_hd = hook(proj, call("Bash", proj, role=sp, command="cat <<'EOF' > Notes/p.txt\npatch the widget\nEOF"), env=env)
+    os.makedirs(os.path.join(proj, "patches"), exist_ok=True)
+    write(os.path.join(proj, "patches", "good.patch"),
+          "--- a/Hero.cpp\n+++ b/Hero.cpp\n@@ -1 +1 @@\n-a\n+b\n")
+    write(os.path.join(proj, "patches", "bad.patch"),
+          "--- a/Hero.uasset\n+++ b/Hero.uasset\n@@ -1 +1 @@\n-a\n+b\n")
+    write(os.path.join(proj, "del_src.patch"),
+          "--- a/Source/MyGame/Hero.cpp\n+++ /dev/null\n@@ -1 +0,0 @@\n-main-v1\n")
+    d_p_cd_ok = hook(proj, call("Bash", proj, role=sp, command="cd patches && git apply good.patch"), env=env)
+    d_p_cd_bad = hook(proj, call("Bash", proj, role=sp, command="cd patches && git apply bad.patch"), env=env)
+    d_p_chain = hook(proj, call("Bash", proj, role=sp,
+                                command="git apply del_src.patch && echo x > Content/Hero.uasset"), env=env)
+    check("W1-6 (M9) multiline commit/heredoc with 'patch' passes, cd resolves patch file, and chained deny beats patch ask",
+          d_p_msg[0] is None and d_p_hd[0] is None and d_p_cd_ok[0] is None and
+          d_p_cd_bad[0] == "deny" and d_p_chain[0] == "deny",
+          (d_p_msg, d_p_hd, d_p_cd_ok, d_p_cd_bad, d_p_chain))
+
+    # ---- W1-7 (M12 [4]): Tokenized guarded uak commands, quoted flags, variable args, chmod "+w" ----
+    d_m12_echo = hook(proj, call("Bash", proj, role=sp, command='echo "uak rules --accept"'), env=env)
+    d_m12_rg = hook(proj, call("Bash", proj, role=sp, command='rg "uak backup --restore --task"'), env=env)
+    d_m12_qacc = hook(proj, call("Bash", proj, role=sp, command='AgentKit/tools/uak rules "--accept"'), env=env)
+    d_m12_vacc = hook(proj, call("Bash", proj, role=sp, command='X=rules; AgentKit/tools/uak $X --accept'), env=env)
+    d_m12_qtask = hook(proj, call("Bash", proj, role=sp, command='AgentKit/tools/uak backup "--restore" "--task"'), env=env)
+    d_m12_vclr = hook(proj, call("Bash", proj, role=sp, command='F=--clear; AgentKit/tools/uak touched $F'), env=env)
+    d_m12_qhist = hook(proj, call("Bash", proj, role=sp, command='AgentKit/tools/uak overlay "--clear-history"'), env=env)
+    d_m12_qkeep = hook(proj, call("Bash", proj, role=sp, command='AgentKit/tools/uak backup "--keep" 1'), env=env)
+    d_m12_vrest = hook(proj, call("Bash", proj, command='F=--restore; AgentKit/tools/uak backup $F Source/MyGame/Hero.cpp'), env=env)
+    check("W1-7 (M12) plain echo/rg mentions of guarded uak pass while quoted flags and variable args are caught",
+          d_m12_echo[0] is None and d_m12_rg[0] is None and d_m12_qacc[0] == "deny" and d_m12_vacc[0] == "deny" and
+          d_m12_qtask[0] == "ask" and d_m12_vclr[0] == "ask" and d_m12_qhist[0] == "ask" and
+          d_m12_qkeep[0] == "ask" and d_m12_vrest[0] == "deny",
+          (d_m12_echo, d_m12_rg, d_m12_qacc, d_m12_vacc, d_m12_qtask, d_m12_vclr, d_m12_qhist, d_m12_qkeep, d_m12_vrest))
+
+    # ---- W1-8 (M14 [4]): Housekeeper hardening & 2 false-deny fixes ----
+    hk = "uak-housekeeper"
+    d_hk_grep = hook(proj, call("Bash", proj, role=hk, command='grep "rm -rf" AgentKit/custom/notes.md'), env=env)
+    d_hk_cd_bak = hook(proj, call("Bash", proj, role=hk, command="cd AgentKit/custom && ../tools/uak backup notes.md"), env=env)
+    d_hk_cd_rm = hook(proj, call("Bash", proj, role=hk, command="cd AgentKit/custom && rm notes.md"), env=env)
+    d_hk_deep = hook(proj, call("Bash", proj, role=hk, command="rm AgentKit/custom/notes/sub/deep.md"), env=env)
+    d_hk_redir = hook(proj, call("Bash", proj, role=hk, command='echo "" > AgentKit/custom/notes.md'), env=env)
+    d_hk_nt = hook(proj, call("Bash", proj, role=hk, command="rm AgentKit/.local/scratch/locked.txt"), env=env)
+    d_hk_af = hook(proj, call("Bash", proj, role=hk, command="rm AgentKit/.local/scratch/askme.txt"), env=env)
+    d_hk_free = hook(proj, call("Bash", proj, role=hk, command="rm AgentKit/.local/scratch/free.txt"), env=env)
+    d_hk_qclr = hook(proj, call("Bash", proj, role=hk, command='AgentKit/tools/uak touched "--clear"'), env=env)
+    check("W1-8 (M14) Housekeeper allows grep 'rm -rf' and cd+uak backup while blocking cd+rm notes, nested notes/**, "
+          "notes redirect, never_touch/ask_first, and quoted --clear",
+          d_hk_grep[0] is None and d_hk_cd_bak[0] is None and d_hk_cd_rm[0] == "deny" and
+          d_hk_deep[0] == "deny" and d_hk_redir[0] == "deny" and d_hk_nt[0] == "deny" and
+          d_hk_af[0] == "ask" and d_hk_free[0] is None and d_hk_qclr[0] == "deny",
+          (d_hk_grep, d_hk_cd_bak, d_hk_cd_rm, d_hk_deep, d_hk_redir, d_hk_nt, d_hk_af, d_hk_free, d_hk_qclr))
+
+    # ---- W1-9 (M33, M34a-h, M40): strict save, parser fixes, YAML block lists, short flags, K=uak shortcut ----
+    d_sv_dir = hook(proj, call("Bash", proj, command="AgentKit/tools/uak save"), env=env)
+    d_sv_dry = hook(proj, call("Bash", proj, command="AgentKit/tools/uak save --dry-run"), env=env)
+    d_sv_cls = hook(proj, call("Bash", proj, command="AgentKit/tools/uak editor close --save"), env=env)
+    d_sv_cls_no = hook(proj, call("Bash", proj, command="AgentKit/tools/uak editor close"), env=env)
+    d_sv_keep = hook(proj, call("Bash", proj, command="AgentKit/tools/uak graph-selftest --keep"), env=env)
+    d_sv_sp = hook(proj, call("Bash", proj, role=sp, command="AgentKit/tools/uak save"), env=env)
+    m34a_lbl = uak.vcs_ask_words(["rm", "-rf", "foo"])
+    m34b_cond = uak.shell_write_targets('[[ "$a" > "$b" ]] && (( a > 1 ))')
+    d_m34d_br = hook(proj, call("Bash", proj, role=sp, command="git checkout source/feature-x"), env=env)
+    d_m34d_file = hook(proj, call("Bash", proj, role=sp, command="git checkout Source/MyGame/Hero.cpp"), env=env)
+    d_m34d_cwd = hook(proj, call("Bash", proj, role=sp, cwd=os.path.join(proj, "Source", "MyGame"),
+                                 command="git checkout Hero.cpp"), cwd=os.path.join(proj, "Source", "MyGame"), env=env)
+    d_m34e_dd = hook(proj, call("Bash", proj, role=sp, command="dd if=/dev/zero of=Content/Hero.uasset"), env=env)
+    d_m34e_tar = hook(proj, call("Bash", proj, command="tar -xf x.tar -C Source/MyGame"), env=env)
+    # M34f: multi-line YAML disallowedTools & tools
+    write(os.path.join(proj, ".claude", "agents", "uak-yaml-ro.md"),
+          "---\nname: uak-yaml-ro\ntools:\n  - Read\ndisallowedTools:\n  - Edit\n  - Write\n---\nBody\n")
+    p_obj = uak.Project(proj)
+    pol_w1 = uak.HookPolicy(p_obj)
+    ro_yaml = pol_w1.readonly_role(uak.HookCall("claude", "pre-tool", call("Bash", proj, role="uak-yaml-ro", command="ls")))
+    no_allow = uak.claude_roles_without_allowlist(p_obj)
+    # M34g: case-sensitive -D vs -d and attached -XPOST
+    d_m34g_D = hook(proj, call("Bash", proj, role=sp, command="git branch -D feat"), env=env)
+    d_m34g_d = hook(proj, call("Bash", proj, role=sp, command="git branch -d feat"), env=env)
+    d_m34g_post = hook(proj, call("Bash", proj, role=sp, command="curl -XPOST http://127.0.0.1"), env=env)
+    # M40: K=AgentKit/tools/uak shortcut + sleep + [[ ... ]]
+    d_m40_dir = hook(proj, call("Bash", proj, command="K=AgentKit/tools/uak; $K handoff"), env=env)
+    d_m40_acc = hook(proj, call("Bash", proj, command="K=AgentKit/tools/uak; $K rules --accept"), env=env)
+    d_m40_rm = hook(proj, call("Bash", proj, command='K=AgentKit/tools/uak; rm "$K"'), env=env)
+    d_m40_py = hook(proj, call("Bash", proj, command='K=AgentKit/tools/uak; python3 -c "open(\'$K\',\'w\')"'), env=env)
+    d_m40_py_rules = hook(proj, call("Bash", proj, command='K=AgentKit/custom/hooks.json; python3 -c "open(\'$K\',\'w\')"'), env=env)
+    d_m40_ro_ok = hook(proj, call("Bash", proj, role=ro, command="K=AgentKit/tools/uak; $K doctor"), env=env)
+    d_m40_ro_no = hook(proj, call("Bash", proj, role=ro, command="K=AgentKit/tools/uak; $K handoff"), env=env)
+    d_m40_sleep = hook(proj, call("Bash", proj, role=ro, command="sleep 1"), env=env)
+    d_m40_cond = hook(proj, call("Bash", proj, role=ro, command='[[ -f Source/MyGame/Hero.cpp ]] && [[ "$a" > "$b" ]]'), env=env)
+    check("W1-9 (M33, M34a-h, M40) strict save guards, rm -rf label, [[ ]]/(( )), git checkout branch vs file, "
+          "dd/tar, multi-line YAML, short-flag case/bundling, K=uak shortcut, sleep, and [[ ]]",
+          d_sv_dir[0] == "ask" and d_sv_dry[0] is None and d_sv_cls[0] == "ask" and d_sv_cls_no[0] is None and
+          d_sv_keep[0] == "ask" and d_sv_sp[0] is None and
+          m34a_lbl == "recursive delete" and m34b_cond == [] and
+          d_m34d_br[0] is None and d_m34d_file[0] == "ask" and d_m34d_cwd[0] == "ask" and
+          d_m34e_dd[0] == "deny" and d_m34e_tar[0] == "deny" and
+          ro_yaml == "uak-yaml-ro" and "uak-yaml-ro" not in no_allow and
+          d_m34g_D[0] == "deny" and d_m34g_d[0] != "deny" and d_m34g_post[0] == "deny" and
+          d_m40_dir[0] is None and d_m40_acc[0] == "deny" and d_m40_rm[0] == "deny" and
+          d_m40_py[0] in ("ask", "deny") and d_m40_py_rules[0] == "deny" and
+          d_m40_ro_ok[0] is None and d_m40_ro_no[0] == "deny" and d_m40_sleep[0] is None and d_m40_cond[0] is None,
+          (d_sv_dir, d_sv_dry, d_sv_cls, d_sv_cls_no, d_sv_keep, d_sv_sp, m34a_lbl, m34b_cond,
+           d_m34d_br, d_m34d_file, d_m34d_cwd, d_m34e_dd, d_m34e_tar, ro_yaml, no_allow,
+           d_m34g_D, d_m34g_d, d_m34g_post, d_m40_dir, d_m40_acc, d_m40_rm, d_m40_py, d_m40_py_rules,
+           d_m40_ro_ok, d_m40_ro_no, d_m40_sleep, d_m40_cond))
+
+    # ---- W1-10 (M5 [5] & M17 [5]): PreToolUse ask persistence & UAK_HUMAN_OK=1 hardening ----
+    sub_file = os.path.join(proj, "AgentKit", ".local", "subagents.json")
+    if os.path.isfile(sub_file):
+        os.remove(sub_file)
+    ag_root = "w1-root-conv-001"
+    ag_def_pre = hook(proj, {"conversationId": ag_root, "rootConversationId": ag_root, "cwd": proj,
+                             "toolCall": {"name": "define_subagent",
+                                          "args": {"name": "MyAuditor", "enable_write_tools": False}}},
+                      event="pre-tool", agent="antigravity", env=env)
+    doc_after_ask = json.loads(read(sub_file, "{}")) if os.path.isfile(sub_file) else {}
+    ag_inv_ask = hook(proj, {"conversationId": ag_root, "rootConversationId": ag_root, "cwd": proj,
+                             "toolCall": {"name": "invoke_subagent",
+                                          "args": {"Subagents": [{"TypeName": "research", "Role": "Scout",
+                                                                  "Prompt": "Scan files"}]}}},
+                      event="pre-tool", agent="antigravity", env=env)
+    doc_after_inv_ask = json.loads(read(sub_file, "{}")) if os.path.isfile(sub_file) else {}
+    cl_inv_ask = hook(proj, call("Agent", proj, subagent_type="Explore", description="Explore src"), env=env)
+    doc_after_cl_ask = json.loads(read(sub_file, "{}")) if os.path.isfile(sub_file) else {}
+    # Now simulate approved define_subagent (PostToolUse), then invoke with lowercase "myauditor"
+    hook(proj, {"conversationId": ag_root, "rootConversationId": ag_root, "cwd": proj,
+                "toolCall": {"name": "define_subagent",
+                             "args": {"name": "MyAuditor", "enable_write_tools": False}}},
+         event="post-tool", agent="antigravity", env=env)
+    hook(proj, {"conversationId": ag_root, "rootConversationId": ag_root, "cwd": proj,
+                "toolCall": {"name": "invoke_subagent",
+                             "args": {"Subagents": [{"TypeName": "myauditor", "Role": "Check"}]}},
+                "result": json.dumps({"conversationId": "w1-child-auditor-1"})},
+         event="post-tool", agent="antigravity", env=env)
+    d_child_edit = hook(proj, {"conversationId": "w1-child-auditor-1", "rootConversationId": ag_root, "cwd": proj,
+                               "toolCall": {"name": "edit_file",
+                                            "args": {"Path": os.path.join(proj, "Source", "MyGame", "Hero.cpp")}}},
+                        event="pre-tool", agent="antigravity", env=env)
+    # M17: Codex read-only cannot use UAK_HUMAN_OK=1; Codex Director can use PS & cmd prefixes, never bypassing deny
+    cx_ro_ask = hook(proj, {"session_id": "cx1", "cwd": proj, "agent_id": "cx-r1", "agent_type": "uak-code-reviewer",
+                            "tool_name": "Bash", "tool_input": {"command": "curl http://example.invalid"}},
+                     event="pre-tool", agent="codex", env=env)
+    cx_ro_ok = hook(proj, {"session_id": "cx1", "cwd": proj, "agent_id": "cx-r1", "agent_type": "uak-code-reviewer",
+                           "tool_name": "Bash", "tool_input": {"command": "UAK_HUMAN_OK=1 curl http://example.invalid"}},
+                    event="pre-tool", agent="codex", env=env)
+    cx_ps_ok = hook(proj, {"session_id": "cx1", "cwd": proj, "tool_name": "Bash",
+                           "tool_input": {"command": "$env:UAK_HUMAN_OK=1; git push origin main"}},
+                    event="pre-tool", agent="codex", env=env)
+    cx_cmd_ok = hook(proj, {"session_id": "cx1", "cwd": proj, "tool_name": "Bash",
+                            "tool_input": {"command": 'set "UAK_HUMAN_OK=1" && git push origin main'}},
+                     event="pre-tool", agent="codex", env=env)
+    cx_ps_deny = hook(proj, {"session_id": "cx1", "cwd": proj, "tool_name": "Bash",
+                             "tool_input": {"command": "$env:UAK_HUMAN_OK=1; echo x > Content/Hero.uasset"}},
+                      event="pre-tool", agent="codex", env=env)
+    check("W1-10 (M5, M17) PreToolUse ask never saves defined/pending subagents, case-insensitive defined lookup keeps "
+          "child read-only, Codex read-only cannot use UAK_HUMAN_OK=1, and PS/cmd HUMAN_OK prefixes work without bypassing deny",
+          ag_def_pre[0] == "force_ask" and not (doc_after_ask.get("defined") or {}) and
+          ag_inv_ask[0] == "force_ask" and not (doc_after_inv_ask.get("ag_pending") or []) and
+          cl_inv_ask[0] == "ask" and not (doc_after_cl_ask.get("claude_pending") or []) and
+          d_child_edit[0] == "deny" and
+          cx_ro_ask[0] == "deny" and "UAK_HUMAN_OK=1" not in cx_ro_ask[1] and
+          cx_ro_ok[0] == "deny" and cx_ps_ok[0] is None and cx_cmd_ok[0] is None and cx_ps_deny[0] == "deny",
+          (ag_def_pre, doc_after_ask, ag_inv_ask, doc_after_inv_ask, cl_inv_ask, doc_after_cl_ask,
+           d_child_edit, cx_ro_ask, cx_ro_ok, cx_ps_ok, cx_cmd_ok, cx_ps_deny))
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -23127,7 +23506,7 @@ def main():
                t_1050_codex_astra, t_ue5_skills, t_prompt_facts_and_role_refs,
                t_wave2_runtime_and_backup, t_wave3_setup_json_hooks, t_wave4_rules_and_overlay,
                t_wave5_readonly_editor_mcp, t_plan_options, t_editor_close_restart, t_uak_save,
-               t_cleanup_sessions_director_spawn):
+               t_cleanup_sessions_director_spawn, t_1055_wave1_safety):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

@@ -3752,7 +3752,11 @@ def _register_child_in_doc(project, doc, cid, root_id, parent_id, tname, role_lb
     else:
         ephemeral = True
         label = short_role or _short_subagent_label(who, "Helper")
-    defined = doc["defined"].get(tname_clean) or doc["defined"].get(tname_clean.lower()) or {}
+    defined = doc["defined"].get(tname_clean.lower()) or doc["defined"].get(tname_clean)
+    if not isinstance(defined, dict):
+        low_t = tname_clean.lower()
+        defined = next((v for k, v in doc["defined"].items()
+                        if str(k).lower() == low_t and isinstance(v, dict)), {})
     readonly = False
     defined_write = False
     if tname_clean.lower() == "research":
@@ -3935,7 +3939,10 @@ def _record_defined_subagent(project, call):
     if not name or name.lower().startswith(SPECIALIST_PREFIX):
         return
     def _mut(doc):
-        doc["defined"][name] = {
+        low = name.lower()
+        for k in [k for k in list(doc["defined"]) if str(k).lower() == low and k != low]:
+            doc["defined"].pop(k, None)
+        doc["defined"][low] = {
             "enable_write_tools": bool(inp.get("enable_write_tools") is True),
             "enable_mcp_tools": bool(inp.get("enable_mcp_tools") is True),
             "ts": round(time.time(), 2),
@@ -4097,14 +4104,21 @@ def _emit_sub_event(project, kind, rec, agent, session):
 
 
 def _post_tool_subagents(project, call):
-    """10.46: correlate Antigravity invoke_subagent, send_message, and manage_subagents PostToolUse events."""
+    """10.46 / 10.55: correlate Antigravity define_subagent, invoke_subagent, send_message, and manage_subagents
+    PostToolUse events."""
     low = str(call.tool or "").lower()
     inp = call.input if isinstance(call.input, dict) else {}
+    if low == "define_subagent":
+        _record_defined_subagent(project, call)
+        return
     if low in ("invoke_subagent", "start_subagent"):
         subs = inp.get("Subagents") if isinstance(inp.get("Subagents"), list) and inp.get("Subagents") else [inp]
         subs = [s for s in subs if isinstance(s, dict)]
         ids = _extract_subagent_ids(call.payload, call)
-        if not subs or not ids:
+        if not subs:
+            return
+        if not ids:
+            _record_antigravity_pending(project, call)
             return
         pairs = list(zip(ids, subs))
         parent_id = call.conversation_id or call.session
@@ -4768,12 +4782,13 @@ def cmd_hook(ctx, a):
             finally:
                 clock["open"] = False
                 stop()
-            decision, reason, overridden = _resolve_ask(call, decision, reason)
+            is_ro = bool(policy.readonly_role(call)) if policy.on("role-limits") else False
+            decision, reason, overridden = _resolve_ask(call, decision, reason, readonly=is_ro)
             # the answer goes out before anything that could fail: a logging error must never swallow a decision
             _hook_answer(call, decision, reason, event)
             answered = True
             sys.stdout.flush()
-            if decision != "deny":
+            if decision == "allow":
                 _record_defined_subagent(p, call)
                 _record_antigravity_pending(p, call)
                 _record_claude_pending(p, call)
@@ -4848,10 +4863,23 @@ def cmd_hook(ctx, a):
                         call.kind == "edit" and call.paths and all(is_agent_plan_file(x) for x in call.paths):
                     plan_report(p, call, dedupe=True)
             if call.kind == "edit" and call.paths:
-                append_touched(p, {"t": iso_now(), "event": "post-tool", "agent": call.agent, "who": _who(call),
-                                   "tool": call.tool, "kind": "edit",
-                                   "paths": [policy.rel(policy._abs(x, call.cwd)) for x in call.paths],
-                                   "session": call.session})
+                rec_root = os.path.realpath(p.dir)
+                rec_wt = os.path.normcase(os.path.realpath(getattr(p, "main_dir", p.dir))) != os.path.normcase(rec_root)
+                if not rec_wt and call.paths:
+                    raw0 = call.paths[0]
+                    if not os.path.isabs(raw0):
+                        raw0 = os.path.join(call.cwd if call.cwd and (os.path.isdir(call.cwd) or os.path.isabs(call.cwd)) else p.dir, raw0)
+                    wt_r, m_r = _git_worktree_main(raw0)
+                    if wt_r and m_r:
+                        rec_root = wt_r
+                        rec_wt = True
+                entry = {"t": iso_now(), "event": "post-tool", "agent": call.agent, "who": _who(call),
+                         "tool": call.tool, "kind": "edit",
+                         "paths": [policy.rel(policy._abs(x, call.cwd)) for x in call.paths],
+                         "session": call.session, "project_root": rec_root}
+                if rec_wt:
+                    entry["worktree"] = True
+                append_touched(p, entry)
             elif call.kind == "shell" and call.command and _VCS_LOG_RX.search(call.command):
                 append_touched(p, {"t": iso_now(), "event": "post-tool", "agent": call.agent, "who": _who(call),
                                    "tool": call.tool, "kind": "vcs", "command": call.command[:300],

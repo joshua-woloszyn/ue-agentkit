@@ -3170,8 +3170,11 @@ class ImpactRun(object):
             state = "not saved (%s)" % self.cache_error
         elif OUT.dry_run and self.cache_changed:
             state = "not saved (--dry-run)"
-        return "cache: %s, %d packages (%s)" % (os.path.relpath(self.cache_path, self.p.dir).replace("\\", "/"),
-                                                self.cache_size, state)
+        try:
+            cache_disp = os.path.relpath(self.cache_path, self.p.dir).replace("\\", "/")
+        except ValueError:
+            cache_disp = self.cache_path.replace("\\", "/")
+        return "cache: %s, %d packages (%s)" % (cache_disp, self.cache_size, state)
 
     def folder_counts(self, indices):
         """Packages per top folder (/Game/Characters), most first."""

@@ -630,8 +630,13 @@ class Tab(object):
     # opening and closing ----------------------------------------------------------------------------------------
     def open(self, ovmod):
         """Acquire (or share) the project's overlay.lock, then create its Overlay."""
+        main_dir = hookrules.worktree_main_dir(self.project.dir)
         agentkit = os.path.join(self.project.dir, "AgentKit")
-        local = os.path.join(agentkit, ".local")
+        if not os.path.isdir(agentkit) and main_dir != os.path.abspath(self.project.dir):
+            alt_ak = os.path.join(main_dir, "AgentKit")
+            if os.path.isdir(alt_ak):
+                agentkit = alt_ak
+        local = hookrules.local_dir_for(self.project.dir)
         ok, why = self.app.acquire_project_lock(self.project, local)
         if not ok:
             self.why = why

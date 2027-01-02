@@ -633,12 +633,88 @@ def set_spawn_agents(project_dir, mode):
 
 
 # ---- 10.3: the accepted copy of a project's rules, in the app's folder ---------------------------------------------------
-def seal_path(project_dir, home):
-    """The accepted copy's file for a project folder (uak.py seal_path works out the same name)."""
+def _git_worktree_main(path):
+    """If `path` sits inside a linked git worktree, return `(worktree_root, main_repo_root)` else `(None, None)`."""
+    try:
+        cur = os.path.realpath(os.path.abspath(path))
+    except OSError:
+        return None, None
+    if not os.path.isdir(cur):
+        cur = os.path.dirname(cur)
+    for _ in range(40):
+        dotgit = os.path.join(cur, ".git")
+        if os.path.isdir(dotgit):
+            return None, None
+        if os.path.isfile(dotgit):
+            try:
+                with open(dotgit, "r", encoding="utf-8", errors="replace") as f:
+                    line = (f.readline() or "").strip()
+            except (OSError, IOError):
+                return None, None
+            if not line.lower().startswith("gitdir:"):
+                return None, None
+            gd = line.split(":", 1)[1].strip()
+            if not os.path.isabs(gd):
+                gd = os.path.join(cur, gd)
+            gd = os.path.realpath(os.path.normpath(gd))
+            common = os.path.join(gd, "commondir")
+            main_git = ""
+            if os.path.isfile(common):
+                try:
+                    with open(common, "r", encoding="utf-8", errors="replace") as f:
+                        c = f.read().strip()
+                    main_git = os.path.realpath(os.path.normpath(c if os.path.isabs(c) else os.path.join(gd, c)))
+                except (OSError, IOError):
+                    main_git = ""
+            if not main_git and os.path.basename(os.path.dirname(gd)).lower() == "worktrees":
+                main_git = os.path.dirname(os.path.dirname(gd))
+            if main_git and os.path.isdir(main_git):
+                main_root = os.path.dirname(main_git)
+                if os.path.isdir(main_root) and os.path.normcase(main_root) != os.path.normcase(cur):
+                    return cur, main_root
+            return None, None
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None, None
+        cur = parent
+    return None, None
+
+
+def worktree_main_dir(project_dir):
+    """Map a linked git worktree project folder back to its main-repo project folder, or return project_dir."""
+    pdir = os.path.abspath(project_dir)
+    wt_root, main_root = _git_worktree_main(pdir)
+    if wt_root and main_root:
+        try:
+            rel_wt = os.path.relpath(os.path.realpath(pdir), wt_root)
+            cand = os.path.normpath(os.path.join(main_root, rel_wt))
+            if os.path.isdir(cand):
+                return os.path.abspath(cand)
+        except (OSError, ValueError):
+            pass
+    return pdir
+
+
+def local_dir_for(project_dir):
+    """Unified AgentKit/.local path for a project (linked git worktrees share the main repo's AgentKit/.local)."""
+    pdir = os.path.abspath(project_dir)
+    main_dir = worktree_main_dir(pdir)
+    if main_dir != pdir and os.path.isdir(os.path.join(main_dir, "AgentKit")):
+        return os.path.join(main_dir, "AgentKit", ".local")
+    return os.path.join(pdir, "AgentKit", ".local")
+
+
+def _raw_seal_path(project_dir, home):
     full = os.path.normcase(os.path.realpath(project_dir))
     name = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(full))[:40] or "project"
     tag = hashlib.sha256(full.encode("utf-8", "surrogateescape")).hexdigest()[:16]
     return os.path.join(home, SEAL_DIR, "%s-%s.json" % (name, tag))
+
+
+def seal_path(project_dir, home):
+    """The accepted copy's file for a project folder (uak.py seal_path works out the same name, mapping linked
+    git worktrees back to the main repo so seal lookups agree with hooks)."""
+    return _raw_seal_path(worktree_main_dir(project_dir), home)
 
 
 def files_state(project_dir):
@@ -656,6 +732,10 @@ def read_seal(project_dir, home):
     everything on and no list of its own (as the hook takes it)."""
     path = seal_path(project_dir, home)
     if not os.path.isfile(path):
+        alt = _raw_seal_path(project_dir, home)
+        if alt != path and os.path.isfile(alt):
+            path = alt
+    if not os.path.isfile(path):
         return None
     doc, _why = _read(path)
     if not isinstance(doc, dict):
@@ -665,10 +745,11 @@ def read_seal(project_dir, home):
 
 
 def write_seal(project_dir, home, off, lists):
-    doc = OrderedDict([("v", 1), ("project", project_dir), ("t", time.strftime("%Y-%m-%dT%H:%M:%S")),
+    base = worktree_main_dir(project_dir)
+    doc = OrderedDict([("v", 1), ("project", base), ("t", time.strftime("%Y-%m-%dT%H:%M:%S")),
                        ("off", sorted(r for r in off if r in RULE_IDS)),
                        ("lists", OrderedDict((key, list(lists.get(key) or [])) for key in LIST_KEYS))])
-    _write(seal_path(project_dir, home), doc)
+    _write(_raw_seal_path(base, home), doc)
 
 
 def accept(project_dir, home):

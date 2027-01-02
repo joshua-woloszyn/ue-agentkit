@@ -58,8 +58,8 @@ def record_uak_error(exc, command=None):
         project_dir = locate_project_dir()
         if not project_dir:
             return
-        local = os.path.join(project_dir, "AgentKit", ".local")
-        if not os.path.isdir(os.path.join(project_dir, "AgentKit")):
+        local = resolve_local_dir(project_dir)
+        if not os.path.isdir(os.path.join(project_dir, "AgentKit")) and not os.path.isdir(os.path.dirname(local)):
             return
         ensure_dir(local)
         path = os.path.join(local, ERRORS_FILE)
@@ -583,16 +583,21 @@ def tidy_survey(project):
           "housekeeper",
           [{"path": f[0], "bytes": f[1]} for f in mem[:40]])
     # 3. scratch files
-    scratch = _tidy_files(os.path.join(agentkit, ".local", "scratch"))
+    scratch = _tidy_files(os.path.join(project.local_dir, "scratch"))
     old = [f for f in scratch if now - f[2] > TIDY_SCRATCH_OLD_DAYS * 86400]
     sc_findings = (["%d older than %d days" % (len(old), TIDY_SCRATCH_OLD_DAYS)] if old else [])
     sc_total = sum(f[1] for f in scratch)
     if sc_total > TIDY_SCRATCH_BIG:
         sc_findings.append("%s total in scratch (over 25 MB)" % human_size(sc_total))
+    def _sc_rel(fp):
+        try:
+            return os.path.relpath(fp, project.dir).replace(os.sep, "/")
+        except ValueError:
+            return fp.replace(os.sep, "/")
     group("scratch", "Scratch files (AgentKit/.local/scratch/)", scratch, sc_findings,
           "The Housekeeper deletes the ones the human picks (all, or those older than %d days)."
           % TIDY_SCRATCH_OLD_DAYS, "housekeeper",
-          [{"path": os.path.relpath(f[0], project.dir).replace(os.sep, "/"), "bytes": f[1],
+          [{"path": _sc_rel(f[0]), "bytes": f[1],
             "days": int((now - f[2]) // 86400)} for f in sorted(scratch, key=lambda f: f[2])[:40]])
     # 4. setup's copies next to files the owner changed
     new = [f for f in _tidy_files(workspace) if f[0].endswith(".agentkit-new")]
@@ -848,7 +853,7 @@ def cleanup_findings(project):
             out.append("Claude Code's memory index (MEMORY.md) is %d lines" % lines)
             break
     now = time.time()
-    scratch = _tidy_files(os.path.join(project.dir, "AgentKit", ".local", "scratch"))
+    scratch = _tidy_files(os.path.join(project.local_dir, "scratch"))
     old = [f for f in scratch if now - f[2] > TIDY_SCRATCH_OLD_DAYS * 86400]
     if len(old) >= TIDY_REMIND_SCRATCH:
         out.append("%d scratch files are older than %d days" % (len(old), TIDY_SCRATCH_OLD_DAYS))

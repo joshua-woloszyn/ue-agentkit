@@ -28,14 +28,88 @@ ACTIVATION_HINT = ("run AgentKit/agentkit.cmd (or AgentKit/agentkit) once on thi
                    "or set %s=on in the editor's environment" % ENV_SWITCH)
 
 
+def _worktree_main_dir(project_dir):
+    """Map a linked git worktree project dir back to its main-repo project dir, or return project_dir."""
+    if not project_dir:
+        return project_dir
+    try:
+        pdir = os.path.abspath(project_dir)
+        cur = os.path.realpath(pdir)
+    except OSError:
+        return project_dir
+    if not os.path.isdir(cur):
+        cur = os.path.dirname(cur)
+    for _ in range(40):
+        dg = os.path.join(cur, ".git")
+        if os.path.isdir(dg):
+            return pdir
+        if os.path.isfile(dg):
+            try:
+                with open(dg, "r", encoding="utf-8", errors="replace") as handle:
+                    line = (handle.readline() or "").strip()
+            except OSError:
+                return pdir
+            if not line.lower().startswith("gitdir:"):
+                return pdir
+            gd = line.split(":", 1)[1].strip()
+            if not os.path.isabs(gd):
+                gd = os.path.join(cur, gd)
+            gd = os.path.realpath(os.path.normpath(gd))
+            common = os.path.join(gd, "commondir")
+            main_git = ""
+            if os.path.isfile(common):
+                try:
+                    with open(common, "r", encoding="utf-8", errors="replace") as handle:
+                        c = handle.read().strip()
+                    main_git = os.path.realpath(os.path.normpath(c if os.path.isabs(c) else os.path.join(gd, c)))
+                except OSError:
+                    main_git = ""
+            if not main_git and os.path.basename(os.path.dirname(gd)).lower() == "worktrees":
+                main_git = os.path.dirname(os.path.dirname(gd))
+            if main_git and os.path.isdir(main_git):
+                main_root = os.path.dirname(main_git)
+                if os.path.isdir(main_root) and os.path.normcase(main_root) != os.path.normcase(cur):
+                    try:
+                        rel = os.path.relpath(os.path.realpath(pdir), cur)
+                        cand = os.path.normpath(os.path.join(main_root, rel))
+                        if os.path.isdir(cand):
+                            return os.path.abspath(cand)
+                    except ValueError:
+                        pass
+            return pdir
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return pdir
+        cur = parent
+    return pdir
+
+
+def local_dir(project_dir):
+    """Unified AgentKit/.local folder (linked git worktrees share the main repo's AgentKit/.local)."""
+    if not project_dir:
+        return ""
+    pdir = os.path.abspath(project_dir)
+    main_dir = _worktree_main_dir(pdir)
+    if main_dir != pdir and os.path.isdir(os.path.join(main_dir, "AgentKit")):
+        return os.path.join(main_dir, "AgentKit", ".local")
+    return os.path.join(pdir, "AgentKit", ".local")
+
+
 def project_config_path(project_dir):
-    return os.path.join(project_dir, "AgentKit", "project.json")
+    path = os.path.join(project_dir, "AgentKit", "project.json")
+    if not os.path.isfile(path) and project_dir:
+        main_dir = _worktree_main_dir(project_dir)
+        if main_dir != os.path.abspath(project_dir):
+            alt = os.path.join(main_dir, "AgentKit", "project.json")
+            if os.path.isfile(alt):
+                return alt
+    return path
 
 
 def machine_marker_path(project_dir):
     """Written by AgentKit setup on each machine (gitignored). Its presence is the per-machine
     opt-in: teammates who only sync the project do not get a running bridge."""
-    return os.path.join(project_dir, "AgentKit", ".local", "machine.json")
+    return os.path.join(local_dir(project_dir), "machine.json")
 
 
 def current_host():

@@ -11173,8 +11173,48 @@ def main(argv=None):
     if a.check:
         print("ok")
         return 0
-    agentkit = os.path.join(os.path.abspath(a.project), "AgentKit")
+    proj_abs = os.path.abspath(a.project)
+    agentkit = os.path.join(proj_abs, "AgentKit")
     local = os.path.join(agentkit, ".local")
+    # Linked git worktree: share main repo's AgentKit/.local (matching uak.py Project.local_dir).
+    try:
+        cur = os.path.realpath(proj_abs)
+        for _ in range(40):
+            dg = os.path.join(cur, ".git")
+            if os.path.isdir(dg):
+                break
+            if os.path.isfile(dg):
+                with open(dg, "r", encoding="utf-8", errors="replace") as _f:
+                    _line = (_f.readline() or "").strip()
+                if _line.lower().startswith("gitdir:"):
+                    _gd = _line.split(":", 1)[1].strip()
+                    if not os.path.isabs(_gd):
+                        _gd = os.path.join(cur, _gd)
+                    _gd = os.path.realpath(os.path.normpath(_gd))
+                    _cm = os.path.join(_gd, "commondir")
+                    _mg = ""
+                    if os.path.isfile(_cm):
+                        with open(_cm, "r", encoding="utf-8", errors="replace") as _cf:
+                            _c = _cf.read().strip()
+                        _mg = os.path.realpath(os.path.normpath(_c if os.path.isabs(_c) else os.path.join(_gd, _c)))
+                    elif os.path.basename(os.path.dirname(_gd)).lower() == "worktrees":
+                        _mg = os.path.dirname(os.path.dirname(_gd))
+                    if _mg and os.path.isdir(_mg):
+                        _mr = os.path.dirname(_mg)
+                        _rel = os.path.relpath(os.path.realpath(proj_abs), cur)
+                        _cand = os.path.normpath(os.path.join(_mr, _rel))
+                        _mak = os.path.join(_cand, "AgentKit")
+                        if os.path.isdir(_mak):
+                            local = os.path.join(_mak, ".local")
+                            if not os.path.isdir(agentkit):
+                                agentkit = _mak
+                break
+            _p = os.path.dirname(cur)
+            if _p == cur:
+                break
+            cur = _p
+    except (OSError, IOError, ValueError):
+        pass
     lock = True
     # a demo started in a project (`uak overlay --demo`) is that project's window too: one at a time, and
     # `uak overlay --stop` closes it

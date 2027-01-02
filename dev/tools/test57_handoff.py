@@ -1002,13 +1002,11 @@ Every change must keep these. Breaking one is at least a severity 4, most are a 
   holds its own table of every agent's read-only and no-delegation fields (`READONLY_WALLS`, `NO_DELEGATION_WALLS`)
   and checks the generated files against it; change that table only to tighten a wall. One exception: a widening
   the owner asked for that stays off until the owner turns it on ships as a minor release, because a project without
-  it keeps every wall as it was (6.1 `--readonly-mcp`, the owner's "yes" to Question 1 of the 6.0 report). A second
-  one, by the owner's words in 7.1 ("the read only agents keep asking for permission to use python to read and check
-  work ... cut down by default so it doesn't ask unless actually needed or changing game files"): a read-only role's
-  Python runs without a question when the hook has read all of its code and found nothing that writes, deletes,
-  starts a program it does not know, goes to the network or runs code it cannot read (`python_code_effect`). Any
-  doubt is a question, as before, and a redirect into a file stays denied. Never make that reader guess "it only
-  reads".
+  it keeps every wall as it was (6.1 `--readonly-mcp`, the owner's "yes" to Question 1 of the 6.0 report). Read-only
+  roles' Python is judged by a strict read-only allowlist (`python_code_effect`): only proven read-only stdlib calls
+  pass AgentKit's hook neutrally (no forced auto-approval, so the host's own permission prompt still applies and
+  planted modules cannot bypass it). Any doubt is a question, and a redirect into a file stays denied. Never make
+  that reader guess "it only reads".
 - **Ask unless known harmless** (7.1). A version control command the kit does not know, and a tool of another
   program whose own name does not clearly read, count as ones that may change something. New commands and tools go
   on the "harmless" lists one by one (`_GIT_SAFE`, `_P4_SAFE`, `_CM_SAFE`, `_GH_SAFE_VERBS`, the read words of

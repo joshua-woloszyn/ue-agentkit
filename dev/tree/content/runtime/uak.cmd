@@ -5,8 +5,17 @@ rem No labels or goto on purpose: this file must keep working if git checks it o
 setlocal EnableExtensions DisableDelayedExpansion
 set "UAK_PY="
 set "UAK_RUN="
-rem 1. AgentKit\.local\python.txt (one line, written by AgentKit setup)
+rem 1. AgentKit\.local\python.txt (one line, written by AgentKit setup; linked git worktrees fall back to main repo)
 if exist "%~dp0..\.local\python.txt" set /p UAK_PY=<"%~dp0..\.local\python.txt"
+if not defined UAK_PY if exist "%~dp0..\..\.git" if not exist "%~dp0..\..\.git\HEAD" (
+  for /f "usebackq tokens=1,* delims=:" %%a in ("%~dp0..\..\.git") do if /i "%%a"=="gitdir" for /f "tokens=* delims= " %%b in ("%%b") do set "UAK_GD=%%b"
+)
+if not defined UAK_PY if defined UAK_GD (
+  if exist "%UAK_GD%\commondir" for /f "usebackq delims=" %%c in ("%UAK_GD%\commondir") do set "UAK_CM=%%c"
+)
+if not defined UAK_PY if defined UAK_CM if exist "%UAK_GD%\%UAK_CM%\..\AgentKit\.local\python.txt" set /p UAK_PY=<"%UAK_GD%\%UAK_CM%\..\AgentKit\.local\python.txt"
+if not defined UAK_PY if defined UAK_CM if exist "%UAK_CM%\..\AgentKit\.local\python.txt" set /p UAK_PY=<"%UAK_CM%\..\AgentKit\.local\python.txt"
+if not defined UAK_PY if defined UAK_GD if exist "%UAK_GD%\..\..\..\AgentKit\.local\python.txt" set /p UAK_PY=<"%UAK_GD%\..\..\..\AgentKit\.local\python.txt"
 if defined UAK_PY if not exist "%UAK_PY%" set "UAK_PY="
 rem 2. UAK_PYTHON
 if not defined UAK_PY if defined UAK_PYTHON set "UAK_PY=%UAK_PYTHON%"

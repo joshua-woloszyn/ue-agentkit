@@ -1092,7 +1092,11 @@ def claude_roles_without_allowlist(p):
         if not text.startswith("---"):
             continue
         head = text.split("\n---", 1)[0]
-        if re.search(r"^disallowedTools:.*\bWrite\b", head, re.M) and not re.search(r"^tools:\s*\S", head, re.M):
+        dis_block = re.search(r"^disallowedTools:[ \t]*(.*?)(?=\n[A-Za-z_][\w-]*:|\Z)", head, re.M | re.S)
+        tools_block = re.search(r"^tools:[ \t]*(.*?)(?=\n[A-Za-z_][\w-]*:|\Z)", head, re.M | re.S)
+        has_write_deny = bool(dis_block and re.search(r"\bWrite\b", dis_block.group(1)))
+        has_tools = bool(tools_block and re.search(r"\S", tools_block.group(1)))
+        if has_write_deny and not has_tools:
             out.append(os.path.basename(path)[:-3])
     return out
 
