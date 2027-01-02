@@ -2474,20 +2474,21 @@ def attach_plan_options(project, options, agent="", session="", dedupe=False):
     if not norm:
         return 0.0
     path = os.path.join(project.local_dir, PLANNED_REPORT_FILE_NAME)
-    if dedupe:
-        try:
-            doc = read_json(path)
-            if isinstance(doc, dict) and doc.get("session") == session and doc.get("options") == norm:
-                return float(doc.get("ts") or 0.0)
-        except (OSError, IOError, ValueError, TypeError, AttributeError):
-            pass
-    ts = round(time.time(), 2)
-    di = _default_option_index(norm)
-    task_started = load_session(project).get("task_started") or ""
-    write_json_atomic(path, {
-        "ts": ts, "format": "report", "body": norm[di]["body"], "agent": agent, "session": session,
-        "task_started": task_started, "planned": True, "options": norm,
-    })
+    with _LocalLock(os.path.join(project.local_dir, "report.lock"), timeout=5.0, best_effort=True):
+        if dedupe:
+            try:
+                doc = read_json(path)
+                if isinstance(doc, dict) and doc.get("session") == session and doc.get("options") == norm:
+                    return float(doc.get("ts") or 0.0)
+            except (OSError, IOError, ValueError, TypeError, AttributeError):
+                pass
+        ts = round(time.time(), 2)
+        di = _default_option_index(norm)
+        task_started = load_session(project).get("task_started") or ""
+        write_json_atomic(path, {
+            "ts": ts, "format": "report", "body": norm[di]["body"], "agent": agent, "session": session,
+            "task_started": task_started, "planned": True, "options": norm,
+        })
     inline_ok = sum(len(o["body"]) for o in norm) <= REPORT_INLINE * 2
     ev_opts = []
     for o in norm:
@@ -2611,30 +2612,31 @@ def attach_report(project, body, planned=False, agent="", session="", option=Non
     opt_label = _plain(option, 24) if (planned and option) else ""
     if opt_label:
         path = os.path.join(project.local_dir, PLANNED_REPORT_FILE_NAME)
-        prev = load_json_or(path, None)
-        fin = load_json_or(os.path.join(project.local_dir, REPORT_FILE_NAME), None)
-        fin_ts = float(fin.get("ts") or 0.0) if isinstance(fin, dict) else 0.0
-        options = []
-        if isinstance(prev, dict) and prev.get("session") == session and \
-                (prev.get("task_started") or "") == task_started and float(prev.get("ts") or 0.0) >= fin_ts and \
-                isinstance(prev.get("options"), list):
-            options = [dict(o) for o in prev["options"] if isinstance(o, dict) and o.get("label")]
         first_line = body.split("\n", 1)[0]
         title = _report_title(body, opt_label)
         rec = bool(re.search(r"\brecommended\b", first_line + " " + opt_label, re.I))
         steps = report_steps(body)
         entry = {"label": opt_label, "title": title, "recommended": rec, "steps": steps, "body": body}
-        idx = next((i for i, o in enumerate(options) if str(o.get("label") or "").lower() == opt_label.lower()), None)
-        if idx is not None:
-            options[idx] = entry
-        elif len(options) < PLAN_OPTIONS_MAX:
-            options.append(entry)
-        else:
-            options[-1] = entry
-        write_json_atomic(path, {
-            "ts": ts, "format": "report", "body": body, "agent": agent, "session": session,
-            "task_started": task_started, "planned": True, "options": options,
-        })
+        with _LocalLock(os.path.join(project.local_dir, "report.lock"), timeout=5.0, best_effort=True):
+            prev = load_json_or(path, None)
+            fin = load_json_or(os.path.join(project.local_dir, REPORT_FILE_NAME), None)
+            fin_ts = float(fin.get("ts") or 0.0) if isinstance(fin, dict) else 0.0
+            options = []
+            if isinstance(prev, dict) and prev.get("session") == session and \
+                    (prev.get("task_started") or "") == task_started and float(prev.get("ts") or 0.0) >= fin_ts and \
+                    isinstance(prev.get("options"), list):
+                options = [dict(o) for o in prev["options"] if isinstance(o, dict) and o.get("label")]
+            idx = next((i for i, o in enumerate(options) if str(o.get("label") or "").lower() == opt_label.lower()), None)
+            if idx is not None:
+                options[idx] = entry
+            elif len(options) < PLAN_OPTIONS_MAX:
+                options.append(entry)
+            else:
+                options[-1] = entry
+            write_json_atomic(path, {
+                "ts": ts, "format": "report", "body": body, "agent": agent, "session": session,
+                "task_started": task_started, "planned": True, "options": options,
+            })
         line = {"kind": "report", "ts": ts, "planned": True, "agent": agent, "session": session,
                 "option": opt_label, "option_title": title, "recommended": rec}
         if steps:
@@ -2664,8 +2666,12 @@ def _read_report_input(a):
     """The report's text: the file --file names, else stdin (bytes, so a Windows console's code page does not decide
     how it is read). UTF-8, with a BOM or UTF-16 from PowerShell taken as they come."""
     if a.file:
-        with open(a.file, "rb") as f:
-            raw = f.read(REPORT_MAX * 4 + 1)
+        path = norm_user_path(a.file)
+        try:
+            with open(path, "rb") as f:
+                raw = f.read(REPORT_MAX * 4 + 1)
+        except (OSError, IOError) as exc:
+            raise UakError("cannot read report file %s: %s" % (a.file, exc), EXIT_USAGE)
     else:
         stream = getattr(sys.stdin, "buffer", None)
         if stream is None or (hasattr(sys.stdin, "isatty") and sys.stdin.isatty()):
@@ -2725,8 +2731,12 @@ def report_facts(ctx, project, as_json=False):
         return EXIT_OK
     OUT.text("Task: %s (started %s)" % (name or "no name: `uak start \"<task name>\"` names it",
                                         session.get("task_started") or "unknown"))
-    if session.get("task_cl"):
-        OUT.text("Task changelist: %s" % session["task_cl"])
+    cl = session.get("task_cl")
+    if isinstance(cl, dict) and cl.get("number"):
+        desc = (" (%s)" % cl["description"]) if cl.get("description") else ""
+        OUT.text("Task changelist: %s%s" % (cl["number"], desc))
+    elif cl:
+        OUT.text("Task changelist: %s" % cl)
     args = argparse.Namespace(since=None, session=None, clear=False, summary=True, new_task=False, task=True,
                               all=False, json=False)
     cmd_touched(ctx, args)
@@ -2821,14 +2831,17 @@ def cmd_report(ctx, a):
         return report_facts(ctx, p, as_json=bool(a.json))
     if a.show:
         doc = load_json_or(os.path.join(p.local_dir, PLANNED_REPORT_FILE_NAME if a.plan else REPORT_FILE_NAME), None)
-        if not isinstance(doc, dict) or not (isinstance(doc.get("body"), str) or isinstance(doc.get("options"), list)):
+        opts = [o for o in (doc.get("options") if isinstance(doc, dict) and isinstance(doc.get("options"), list) else [])
+                if isinstance(o, dict)]
+        has_body = isinstance(doc, dict) and isinstance(doc.get("body"), str)
+        if not isinstance(doc, dict) or (not has_body and not opts):
             if a.json:
                 OUT.result({"ok": True, "plan": bool(a.plan), "present": False, "body": None,
                             "option": opt or None, "options": []})
             else:
                 OUT.text("No %s attached yet." % ("planned report" if a.plan else "report"))
             return EXIT_OK
-        opts = [o for o in (doc.get("options") if isinstance(doc.get("options"), list) else []) if isinstance(o, dict)]
+        doc_time = doc.get("time") if doc.get("time") is not None else doc.get("ts")
         if opt:
             hit = next((o for o in opts if str(o.get("label") or "").lower() == opt.lower()), None)
             if not hit:
@@ -2842,13 +2855,13 @@ def cmd_report(ctx, a):
                 OUT.result({"ok": True, "plan": True, "present": True, "option": hit.get("label"),
                             "title": hit.get("title"), "recommended": bool(hit.get("recommended")),
                             "body": hit.get("body"), "steps": hit.get("steps") or [],
-                            "time": doc.get("time"), "session": doc.get("session")})
+                            "time": doc_time, "ts": doc.get("ts"), "session": doc.get("session")})
             else:
                 OUT.text(hit.get("body") or "")
             return EXIT_OK
         if a.json:
             OUT.result({"ok": True, "plan": bool(a.plan), "present": True, "body": doc.get("body"),
-                        "options": opts, "time": doc.get("time"), "session": doc.get("session")})
+                        "options": opts, "time": doc_time, "ts": doc.get("ts"), "session": doc.get("session")})
         elif opts:
             parts = []
             for o in opts:
@@ -2856,7 +2869,7 @@ def cmd_report(ctx, a):
                 parts.append(hdr + "\n" + str(o.get("body") or "").strip())
             OUT.text("\n\n".join(parts))
         else:
-            OUT.text(doc["body"])
+            OUT.text(doc.get("body") or "")
         return EXIT_OK
     body = _read_report_input(a)
     what = ("planned report (%s)" % opt) if opt else ("planned report" if a.plan else "report")

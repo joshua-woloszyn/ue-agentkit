@@ -296,11 +296,13 @@ def _check_last(p, a):
 
 
 def project_modules(project):
-    """Names of the C++ modules of the project and of its plugins (their *.Build.cs files)."""
+    """Names of the C++ modules of the project and of its plugins (their *.Build.cs files, including nested plugins)."""
     out = []
-    for build_cs in (glob_in(os.path.join(project.dir, "Source"), "*", "*.Build.cs") +
-                     glob_in(os.path.join(project.dir, "Plugins"), "*", "Source", "*", "*.Build.cs")):
+    for build_cs in glob_in(os.path.join(project.dir, "Source"), "*", "*.Build.cs"):
         name = os.path.basename(build_cs)[:-len(".Build.cs")]
+        if name and name not in out:
+            out.append(name)
+    for _plugin, name, _build_cs in _iter_plugin_build_cs(project):
         if name and name not in out:
             out.append(name)
     return out
@@ -3909,7 +3911,8 @@ def _show_crash(p, a):
     found = new_crashes(p)
     shown = shown_crashes(found)
     dirs = crash_dirs(p)
-    mark_crashes_seen(p, found)
+    if found and not OUT.dry_run and not getattr(a, "no_mark", False):
+        mark_crashes_seen(p, found)
     if not shown and not dirs:
         if a.json:
             OUT.result({"crash": None, "count": 0, "new": []})

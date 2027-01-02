@@ -182,15 +182,29 @@ def _snapshot_problem(project, snap):
     return ""
 
 
-def _new_stamp(root):
-    """A snapshot folder's name: the time to the second, with -2, -3 ... when that folder exists already (6.9: a
-    second snapshot in the same second used to land in the first one's folder and replace its copy)."""
+def _new_stamp(root, make=True, suffix=""):
+    """A snapshot folder's name: the time to the second, with -2, -3 ... when that folder exists already (6.9 / 10.55).
+    When make=True, creates the folder atomically via os.mkdir so concurrent backups in the same second never collide."""
     base = timestamp()
-    stamp, n = base, 2
-    while os.path.exists(os.path.join(root, stamp)):
-        stamp = "%s-%d" % (base, n)
+    n = 1
+    while True:
+        if suffix:
+            stamp = ("%s%s" % (base, suffix)) if n == 1 else ("%s%s-%d" % (base, suffix, n))
+        else:
+            stamp = base if n == 1 else ("%s-%d" % (base, n))
+        full = os.path.join(root, stamp)
+        if not make:
+            if not os.path.exists(full):
+                return stamp
+        else:
+            try:
+                _backup_io_retry(lambda r=root: ensure_dir(r))
+                os.mkdir(full)
+                return stamp
+            except OSError as exc:
+                if exc.errno != errno.EEXIST or n > 999:
+                    raise UakError("cannot create snapshot folder %s: %s" % (full, exc), EXIT_ENV)
         n += 1
-    return stamp
 
 
 def _new_run_dir(root, make=True):
@@ -412,16 +426,18 @@ def _backup_snapshot_files(p, files, note="", keep=None):
     keep_n = keep if keep is not None else _backups_keep()
     if not resolved_files:
         return None, [], keep_n
-    stamp = _new_stamp(root)
+    stamp = _new_stamp(root, make=not OUT.dry_run)
+    created_stamp = not OUT.dry_run
     wt_prefix = _backup_worktree_prefix(p)
     proj_root_real = os.path.realpath(p.dir)
     in_wt = _backup_is_worktree(p)
     done = []
+    lock_path = os.path.join(root, "backup.lock")
     for _f, rel, full in resolved_files:
         try:
             size = _backup_io_retry(lambda f_src=full: os.path.getsize(f_src))
         except (OSError, IOError) as exc:
-            if not done:
+            if created_stamp and not done:
                 shutil.rmtree(os.path.join(root, stamp), ignore_errors=True)
             raise UakError("cannot snapshot %s: %s" % (rel, exc), EXIT_ENV,
                            hint="Close any program holding the file open (such as Unreal Editor) or check folder "
@@ -457,8 +473,9 @@ def _backup_snapshot_files(p, files, note="", keep=None):
                     rec["note"] = note
                 line = json.dumps(rec, sort_keys=True) + "\n"
                 def _append_idx(ln=line):
-                    with open(_backup_index(p), "a", encoding="utf-8") as idx:
-                        idx.write(ln)
+                    with _LocalLock(lock_path, timeout=10.0, best_effort=True):
+                        with open(_backup_index(p), "a", encoding="utf-8") as idx:
+                            idx.write(ln)
                 _backup_io_retry(_append_idx)
             except (OSError, IOError) as exc:
                 if copied:
@@ -466,14 +483,15 @@ def _backup_snapshot_files(p, files, note="", keep=None):
                         os.remove(dest)
                     except OSError:
                         pass
-                if not done:
+                if created_stamp and not done:
                     shutil.rmtree(os.path.join(root, stamp), ignore_errors=True)
                 raise UakError("cannot snapshot %s: %s" % (rel, exc), EXIT_ENV,
                                hint="Close any program holding the file open (such as Unreal Editor) or check folder "
                                     "permissions, then retry.")
         done.append({"file": rel, "snapshot": dest, "size": size})
     if not OUT.dry_run:
-        _prune_backups(p, keep_n, keep_stamp=stamp)
+        with _LocalLock(lock_path, timeout=10.0, best_effort=True):
+            _prune_backups(p, keep_n, keep_stamp=stamp)
     return stamp, done, keep_n
 
 
@@ -633,11 +651,8 @@ def _backup_restore_task(ctx, a, p):
     safety = None
     if plan and not OUT.dry_run:
         root = backups_root(p)
-        safety = timestamp() + "-before-undo"
-        n = 2
-        while os.path.exists(os.path.join(root, safety)):        # a second undo in the same second keeps the first
-            safety = "%s-before-undo-%d" % (timestamp(), n)
-            n += 1
+        safety = _new_stamp(root, make=True, suffix="-before-undo")
+        lock_path = os.path.join(root, "backup.lock")
         wt_prefix = _backup_worktree_prefix(p)
         proj_root_real = os.path.realpath(p.dir)
         in_wt = _backup_is_worktree(p)
@@ -668,8 +683,9 @@ def _backup_restore_task(ctx, a, p):
                     rec["mode"] = fmode
                 line = json.dumps(rec, sort_keys=True) + "\n"
                 def _append_safety(ln=line):
-                    with open(_backup_index(p), "a", encoding="utf-8") as idx:
-                        idx.write(ln)
+                    with _LocalLock(lock_path, timeout=10.0, best_effort=True):
+                        with open(_backup_index(p), "a", encoding="utf-8") as idx:
+                            idx.write(ln)
                 _backup_io_retry(_append_safety)
                 safety_written += 1
         except (OSError, IOError) as exc:

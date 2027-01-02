@@ -5,7 +5,7 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 3
 script="$here/uak.py"
 
 works() {
-  [ -n "$1" ] && "$1" -c 'import sys' >/dev/null 2>&1
+  [ -n "$1" ] && "$1" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1
 }
 
 py=""
@@ -52,14 +52,24 @@ if [ ! -f "$pytxt" ]; then
 fi
 if [ -f "$pytxt" ]; then
   IFS= read -r py < "$pytxt" || true
-  py=$(printf '%s' "$py" | tr -d '\r')
-  works "$py" || py=""
+  py=$(printf '%s' "$py" | tr -d '\r"')
+  # Avoid spawning Python twice on every call when python.txt points to an executable file on disk.
+  if [ -n "$py" ] && [ -f "$py" ] && [ -x "$py" ]; then
+    :
+  else
+    works "$py" || py=""
+  fi
 fi
 # 2. $UAK_PYTHON
 if [ -z "$py" ] && [ -n "${UAK_PYTHON:-}" ]; then
-  py=$UAK_PYTHON
+  py=$(printf '%s' "$UAK_PYTHON" | tr -d '\r"')
+  if [ -n "$py" ] && [ -f "$py" ] && [ -x "$py" ]; then
+    :
+  else
+    works "$py" || py=""
+  fi
 fi
-# 3. python3, 4. python (skips interpreters that do not run, e.g. the Windows Store stub)
+# 3. python3, 4. python (skips interpreters older than 3.8 or that do not run, e.g. the Windows Store stub)
 for cand in python3 python; do
   [ -n "$py" ] && break
   if command -v "$cand" >/dev/null 2>&1 && works "$cand"; then
@@ -76,7 +86,7 @@ if [ -z "$py" ]; then
   done
 fi
 if [ -z "$py" ]; then
-  echo "uak: no working Python found. Re-run AgentKit setup, or set UAK_PYTHON (3.7 or newer)." >&2
+  echo "uak: no working Python found. Re-run AgentKit setup, or set UAK_PYTHON (3.8 or newer)." >&2
   exit 127
 fi
 

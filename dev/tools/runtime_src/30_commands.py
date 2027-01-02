@@ -294,13 +294,34 @@ def cmd_build(ctx, a):
     return EXIT_OK
 
 
+_PLUGIN_WALK_SKIP = frozenset(("binaries", "intermediate", "saved", "content", "deriveddatacache", ".git", "node_modules"))
+
+
+def _iter_plugin_build_cs(project):
+    """Yield (plugin_name, module_name, build_cs_path) for every *.Build.cs under Plugins/**/Source/<Module>/."""
+    proot = os.path.join(project.dir, "Plugins")
+    if not os.path.isdir(proot):
+        return
+    for cur, dirs, files in os.walk(proot):
+        dirs[:] = sorted(d for d in dirs if d.lower() not in _PLUGIN_WALK_SKIP)
+        parent = os.path.dirname(cur)
+        if os.path.basename(parent).lower() != "source":
+            continue
+        plugin_dir = os.path.dirname(parent)
+        if os.path.normcase(os.path.abspath(plugin_dir)) == os.path.normcase(os.path.abspath(proot)):
+            continue
+        plugin_name = os.path.basename(plugin_dir)
+        for fn in sorted(files):
+            if fn.endswith(".Build.cs"):
+                yield plugin_name, fn[:-len(".Build.cs")], os.path.join(cur, fn)
+
+
 def code_plugins(project):
-    """Names of project plugins that have C++ modules (Plugins/<Name>/Source/<Module>/*.Build.cs)."""
+    """Names of project plugins that have C++ modules (including nested Plugins/<Cat>/<Plugin>/Source/<Mod>/*.Build.cs)."""
     out = []
-    for build_cs in glob_in(os.path.join(project.dir, "Plugins"), "*", "Source", "*", "*.Build.cs"):
-        name = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(build_cs))))
-        if name not in out:
-            out.append(name)
+    for plugin_name, _mod, _path in _iter_plugin_build_cs(project):
+        if plugin_name and plugin_name not in out:
+            out.append(plugin_name)
     return out
 
 

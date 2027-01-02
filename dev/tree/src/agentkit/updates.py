@@ -136,7 +136,8 @@ def download(release, folder, opener=None, progress=None):
                     progress(got, size)
         if h.hexdigest() != sha or (size and got != size):
             raise ValueError("the downloaded file is not the one the release names (its checksum differs)")
-        os.replace(tmp, path)
+        from . import projects
+        projects.replace_file(tmp, path, tries=8, wait=0.15)
     finally:
         try:
             if os.path.exists(tmp):

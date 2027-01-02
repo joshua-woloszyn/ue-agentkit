@@ -24404,6 +24404,141 @@ class MYGAME_API UE_DEPRECATED(5.3, "Use NewHero") AOldHero : public ACharacter
           by_name)
 
 
+def t_1055_wave6_runtime_and_launchers():
+    """Wave 6 regressions: kill_tree process-group safety (M38d), atomic backup stamps & locks (M38e), updates.py
+    retry replace_file (M38f), false Build FAILED & nested Plugins/**/Source (M39a/b), all 5 uak report bugs (M39c),
+    --dry-run/--no-mark logs --crash (M39d), Bridge .agentkit-new in tidy (M39f), p4 wildcard escaping (M39j/M42),
+    launchers uak/uak.cmd/uak_start.py (M39g), and two-pass scope-aware AST gate (O6)."""
+    print("\n== 10.55 wave 6: runtime CLI, launchers, backup, updater & AST gate")
+    import ast
+    import inspect
+
+    uak = load("uak_w6", os.path.join(SRC, "content", "runtime", "uak.py"))
+    proj, env = new_project("p_w6")
+    rc0, _ = setup(proj, env, ["--yes", "--agents", "claude"], engine=E57)
+    check("W6-0 setup succeeds", rc0 == 0, rc0)
+    p_obj = uak.Project(proj)
+
+    # W6-1 (M38d): run_foreground keeps child in same process group, kill_tree never calls killpg on os.getpgrp()
+    rf_src = inspect.getsource(uak.run_foreground)
+    kt_src = inspect.getsource(uak.kill_tree)
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        uak.kill_tree(child)
+        rc_killed = child.wait(timeout=5)
+    finally:
+        if child.poll() is None:
+            child.kill()
+    check("W6-1 (M38d) kill_tree safely terminates same-pgrp child without killing own group; run_foreground uses no setpgrp/start_new_session",
+          "start_new_session" not in rf_src and "setpgrp" not in rf_src and
+          "pgid != my_pgid" in kt_src and rc_killed is not None and rc_killed != 0,
+          rc_killed)
+
+    # W6-2 (M38e/M38f): atomic _new_stamp creates distinct dirs in same second; dry-run creates none; updates uses replace_file
+    broot = os.path.join(WORK, "w6_stamps")
+    s1 = uak._new_stamp(broot, make=True)
+    s2 = uak._new_stamp(broot, make=True)
+    s_dry = uak._new_stamp(broot, make=False)
+    upd_src = read(os.path.join(SRC, "src", "agentkit", "updates.py"))
+    check("W6-2 (M38e/f) _new_stamp creates distinct atomic folders (dry-run creates none); updates.py uses projects.replace_file",
+          s1 != s2 and os.path.isdir(os.path.join(broot, s1)) and os.path.isdir(os.path.join(broot, s2)) and
+          not os.path.exists(os.path.join(broot, s_dry)) and "projects.replace_file(" in upd_src,
+          (s1, s2, s_dry))
+
+    def _run(cmd, cwd=proj, env_map=None):
+        p = subprocess.run(cmd, cwd=cwd, env=env_map or env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+
+    # W6-3 (M39a/b): nested Plugins/<Cat>/<Plugin>/Source/<Mod>/*.Build.cs & refused build does not record Build FAILED
+    nested_mod = os.path.join(proj, "Plugins", "GameFeatures", "MyFeat", "Source", "MyFeatRuntime", "MyFeatRuntime.Build.cs")
+    os.makedirs(os.path.dirname(nested_mod), exist_ok=True)
+    write(nested_mod, "// nested module\n")
+    res_json_path = os.path.join(p_obj.local_dir, "results.json")
+    if os.path.exists(res_json_path):
+        os.remove(res_json_path)
+    rc_refuse, _out_ref, _err_ref = _run(
+        [sys.executable, os.path.join(proj, "AgentKit", "tools", "uak.py"), "build"],
+        cwd=proj, env_map=dict(env, UAK_EDITOR_STATE="running"))
+    res_after_refuse = json.loads(read(res_json_path)) if os.path.isfile(res_json_path) else {}
+    check("W6-3 (M39a/b) nested Plugins/<Cat>/<Plugin>/Source detected and open-editor build refusal does not log Build FAILED",
+          "MyFeat" in uak.code_plugins(p_obj) and "MyFeatRuntime" in uak.project_modules(p_obj) and
+          rc_refuse == uak.EXIT_USAGE and "build" not in res_after_refuse,
+          (uak.code_plugins(p_obj), uak.project_modules(p_obj), rc_refuse, res_after_refuse))
+
+    # W6-4 (M39c): all 5 uak report bugs (ts->time, --option lock, --file norm/OSError, task_cl dict formatting, empty options KeyError)
+    uak.attach_report(p_obj, "Task: Check report\n\nSummary:\n- ok\n", planned=True, session="s1", option="Option A")
+    uak.attach_report(p_obj, "Task: Check report B\n\nSummary:\n- ok b\n", planned=True, session="s1", option="Option B")
+    rc_show, out_show, _ = _run([sys.executable, os.path.join(proj, "AgentKit", "tools", "uak.py"),
+                                 "report", "--plan", "--show", "--json"], cwd=proj, env_map=env)
+    show_doc = json.loads(out_show) if rc_show == 0 and out_show.strip() else {}
+    rc_missing, _o_m, err_m = _run([sys.executable, os.path.join(proj, "AgentKit", "tools", "uak.py"),
+                                    "report", "--file", os.path.join(proj, "no_such_report.txt")], cwd=proj, env_map=env)
+    # Perforce dict task_cl formatting in report --facts
+    sess_path = os.path.join(p_obj.local_dir, "session.json")
+    sdoc = json.loads(read(sess_path)) if os.path.isfile(sess_path) else {}
+    sdoc["task_cl"] = {"number": "42424", "description": "Fix door", "created": "2027-01-01T00:00:00Z"}
+    write(sess_path, json.dumps(sdoc))
+    rc_facts, out_facts, _ = _run([sys.executable, os.path.join(proj, "AgentKit", "tools", "uak.py"),
+                                   "report", "--facts"], cwd=proj, env_map=env)
+    # Empty options list without body must not KeyError
+    write(os.path.join(p_obj.local_dir, uak.PLANNED_REPORT_FILE_NAME), json.dumps({"ts": 1.0, "options": []}))
+    rc_empty, out_empty, _ = _run([sys.executable, os.path.join(proj, "AgentKit", "tools", "uak.py"),
+                                   "report", "--plan", "--show"], cwd=proj, env_map=env)
+    attach_src = inspect.getsource(uak.attach_report)
+    check("W6-4 (M39c) all 5 uak report bugs fixed (ts->time, report.lock, --file UakError, task_cl formatting, empty options)",
+          rc_show == 0 and isinstance(show_doc.get("time"), (int, float)) and len(show_doc.get("options") or []) == 2 and
+          rc_missing == uak.EXIT_USAGE and "Traceback" not in err_m and
+          rc_facts == 0 and "Task changelist: 42424 (Fix door)" in out_facts and "{'number'" not in out_facts and
+          rc_empty == 0 and "No planned report" in out_empty and "report.lock" in attach_src,
+          (show_doc.get("time"), rc_missing, out_facts[:200], rc_empty, out_empty))
+
+    # W6-5 (M39d/f/j/M42): --dry-run/--no-mark logs --crash side-effect-free; Bridge .agentkit-new in tidy; p4 wildcard escape
+    cdir = os.path.join(proj, "Saved", "Crashes", "UECC-W6_0001")
+    os.makedirs(cdir, exist_ok=True)
+    write(os.path.join(cdir, "CrashContext.runtime-xml"),
+          "<FGenericCrashContext><RuntimeProperties><ErrorMessage>W6 crash</ErrorMessage></RuntimeProperties></FGenericCrashContext>")
+    if os.path.exists(sess_path):
+        os.remove(sess_path)
+    rc_cdry, _, _ = _run([sys.executable, os.path.join(proj, "AgentKit", "tools", "uak.py"), "--dry-run", "logs", "--crash"], cwd=proj, env_map=env)
+    sess_after_dry = os.path.exists(sess_path)
+    rc_cnm, _, _ = _run([sys.executable, os.path.join(proj, "AgentKit", "tools", "uak.py"), "logs", "--crash", "--no-mark"], cwd=proj, env_map=env)
+    sess_after_nm = os.path.exists(sess_path)
+    bnew = os.path.join(proj, "Plugins", "AgentKitBridge", "Content", "Python", "agentkit_bridge", "tools.py.agentkit-new")
+    os.makedirs(os.path.dirname(bnew), exist_ok=True)
+    write(bnew, "# newer bridge file\n")
+    survey = uak.tidy_survey(p_obj)
+    new_group = next((g for g in survey["groups"] if g["key"] == "agentkit_new"), {})
+    new_paths = [it.get("path") for it in (new_group.get("items") or [])]
+    esc = uak._p4_escape_path("C:/Proj/100%@test#1*a.uasset")
+    check("W6-5 (M39d/f/j/M42) dry-run/no-mark logs --crash writes nothing, tidy finds Bridge .agentkit-new, p4 wildcards escaped",
+          rc_cdry == 0 and not sess_after_dry and rc_cnm == 0 and not sess_after_nm and
+          any("tools.py.agentkit-new" in x for x in new_paths) and
+          esc == "C:/Proj/100%25%40test%231%2Aa.uasset",
+          (sess_after_dry, sess_after_nm, new_paths, esc))
+
+    # W6-6 (M39g/O6): launchers uak/uak.cmd/uak_start.py & two-pass AST undefined-name gate
+    uak_sh = read(os.path.join(proj, "AgentKit", "tools", "uak"))
+    uak_cmd = read(os.path.join(proj, "AgentKit", "tools", "uak.cmd"))
+    # UAK_NO_CODE_CACHE=0 keeps cache enabled (writes uak-code-*.bin)
+    for fn in list(os.listdir(p_obj.local_dir)):
+        if fn.startswith("uak-code-"):
+            os.remove(os.path.join(p_obj.local_dir, fn))
+    rc_c0, _, _ = _run([sys.executable, os.path.join(proj, "AgentKit", "tools", "uak.py"), "--version"],
+                       cwd=proj, env_map=dict(env, UAK_NO_CODE_CACHE="0"))
+    cached_after_0 = [fn for fn in os.listdir(p_obj.local_dir) if fn.startswith("uak-code-") and fn.endswith(".bin")]
+    build_uak = load("build_uak_w6", os.path.join(os.path.dirname(os.path.abspath(__file__)), "build_uak.py"))
+    bad_tree = ast.parse("def f():\n    return EXIT_FAILED\n")
+    good_tree = ast.parse("def f():\n    return later()\ndef later():\n    return __uak_entry__\n")
+    bad_hits = build_uak.undefined_names(bad_tree)
+    good_hits = build_uak.undefined_names(good_tree, extra_globals=("__uak_entry__",))
+    check("W6-6 (M39g/O6) launchers enforce 3.8+/quotes/Store stub/UAK_NO_CODE_CACHE=0 & two-pass AST catches undefined names",
+          "(3, 8)" in uak_sh and '[ -f "$py" ] && [ -x "$py" ]' in uak_sh and
+          '%UAK_PY:"=%' in uak_cmd and '"%%~zz"=="0"' in uak_cmd and "(3,8)" in uak_cmd and
+          rc_c0 == 0 and bool(cached_after_0) and
+          bad_hits == [(2, "EXIT_FAILED")] and good_hits == [],
+          (cached_after_0, bad_hits, good_hits))
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -24449,7 +24584,8 @@ def main():
                t_wave2_runtime_and_backup, t_wave3_setup_json_hooks, t_wave4_rules_and_overlay,
                t_wave5_readonly_editor_mcp, t_plan_options, t_editor_close_restart, t_uak_save,
                t_cleanup_sessions_director_spawn, t_1055_wave1_safety, t_1055_wave2_claude_and_hooks,
-               t_1055_wave3_setup_and_formats, t_1055_wave4_skills_and_reports, t_1055_wave5_editor_and_impact):
+               t_1055_wave3_setup_and_formats, t_1055_wave4_skills_and_reports, t_1055_wave5_editor_and_impact,
+               t_1055_wave6_runtime_and_launchers):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

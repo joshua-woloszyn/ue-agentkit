@@ -191,6 +191,8 @@ def ensure_crash_baseline(project, session=None):
     without hooks. Returns the session dict."""
     if session is not None and "crash_baseline" in session:
         return session
+    if OUT.dry_run:
+        return load_session(project) if session is None else session
     def _mut(s):
         if "crash_baseline" in s:
             return False
@@ -243,6 +245,8 @@ def shown_crashes(found):
 def mark_crashes_seen(project, found, session=None):
     """Remember what was announced: the baseline moves to the newest crash folder seen, the folder names stay in a
     short list, and the log's fatal line is remembered by its key. Each crash is announced once."""
+    if OUT.dry_run:
+        return
     def _mut(s):
         if "crash_baseline" in s and not found:
             return False

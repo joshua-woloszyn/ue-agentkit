@@ -599,8 +599,28 @@ def tidy_survey(project):
           % TIDY_SCRATCH_OLD_DAYS, "housekeeper",
           [{"path": _sc_rel(f[0]), "bytes": f[1],
             "days": int((now - f[2]) // 86400)} for f in sorted(scratch, key=lambda f: f[2])[:40]])
-    # 4. setup's copies next to files the owner changed
+    # 4. setup's copies next to files the owner changed (also inside AgentKitBridge/AgentKitGraph Content/Python)
     new = [f for f in _tidy_files(workspace) if f[0].endswith(".agentkit-new")]
+    seen_new = set(os.path.normcase(os.path.realpath(f[0])) for f in new)
+    for plug in ("AgentKitBridge", "AgentKitGraph"):
+        pdir = os.path.join(project.dir, "Plugins", plug)
+        if not os.path.isdir(pdir):
+            continue
+        for cur, dirs, files in os.walk(pdir):
+            dirs[:] = [x for x in dirs if x.lower() not in ("binaries", "intermediate", "saved", "deriveddatacache", ".git")]
+            for name in files:
+                if not name.endswith(".agentkit-new"):
+                    continue
+                full = os.path.join(cur, name)
+                real = os.path.normcase(os.path.realpath(full))
+                if real in seen_new:
+                    continue
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                seen_new.add(real)
+                new.append((full, st.st_size, st.st_mtime))
     group("agentkit_new", "Setup's newer copies (*.agentkit-new, next to files you changed)", new,
           ["%d waiting" % len(new)] if new else [],
           "For each: keep your file (the Housekeeper deletes the .agentkit-new copy) or take setup's (you merge or "
@@ -1254,6 +1274,8 @@ def build_parser(json_errors=False):
                         "other LogScript script errors, Blueprint Runtime Error, LogBlueprint compile warnings); "
                         "repeats folded, errors first, --tail lines of whole messages")
     p.add_argument("--crash", action="store_true")
+    p.add_argument("--no-mark", action="store_true",
+                   help="with --crash, inspect new crashes without marking them seen")
     p.add_argument("--name", default=None)
 
     p = add("jobs", cmd_jobs, "list background jobs, or show one (uak jobs ID)")
@@ -1412,7 +1434,7 @@ def main(argv=None):
     ctx = Context(args)
     try:
         rc = int(args.func(ctx, args) or 0)
-        if args.command == "build" and not getattr(args, "background", False):
+        if args.command == "build" and not getattr(args, "background", False) and rc in (EXIT_OK, EXIT_FAIL):
             try:
                 note_result(ctx.project(), "build", ok=rc == EXIT_OK)
             except UakError:

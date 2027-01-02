@@ -1,6 +1,6 @@
 ---
 name: report
-description: "Use when attaching a finished or planned report via uak report (overlay, or chat when headless)."
+description: "Use when writing a finished or planned report with the exact template for uak report (overlay or chat)."
 ---
 # The report: exact template
 

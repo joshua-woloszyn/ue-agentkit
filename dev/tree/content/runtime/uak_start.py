@@ -158,14 +158,15 @@ def _start():
         sys.stderr.write("uak: %s is missing or cannot be read (%s). Re-run AgentKit setup.\n" % (program, exc))
         sys.exit(3)
     code = None
-    if not os.environ.get("UAK_NO_CODE_CACHE"):
+    no_cache = os.environ.get("UAK_NO_CODE_CACHE", "").strip().lower() not in ("", "0", "false", "no")
+    if not no_cache:
         try:
             code = _load(program, source)
         except Exception:  # noqa: BLE001 - a kept file that cannot be used is no reason to fail
             code = None
     if code is None:
         code = compile(source, program, "exec")         # an error in the program shows as it always did
-        if not os.environ.get("UAK_NO_CODE_CACHE"):
+        if not no_cache:
             try:
                 _keep(program, source, code)
             except Exception:  # noqa: BLE001

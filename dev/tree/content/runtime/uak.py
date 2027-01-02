@@ -516,6 +516,30 @@ def _popen(cmd, **kw):
     return subprocess.Popen(cmd, **_quiet(kw))
 
 
+def _posix_descendants(root_pid):
+    """Best-effort descendant PIDs of `root_pid` via `ps` (POSIX only; never includes our own PID or parent)."""
+    rc, out = capture(["ps", "-ax", "-o", "pid=,ppid="], timeout=5)
+    if rc != 0 or not out:
+        return []
+    children = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    seen = set()
+    order = []
+    stack = list(children.get(int(root_pid), ()))
+    protected = {os.getpid(), os.getppid(), int(root_pid)}
+    while stack:
+        pid = stack.pop()
+        if pid in seen or pid in protected:
+            continue
+        seen.add(pid)
+        order.append(pid)
+        stack.extend(children.get(pid, ()))
+    return order
+
+
 def kill_tree(proc):
     if proc.poll() is not None:
         return
@@ -524,13 +548,39 @@ def kill_tree(proc):
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_quiet({}))
     else:
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            for _ in range(50):
-                if proc.poll() is not None:
-                    return
-                time.sleep(0.1)
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            pgid = os.getpgid(proc.pid)
+            my_pgid = os.getpgrp()
+            if pgid > 0 and pgid != my_pgid:
+                os.killpg(pgid, signal.SIGTERM)
+                for _ in range(50):
+                    if proc.poll() is not None:
+                        return
+                    time.sleep(0.1)
+                os.killpg(pgid, signal.SIGKILL)
+                return
         except (OSError, AttributeError):
+            pass
+        # Child shares our process group (e.g. run_foreground): NEVER killpg our own group.
+        desc = _posix_descendants(proc.pid)
+        for pid in desc:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        for _ in range(50):
+            if proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        for pid in desc + _posix_descendants(proc.pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        if proc.poll() is None:
             try:
                 proc.kill()
             except OSError:
@@ -3506,13 +3556,34 @@ def cmd_build(ctx, a):
     return EXIT_OK
 
 
+_PLUGIN_WALK_SKIP = frozenset(("binaries", "intermediate", "saved", "content", "deriveddatacache", ".git", "node_modules"))
+
+
+def _iter_plugin_build_cs(project):
+    """Yield (plugin_name, module_name, build_cs_path) for every *.Build.cs under Plugins/**/Source/<Module>/."""
+    proot = os.path.join(project.dir, "Plugins")
+    if not os.path.isdir(proot):
+        return
+    for cur, dirs, files in os.walk(proot):
+        dirs[:] = sorted(d for d in dirs if d.lower() not in _PLUGIN_WALK_SKIP)
+        parent = os.path.dirname(cur)
+        if os.path.basename(parent).lower() != "source":
+            continue
+        plugin_dir = os.path.dirname(parent)
+        if os.path.normcase(os.path.abspath(plugin_dir)) == os.path.normcase(os.path.abspath(proot)):
+            continue
+        plugin_name = os.path.basename(plugin_dir)
+        for fn in sorted(files):
+            if fn.endswith(".Build.cs"):
+                yield plugin_name, fn[:-len(".Build.cs")], os.path.join(cur, fn)
+
+
 def code_plugins(project):
-    """Names of project plugins that have C++ modules (Plugins/<Name>/Source/<Module>/*.Build.cs)."""
+    """Names of project plugins that have C++ modules (including nested Plugins/<Cat>/<Plugin>/Source/<Mod>/*.Build.cs)."""
     out = []
-    for build_cs in glob_in(os.path.join(project.dir, "Plugins"), "*", "Source", "*", "*.Build.cs"):
-        name = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(build_cs))))
-        if name not in out:
-            out.append(name)
+    for plugin_name, _mod, _path in _iter_plugin_build_cs(project):
+        if plugin_name and plugin_name not in out:
+            out.append(plugin_name)
     return out
 
 
@@ -4661,11 +4732,13 @@ def _check_last(p, a):
 
 
 def project_modules(project):
-    """Names of the C++ modules of the project and of its plugins (their *.Build.cs files)."""
+    """Names of the C++ modules of the project and of its plugins (their *.Build.cs files, including nested plugins)."""
     out = []
-    for build_cs in (glob_in(os.path.join(project.dir, "Source"), "*", "*.Build.cs") +
-                     glob_in(os.path.join(project.dir, "Plugins"), "*", "Source", "*", "*.Build.cs")):
+    for build_cs in glob_in(os.path.join(project.dir, "Source"), "*", "*.Build.cs"):
         name = os.path.basename(build_cs)[:-len(".Build.cs")]
+        if name and name not in out:
+            out.append(name)
+    for _plugin, name, _build_cs in _iter_plugin_build_cs(project):
         if name and name not in out:
             out.append(name)
     return out
@@ -8274,7 +8347,8 @@ def _show_crash(p, a):
     found = new_crashes(p)
     shown = shown_crashes(found)
     dirs = crash_dirs(p)
-    mark_crashes_seen(p, found)
+    if found and not OUT.dry_run and not getattr(a, "no_mark", False):
+        mark_crashes_seen(p, found)
     if not shown and not dirs:
         if a.json:
             OUT.result({"crash": None, "count": 0, "new": []})
@@ -10575,15 +10649,29 @@ def _snapshot_problem(project, snap):
     return ""
 
 
-def _new_stamp(root):
-    """A snapshot folder's name: the time to the second, with -2, -3 ... when that folder exists already (6.9: a
-    second snapshot in the same second used to land in the first one's folder and replace its copy)."""
+def _new_stamp(root, make=True, suffix=""):
+    """A snapshot folder's name: the time to the second, with -2, -3 ... when that folder exists already (6.9 / 10.55).
+    When make=True, creates the folder atomically via os.mkdir so concurrent backups in the same second never collide."""
     base = timestamp()
-    stamp, n = base, 2
-    while os.path.exists(os.path.join(root, stamp)):
-        stamp = "%s-%d" % (base, n)
+    n = 1
+    while True:
+        if suffix:
+            stamp = ("%s%s" % (base, suffix)) if n == 1 else ("%s%s-%d" % (base, suffix, n))
+        else:
+            stamp = base if n == 1 else ("%s-%d" % (base, n))
+        full = os.path.join(root, stamp)
+        if not make:
+            if not os.path.exists(full):
+                return stamp
+        else:
+            try:
+                _backup_io_retry(lambda r=root: ensure_dir(r))
+                os.mkdir(full)
+                return stamp
+            except OSError as exc:
+                if exc.errno != errno.EEXIST or n > 999:
+                    raise UakError("cannot create snapshot folder %s: %s" % (full, exc), EXIT_ENV)
         n += 1
-    return stamp
 
 
 def _new_run_dir(root, make=True):
@@ -10805,16 +10893,18 @@ def _backup_snapshot_files(p, files, note="", keep=None):
     keep_n = keep if keep is not None else _backups_keep()
     if not resolved_files:
         return None, [], keep_n
-    stamp = _new_stamp(root)
+    stamp = _new_stamp(root, make=not OUT.dry_run)
+    created_stamp = not OUT.dry_run
     wt_prefix = _backup_worktree_prefix(p)
     proj_root_real = os.path.realpath(p.dir)
     in_wt = _backup_is_worktree(p)
     done = []
+    lock_path = os.path.join(root, "backup.lock")
     for _f, rel, full in resolved_files:
         try:
             size = _backup_io_retry(lambda f_src=full: os.path.getsize(f_src))
         except (OSError, IOError) as exc:
-            if not done:
+            if created_stamp and not done:
                 shutil.rmtree(os.path.join(root, stamp), ignore_errors=True)
             raise UakError("cannot snapshot %s: %s" % (rel, exc), EXIT_ENV,
                            hint="Close any program holding the file open (such as Unreal Editor) or check folder "
@@ -10850,8 +10940,9 @@ def _backup_snapshot_files(p, files, note="", keep=None):
                     rec["note"] = note
                 line = json.dumps(rec, sort_keys=True) + "\n"
                 def _append_idx(ln=line):
-                    with open(_backup_index(p), "a", encoding="utf-8") as idx:
-                        idx.write(ln)
+                    with _LocalLock(lock_path, timeout=10.0, best_effort=True):
+                        with open(_backup_index(p), "a", encoding="utf-8") as idx:
+                            idx.write(ln)
                 _backup_io_retry(_append_idx)
             except (OSError, IOError) as exc:
                 if copied:
@@ -10859,14 +10950,15 @@ def _backup_snapshot_files(p, files, note="", keep=None):
                         os.remove(dest)
                     except OSError:
                         pass
-                if not done:
+                if created_stamp and not done:
                     shutil.rmtree(os.path.join(root, stamp), ignore_errors=True)
                 raise UakError("cannot snapshot %s: %s" % (rel, exc), EXIT_ENV,
                                hint="Close any program holding the file open (such as Unreal Editor) or check folder "
                                     "permissions, then retry.")
         done.append({"file": rel, "snapshot": dest, "size": size})
     if not OUT.dry_run:
-        _prune_backups(p, keep_n, keep_stamp=stamp)
+        with _LocalLock(lock_path, timeout=10.0, best_effort=True):
+            _prune_backups(p, keep_n, keep_stamp=stamp)
     return stamp, done, keep_n
 
 
@@ -11026,11 +11118,8 @@ def _backup_restore_task(ctx, a, p):
     safety = None
     if plan and not OUT.dry_run:
         root = backups_root(p)
-        safety = timestamp() + "-before-undo"
-        n = 2
-        while os.path.exists(os.path.join(root, safety)):        # a second undo in the same second keeps the first
-            safety = "%s-before-undo-%d" % (timestamp(), n)
-            n += 1
+        safety = _new_stamp(root, make=True, suffix="-before-undo")
+        lock_path = os.path.join(root, "backup.lock")
         wt_prefix = _backup_worktree_prefix(p)
         proj_root_real = os.path.realpath(p.dir)
         in_wt = _backup_is_worktree(p)
@@ -11061,8 +11150,9 @@ def _backup_restore_task(ctx, a, p):
                     rec["mode"] = fmode
                 line = json.dumps(rec, sort_keys=True) + "\n"
                 def _append_safety(ln=line):
-                    with open(_backup_index(p), "a", encoding="utf-8") as idx:
-                        idx.write(ln)
+                    with _LocalLock(lock_path, timeout=10.0, best_effort=True):
+                        with open(_backup_index(p), "a", encoding="utf-8") as idx:
+                            idx.write(ln)
                 _backup_io_retry(_append_safety)
                 safety_written += 1
         except (OSError, IOError) as exc:
@@ -11366,6 +11456,8 @@ def ensure_crash_baseline(project, session=None):
     without hooks. Returns the session dict."""
     if session is not None and "crash_baseline" in session:
         return session
+    if OUT.dry_run:
+        return load_session(project) if session is None else session
     def _mut(s):
         if "crash_baseline" in s:
             return False
@@ -11418,6 +11510,8 @@ def shown_crashes(found):
 def mark_crashes_seen(project, found, session=None):
     """Remember what was announced: the baseline moves to the newest crash folder seen, the folder names stay in a
     short list, and the log's fatal line is remembered by its key. Each crash is announced once."""
+    if OUT.dry_run:
+        return
     def _mut(s):
         if "crash_baseline" in s and not found:
             return False
@@ -23246,20 +23340,21 @@ def attach_plan_options(project, options, agent="", session="", dedupe=False):
     if not norm:
         return 0.0
     path = os.path.join(project.local_dir, PLANNED_REPORT_FILE_NAME)
-    if dedupe:
-        try:
-            doc = read_json(path)
-            if isinstance(doc, dict) and doc.get("session") == session and doc.get("options") == norm:
-                return float(doc.get("ts") or 0.0)
-        except (OSError, IOError, ValueError, TypeError, AttributeError):
-            pass
-    ts = round(time.time(), 2)
-    di = _default_option_index(norm)
-    task_started = load_session(project).get("task_started") or ""
-    write_json_atomic(path, {
-        "ts": ts, "format": "report", "body": norm[di]["body"], "agent": agent, "session": session,
-        "task_started": task_started, "planned": True, "options": norm,
-    })
+    with _LocalLock(os.path.join(project.local_dir, "report.lock"), timeout=5.0, best_effort=True):
+        if dedupe:
+            try:
+                doc = read_json(path)
+                if isinstance(doc, dict) and doc.get("session") == session and doc.get("options") == norm:
+                    return float(doc.get("ts") or 0.0)
+            except (OSError, IOError, ValueError, TypeError, AttributeError):
+                pass
+        ts = round(time.time(), 2)
+        di = _default_option_index(norm)
+        task_started = load_session(project).get("task_started") or ""
+        write_json_atomic(path, {
+            "ts": ts, "format": "report", "body": norm[di]["body"], "agent": agent, "session": session,
+            "task_started": task_started, "planned": True, "options": norm,
+        })
     inline_ok = sum(len(o["body"]) for o in norm) <= REPORT_INLINE * 2
     ev_opts = []
     for o in norm:
@@ -23383,30 +23478,31 @@ def attach_report(project, body, planned=False, agent="", session="", option=Non
     opt_label = _plain(option, 24) if (planned and option) else ""
     if opt_label:
         path = os.path.join(project.local_dir, PLANNED_REPORT_FILE_NAME)
-        prev = load_json_or(path, None)
-        fin = load_json_or(os.path.join(project.local_dir, REPORT_FILE_NAME), None)
-        fin_ts = float(fin.get("ts") or 0.0) if isinstance(fin, dict) else 0.0
-        options = []
-        if isinstance(prev, dict) and prev.get("session") == session and \
-                (prev.get("task_started") or "") == task_started and float(prev.get("ts") or 0.0) >= fin_ts and \
-                isinstance(prev.get("options"), list):
-            options = [dict(o) for o in prev["options"] if isinstance(o, dict) and o.get("label")]
         first_line = body.split("\n", 1)[0]
         title = _report_title(body, opt_label)
         rec = bool(re.search(r"\brecommended\b", first_line + " " + opt_label, re.I))
         steps = report_steps(body)
         entry = {"label": opt_label, "title": title, "recommended": rec, "steps": steps, "body": body}
-        idx = next((i for i, o in enumerate(options) if str(o.get("label") or "").lower() == opt_label.lower()), None)
-        if idx is not None:
-            options[idx] = entry
-        elif len(options) < PLAN_OPTIONS_MAX:
-            options.append(entry)
-        else:
-            options[-1] = entry
-        write_json_atomic(path, {
-            "ts": ts, "format": "report", "body": body, "agent": agent, "session": session,
-            "task_started": task_started, "planned": True, "options": options,
-        })
+        with _LocalLock(os.path.join(project.local_dir, "report.lock"), timeout=5.0, best_effort=True):
+            prev = load_json_or(path, None)
+            fin = load_json_or(os.path.join(project.local_dir, REPORT_FILE_NAME), None)
+            fin_ts = float(fin.get("ts") or 0.0) if isinstance(fin, dict) else 0.0
+            options = []
+            if isinstance(prev, dict) and prev.get("session") == session and \
+                    (prev.get("task_started") or "") == task_started and float(prev.get("ts") or 0.0) >= fin_ts and \
+                    isinstance(prev.get("options"), list):
+                options = [dict(o) for o in prev["options"] if isinstance(o, dict) and o.get("label")]
+            idx = next((i for i, o in enumerate(options) if str(o.get("label") or "").lower() == opt_label.lower()), None)
+            if idx is not None:
+                options[idx] = entry
+            elif len(options) < PLAN_OPTIONS_MAX:
+                options.append(entry)
+            else:
+                options[-1] = entry
+            write_json_atomic(path, {
+                "ts": ts, "format": "report", "body": body, "agent": agent, "session": session,
+                "task_started": task_started, "planned": True, "options": options,
+            })
         line = {"kind": "report", "ts": ts, "planned": True, "agent": agent, "session": session,
                 "option": opt_label, "option_title": title, "recommended": rec}
         if steps:
@@ -23436,8 +23532,12 @@ def _read_report_input(a):
     """The report's text: the file --file names, else stdin (bytes, so a Windows console's code page does not decide
     how it is read). UTF-8, with a BOM or UTF-16 from PowerShell taken as they come."""
     if a.file:
-        with open(a.file, "rb") as f:
-            raw = f.read(REPORT_MAX * 4 + 1)
+        path = norm_user_path(a.file)
+        try:
+            with open(path, "rb") as f:
+                raw = f.read(REPORT_MAX * 4 + 1)
+        except (OSError, IOError) as exc:
+            raise UakError("cannot read report file %s: %s" % (a.file, exc), EXIT_USAGE)
     else:
         stream = getattr(sys.stdin, "buffer", None)
         if stream is None or (hasattr(sys.stdin, "isatty") and sys.stdin.isatty()):
@@ -23497,8 +23597,12 @@ def report_facts(ctx, project, as_json=False):
         return EXIT_OK
     OUT.text("Task: %s (started %s)" % (name or "no name: `uak start \"<task name>\"` names it",
                                         session.get("task_started") or "unknown"))
-    if session.get("task_cl"):
-        OUT.text("Task changelist: %s" % session["task_cl"])
+    cl = session.get("task_cl")
+    if isinstance(cl, dict) and cl.get("number"):
+        desc = (" (%s)" % cl["description"]) if cl.get("description") else ""
+        OUT.text("Task changelist: %s%s" % (cl["number"], desc))
+    elif cl:
+        OUT.text("Task changelist: %s" % cl)
     args = argparse.Namespace(since=None, session=None, clear=False, summary=True, new_task=False, task=True,
                               all=False, json=False)
     cmd_touched(ctx, args)
@@ -23593,14 +23697,17 @@ def cmd_report(ctx, a):
         return report_facts(ctx, p, as_json=bool(a.json))
     if a.show:
         doc = load_json_or(os.path.join(p.local_dir, PLANNED_REPORT_FILE_NAME if a.plan else REPORT_FILE_NAME), None)
-        if not isinstance(doc, dict) or not (isinstance(doc.get("body"), str) or isinstance(doc.get("options"), list)):
+        opts = [o for o in (doc.get("options") if isinstance(doc, dict) and isinstance(doc.get("options"), list) else [])
+                if isinstance(o, dict)]
+        has_body = isinstance(doc, dict) and isinstance(doc.get("body"), str)
+        if not isinstance(doc, dict) or (not has_body and not opts):
             if a.json:
                 OUT.result({"ok": True, "plan": bool(a.plan), "present": False, "body": None,
                             "option": opt or None, "options": []})
             else:
                 OUT.text("No %s attached yet." % ("planned report" if a.plan else "report"))
             return EXIT_OK
-        opts = [o for o in (doc.get("options") if isinstance(doc.get("options"), list) else []) if isinstance(o, dict)]
+        doc_time = doc.get("time") if doc.get("time") is not None else doc.get("ts")
         if opt:
             hit = next((o for o in opts if str(o.get("label") or "").lower() == opt.lower()), None)
             if not hit:
@@ -23614,13 +23721,13 @@ def cmd_report(ctx, a):
                 OUT.result({"ok": True, "plan": True, "present": True, "option": hit.get("label"),
                             "title": hit.get("title"), "recommended": bool(hit.get("recommended")),
                             "body": hit.get("body"), "steps": hit.get("steps") or [],
-                            "time": doc.get("time"), "session": doc.get("session")})
+                            "time": doc_time, "ts": doc.get("ts"), "session": doc.get("session")})
             else:
                 OUT.text(hit.get("body") or "")
             return EXIT_OK
         if a.json:
             OUT.result({"ok": True, "plan": bool(a.plan), "present": True, "body": doc.get("body"),
-                        "options": opts, "time": doc.get("time"), "session": doc.get("session")})
+                        "options": opts, "time": doc_time, "ts": doc.get("ts"), "session": doc.get("session")})
         elif opts:
             parts = []
             for o in opts:
@@ -23628,7 +23735,7 @@ def cmd_report(ctx, a):
                 parts.append(hdr + "\n" + str(o.get("body") or "").strip())
             OUT.text("\n\n".join(parts))
         else:
-            OUT.text(doc["body"])
+            OUT.text(doc.get("body") or "")
         return EXIT_OK
     body = _read_report_input(a)
     what = ("planned report (%s)" % opt) if opt else ("planned report" if a.plan else "report")
@@ -26301,6 +26408,15 @@ def _task_changelist_status(project, number):
     return ""
 
 
+def _p4_escape_path(path):
+    """Escape Perforce wildcard/revision characters in a local filesystem path (% first, then @, #, *)."""
+    return (str(path)
+            .replace("%", "%25")
+            .replace("@", "%40")
+            .replace("#", "%23")
+            .replace("*", "%2A"))
+
+
 def _p4_open_state(project, rels):
     """{rel: "default" | changelist number | "" (not opened) | None (not in Perforce)} from `p4 -ztag fstat`, and
     the depot paths of the task's files. A p4 failure that answers for no file at all is an error, not "not in
@@ -26309,7 +26425,7 @@ def _p4_open_state(project, rels):
     for i in range(0, len(rels), 100):
         chunk = rels[i:i + 100]
         rc, out, err = _p4(project, ["-ztag", "fstat", "-T", "clientFile,depotFile,change,action"] +
-                           [_local_path(project, r) for r in chunk])
+                           [_p4_escape_path(_local_path(project, r)) for r in chunk])
         if rc != 0 and "... " not in out and not re.search(r"no such file|not on client|not under client", err, re.I):
             raise UakError("p4 fstat failed: %s" % (err.strip() or out.strip())[:300], EXIT_ENV)
         current = {}
@@ -26393,8 +26509,8 @@ def cmd_cl(ctx, a):
             raise UakError("%s: AgentKit's files are local to this computer (setup choice vcs_files: local), so they "
                            "never go in a changelist" % ", ".join(kit), EXIT_USAGE,
                            hint="Name only the task's project files.")
-        # depot paths (//depot/...) pass through as they are; local paths are made absolute
-        files = [f if f.startswith("//") else norm_user_path(f) for f in a.reopen]
+        # depot paths (//depot/...) pass through as they are; local paths are made absolute and wildcard-escaped
+        files = [f if f.startswith("//") else _p4_escape_path(norm_user_path(f)) for f in a.reopen]
         cmd = ["reopen", "-c", current["number"]] + files
         announce(["p4"] + cmd)
         if OUT.dry_run:
@@ -30427,8 +30543,28 @@ def tidy_survey(project):
           % TIDY_SCRATCH_OLD_DAYS, "housekeeper",
           [{"path": _sc_rel(f[0]), "bytes": f[1],
             "days": int((now - f[2]) // 86400)} for f in sorted(scratch, key=lambda f: f[2])[:40]])
-    # 4. setup's copies next to files the owner changed
+    # 4. setup's copies next to files the owner changed (also inside AgentKitBridge/AgentKitGraph Content/Python)
     new = [f for f in _tidy_files(workspace) if f[0].endswith(".agentkit-new")]
+    seen_new = set(os.path.normcase(os.path.realpath(f[0])) for f in new)
+    for plug in ("AgentKitBridge", "AgentKitGraph"):
+        pdir = os.path.join(project.dir, "Plugins", plug)
+        if not os.path.isdir(pdir):
+            continue
+        for cur, dirs, files in os.walk(pdir):
+            dirs[:] = [x for x in dirs if x.lower() not in ("binaries", "intermediate", "saved", "deriveddatacache", ".git")]
+            for name in files:
+                if not name.endswith(".agentkit-new"):
+                    continue
+                full = os.path.join(cur, name)
+                real = os.path.normcase(os.path.realpath(full))
+                if real in seen_new:
+                    continue
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                seen_new.add(real)
+                new.append((full, st.st_size, st.st_mtime))
     group("agentkit_new", "Setup's newer copies (*.agentkit-new, next to files you changed)", new,
           ["%d waiting" % len(new)] if new else [],
           "For each: keep your file (the Housekeeper deletes the .agentkit-new copy) or take setup's (you merge or "
@@ -31082,6 +31218,8 @@ def build_parser(json_errors=False):
                         "other LogScript script errors, Blueprint Runtime Error, LogBlueprint compile warnings); "
                         "repeats folded, errors first, --tail lines of whole messages")
     p.add_argument("--crash", action="store_true")
+    p.add_argument("--no-mark", action="store_true",
+                   help="with --crash, inspect new crashes without marking them seen")
     p.add_argument("--name", default=None)
 
     p = add("jobs", cmd_jobs, "list background jobs, or show one (uak jobs ID)")
@@ -31240,7 +31378,7 @@ def main(argv=None):
     ctx = Context(args)
     try:
         rc = int(args.func(ctx, args) or 0)
-        if args.command == "build" and not getattr(args, "background", False):
+        if args.command == "build" and not getattr(args, "background", False) and rc in (EXIT_OK, EXIT_FAIL):
             try:
                 note_result(ctx.project(), "build", ok=rc == EXIT_OK)
             except UakError:

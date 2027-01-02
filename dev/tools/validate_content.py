@@ -84,6 +84,38 @@ for name, engine, extra, vcs in COMBOS:
         import traceback
         print("FAIL %s: %s: %s" % (name, type(exc).__name__, exc))
         traceback.print_exc()
+
+# Two-pass scope-aware AST check across kit Python source files (catches undefined globals like typos in constants).
+import ast  # noqa: E402
+import build_uak  # noqa: E402
+_py_targets = [
+    os.path.join(src_tree, "content", "runtime", "overlay.py"),
+    os.path.join(src_tree, "content", "runtime", "uak_start.py"),
+]
+for _sub in (os.path.join(src_tree, "src", "agentkit"),
+             os.path.join(src_tree, "content", "bridge_plugin", "Content", "Python", "agentkit_bridge")):
+    if os.path.isdir(_sub):
+        for _fn in sorted(os.listdir(_sub)):
+            if _fn.endswith(".py"):
+                _py_targets.append(os.path.join(_sub, _fn))
+_ast_errs = 0
+for _py in _py_targets:
+    if not os.path.isfile(_py):
+        continue
+    _rel = os.path.relpath(_py, src_tree).replace(os.sep, "/")
+    try:
+        with open(_py, "r", encoding="utf-8") as _fh:
+            _tree = ast.parse(_fh.read(), filename=_rel)
+        _undef = build_uak.undefined_names(_tree, extra_globals=("__uak_entry__", "__uak_start__"))
+    except SyntaxError as _exc:
+        _undef = [(_exc.lineno or 0, "SyntaxError: %s" % _exc.msg)]
+    if _undef:
+        problems += 1
+        _ast_errs += 1
+        print("FAIL ast-check %s: %s" % (_rel, ", ".join("%s (line %d)" % (n, ln) for ln, n in _undef[:10])))
+if not _ast_errs:
+    print("ok   ast-check (%d kit Python files, 0 undefined names)" % len(_py_targets))
+
 if problems:
     print("work folder kept: %s" % PARENT)
 else:

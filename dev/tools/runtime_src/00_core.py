@@ -516,6 +516,30 @@ def _popen(cmd, **kw):
     return subprocess.Popen(cmd, **_quiet(kw))
 
 
+def _posix_descendants(root_pid):
+    """Best-effort descendant PIDs of `root_pid` via `ps` (POSIX only; never includes our own PID or parent)."""
+    rc, out = capture(["ps", "-ax", "-o", "pid=,ppid="], timeout=5)
+    if rc != 0 or not out:
+        return []
+    children = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    seen = set()
+    order = []
+    stack = list(children.get(int(root_pid), ()))
+    protected = {os.getpid(), os.getppid(), int(root_pid)}
+    while stack:
+        pid = stack.pop()
+        if pid in seen or pid in protected:
+            continue
+        seen.add(pid)
+        order.append(pid)
+        stack.extend(children.get(pid, ()))
+    return order
+
+
 def kill_tree(proc):
     if proc.poll() is not None:
         return
@@ -524,13 +548,39 @@ def kill_tree(proc):
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_quiet({}))
     else:
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            for _ in range(50):
-                if proc.poll() is not None:
-                    return
-                time.sleep(0.1)
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            pgid = os.getpgid(proc.pid)
+            my_pgid = os.getpgrp()
+            if pgid > 0 and pgid != my_pgid:
+                os.killpg(pgid, signal.SIGTERM)
+                for _ in range(50):
+                    if proc.poll() is not None:
+                        return
+                    time.sleep(0.1)
+                os.killpg(pgid, signal.SIGKILL)
+                return
         except (OSError, AttributeError):
+            pass
+        # Child shares our process group (e.g. run_foreground): NEVER killpg our own group.
+        desc = _posix_descendants(proc.pid)
+        for pid in desc:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        for _ in range(50):
+            if proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        for pid in desc + _posix_descendants(proc.pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        if proc.poll() is None:
             try:
                 proc.kill()
             except OSError:

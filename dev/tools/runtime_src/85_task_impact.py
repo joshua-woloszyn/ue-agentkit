@@ -143,6 +143,15 @@ def _task_changelist_status(project, number):
     return ""
 
 
+def _p4_escape_path(path):
+    """Escape Perforce wildcard/revision characters in a local filesystem path (% first, then @, #, *)."""
+    return (str(path)
+            .replace("%", "%25")
+            .replace("@", "%40")
+            .replace("#", "%23")
+            .replace("*", "%2A"))
+
+
 def _p4_open_state(project, rels):
     """{rel: "default" | changelist number | "" (not opened) | None (not in Perforce)} from `p4 -ztag fstat`, and
     the depot paths of the task's files. A p4 failure that answers for no file at all is an error, not "not in
@@ -151,7 +160,7 @@ def _p4_open_state(project, rels):
     for i in range(0, len(rels), 100):
         chunk = rels[i:i + 100]
         rc, out, err = _p4(project, ["-ztag", "fstat", "-T", "clientFile,depotFile,change,action"] +
-                           [_local_path(project, r) for r in chunk])
+                           [_p4_escape_path(_local_path(project, r)) for r in chunk])
         if rc != 0 and "... " not in out and not re.search(r"no such file|not on client|not under client", err, re.I):
             raise UakError("p4 fstat failed: %s" % (err.strip() or out.strip())[:300], EXIT_ENV)
         current = {}
@@ -235,8 +244,8 @@ def cmd_cl(ctx, a):
             raise UakError("%s: AgentKit's files are local to this computer (setup choice vcs_files: local), so they "
                            "never go in a changelist" % ", ".join(kit), EXIT_USAGE,
                            hint="Name only the task's project files.")
-        # depot paths (//depot/...) pass through as they are; local paths are made absolute
-        files = [f if f.startswith("//") else norm_user_path(f) for f in a.reopen]
+        # depot paths (//depot/...) pass through as they are; local paths are made absolute and wildcard-escaped
+        files = [f if f.startswith("//") else _p4_escape_path(norm_user_path(f)) for f in a.reopen]
         cmd = ["reopen", "-c", current["number"]] + files
         announce(["p4"] + cmd)
         if OUT.dry_run:
