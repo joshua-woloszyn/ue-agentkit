@@ -372,7 +372,7 @@ def t_setup_uninstall():
 
 def t_uninstall_question():
     sys.path.insert(0, os.path.join(SRC, "src"))
-    from agentkit import cli
+    from agentkit import cli, state
     proj = project("question")
     tools = os.path.join(proj, "AgentKit", "tools")
     os.makedirs(tools)
@@ -383,8 +383,8 @@ def t_uninstall_question():
         pass
     said = []
     s = Obj()
-    s.state, s.project, s.console = Obj(), Obj(), Obj()
-    s.state.dir, s.project.dir = os.path.join(proj, "AgentKit"), proj
+    s.state, s.project, s.console = state.State(proj), Obj(), Obj()
+    s.project.dir = proj
     s.console.say = said.append
     s.kit_report_waiting = lambda: cli.Session.kit_report_waiting(s)
     prompter = Obj()

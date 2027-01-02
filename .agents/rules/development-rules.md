@@ -13,7 +13,8 @@ Follow [AGENTS.md](../../AGENTS.md) and [dev/MAINTAINING.md](../../dev/MAINTAINI
 - **Branch + Pull Request (PR):** edit `dev/` directly on a new feature branch (skip old `_work` folder extraction in git checkouts) and open a PR against `main`. Merge with a **squash merge** (one clean commit `UE AgentKit <version>`). Never push, merge, or publish without the owner asking.
 - **Only publish when the owner asks:** never rebuild/push `releases/` early (pushing `releases/latest.json` triggers the live in-app auto-updater).
 - **Only bump the version (`+0.01`) on push / ship / publish:** always write two decimal places (`10.4` → `10.41` → ... → `10.49` → `10.50` → `10.51`; `11.00` → `11.01`). Major bumps (`X.00`, `--owner-approved-major`; otherwise `X.99` → `X.991`) and larger minor bumps (`--owner-approved-bump`) need explicit owner approval.
-- **Commit hygiene & privacy:** use the owner's GitHub no-reply email (`214880322+joshua-woloszyn@users.noreply.github.com`), no AI/`Co-Authored-By:` lines, no `.zip` commits, and placeholder names only (`devuser`, `DevPC`, `Dev_Main`).
+- **Commit hygiene & privacy:** use the owner's GitHub no-reply email (`214880322+joshua-woloszyn@users.noreply.github.com`), no `.zip` commits, and placeholder names only (`devuser`, `DevPC`, `Dev_Main`).
+- **Names on GitHub:** name every branch, commit, PR, issue and comment after its task. Rename a branch before pushing if a tool gave it a name that does not say what the task is.
 
 ## Testing, Open Bugs & UI Screenshots
 - **Tests:** run targeted tests while iterating; full `bash dev/tools/run_tests.sh dev/tree` may wait until before merging to `main` / shipping (report any failures to the owner; never ship with a failing test).

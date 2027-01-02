@@ -183,6 +183,16 @@ def vcs_remove(path, vcs=None):
         os.remove(path)
 
 
+def size_text(count):
+    """A number of bytes in words: "17 bytes", "3.4 MB"."""
+    if count < 1024:
+        return "%d byte%s" % (count, "" if count == 1 else "s")
+    for unit in ("KB", "MB", "GB"):
+        count /= 1024.0
+        if count < 1024 or unit == "GB":
+            return "%.1f %s" % (count, unit)
+
+
 def rmtree_force(path):
     """shutil.rmtree that also removes read-only files (synced Perforce workspaces, Windows)."""
     def onerror(func, p, _exc):

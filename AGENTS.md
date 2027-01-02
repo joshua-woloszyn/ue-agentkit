@@ -5,6 +5,7 @@ This repository holds the published releases (`releases/`) and the development f
 - **Using the kit:** see [README.md](README.md). Only `releases/UE_AgentKit_Setup_<version>.exe` or `releases/ue_agentkit_setup.cmd` goes to a user/project.
 - **Changing the kit:** follow the standing rules below, then read [dev/MAINTAINING.md](dev/MAINTAINING.md) for the code map, test suite, and packaging details (also see [dev/AGENT_FILE_STANDARDS.md](dev/AGENT_FILE_STANDARDS.md), [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md), and [dev/AGENTS.md](dev/AGENTS.md)).
 - **Talking to the owner:** use plain, short words; do not assume undocumented choices without asking.
+- **Why it is built this way:** see [docs/DESIGN.md](docs/DESIGN.md). Update it in the same change when a feature, a default or a big decision changes.
 
 ## Standing development rules
 
@@ -17,7 +18,8 @@ This repository holds the published releases (`releases/`) and the development f
 - **In this git checkout, edit `dev/` directly on a new branch** (e.g., `feat/<topic>`, `fix/<topic>`, `docs/<topic>`) and skip the old release-archive `_work` folder copy/extract steps in [dev/MAINTAINING.md](dev/MAINTAINING.md).
 - Open a **Pull Request (PR)** against `main` for review. Never push, merge a PR, or publish without the owner's explicit request.
 - Merge PRs to `main` with a **squash merge** so each release is **one clean commit** (`UE AgentKit <version>`). No git tags or GitHub Releases unless asked.
-- Commit hygiene: use the owner's GitHub no-reply email (`214880322+joshua-woloszyn@users.noreply.github.com`), plain messages, and **no AI or `Co-Authored-By:` attribution lines**.
+- Commit hygiene: use the owner's GitHub no-reply email (`214880322+joshua-woloszyn@users.noreply.github.com`) and plain messages.
+- **Names on GitHub:** name every branch, commit, PR, issue and comment after its task (e.g., `docs/design-document`). If a tool gave the branch a name that does not say what the task is, rename it before pushing.
 
 ### Publishing & version bumps (`+0.01`)
 - **Only publish when the owner explicitly asks.** Pushing `releases/latest.json` triggers the live in-app auto-updater for users within ~5 minutes.

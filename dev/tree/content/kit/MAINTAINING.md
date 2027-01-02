@@ -789,8 +789,8 @@ Working in a git checkout of this repository:
    - Update `releases/latest.json` with `{"version", "file", "sha256", "size"}` for the new `.exe`.
    - Update the version and download link in the root `README.md`, and sync `dev/MAINTAINING.md` and `dev/OPEN_BUGS.md`
      from `dev/tree/content/kit/`.
-   - Squash-merge the PR into `main` as **one clean commit** (`UE AgentKit <version>`, GitHub no-reply email, no AI or
-     `Co-Authored-By:` attribution lines). No git tags or GitHub Releases unless asked. The app sees `latest.json`
+   - Squash-merge the PR into `main` as **one clean commit** (`UE AgentKit <version>`, GitHub no-reply
+     email). No git tags or GitHub Releases unless asked. The app sees `latest.json`
      within about five minutes.
 
 ## Kit problems from projects
@@ -967,7 +967,7 @@ the history.
   which), and its `dev/` folder holds this tree (`dev/tree/`), the tools and fixtures (`dev/tools/`) and the docs.
   Keep `dev/` in step with every release that is published; only publish when the owner asks, and only bump `+0.01`
   (two decimal places, or more when the owner asks) on push/ship/publish. Use Branch + PR with squash merge (one clean
-  commit per release), the owner's GitHub no-reply email, no AI attribution lines, and placeholder names (`devuser`,
+  commit per release), the owner's GitHub no-reply email, and placeholder names (`devuser`,
   `DevPC`, `Dev_Main`).
 - **Version:** 10.54 (after 10.53; the next one is 10.55). Only bump `+0.01` with two decimal places on push / ship /
   publish (`10.41` -> `10.42` -> ... -> `10.53` -> `10.54` -> `10.55`; `11.00` -> `11.01`). Larger minor bumps

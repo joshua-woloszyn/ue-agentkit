@@ -1764,7 +1764,7 @@ class Session(object):
 
     def keep_kit_reports(self):
         """Uninstall: move the kit problems files (`uak problems`, already redacted; `uak report` until 7.7) and the
-        Director's filed items out of AgentKit/.local/, which is about to be deleted, into
+        Director's filed items out of AgentKit/.local/, which is about to be deleted (but for the snapshots), into
         AgentKit/.backup/kit-problems-<time>/, which uninstall
         keeps. The raw error logs are not kept. Returns that folder, project-relative, or "" when there was nothing."""
         local = self.state.local_dir
@@ -1861,19 +1861,31 @@ class Session(object):
         if lost:
             notes.append("%d kit error group(s) not yet in a kit problems file were removed with AgentKit/.local/."
                          % lost)
+        snapshots, size = self.state.snapshots()
+        if snapshots:
+            text = ("Your `uak backup` snapshots were kept: %d file%s, %s, in AgentKit/.local/backups/. Each folder "
+                    "there is named after its date and time and holds your files as they were. To get one back, copy "
+                    "it from there, or set AgentKit up again and run `uak backup --restore <file>`. Delete the "
+                    "folder when you no longer need it." % (snapshots, "" if snapshots == 1 else "s",
+                                                            util.size_text(size)))
+            if self.det is not None and self.det.vcs in ("git", "perforce", "plastic"):
+                text += " It is no longer ignored by version control: leave it out when you add files."
+            notes.append(text)
         if plan.entries:
             # things we could not remove (damaged markers, unparsable files): keep tracking them
             if self.state.manifest_json not in keep:
                 self.state.save_manifest(plan.entries, workspace_rel)
             if os.path.lexists(self.state.project_json) and self.state.project_json not in keep:
                 util.vcs_remove(self.state.project_json, None if local else self.vcs())
-            util.rmtree_force(self.state.local_dir)
+            self.state.remove_local()
             c.say("AgentKit was removed except for %d item(s) it could not safely remove (see the ? lines above). "
                   "AgentKit/manifest.json still lists them: fix them and run --uninstall again."
                   % len(plan.entries))
         else:
             self.state.remove_state_files(keep)
-            c.say("AgentKit was removed. Your AgentKit/custom/ folder and backups in AgentKit/.backup/ were kept.")
+            c.say("AgentKit was removed. Your AgentKit/custom/ folder %s kept." % (
+                "and setup's own copies of files it changed, in AgentKit/.backup/, were"
+                if os.path.isdir(self.state.backup_dir) else "was"))
         if keep:
             c.say("%s %s in %s, so %s left as %s (a local uninstall never deletes or changes a file in version "
                   "control)." % (" and ".join(util.relposix(p, self.project.dir) for p in keep),
@@ -2027,10 +2039,15 @@ class Session(object):
 
     def uninstall_question(self, prompter, question):
         """The uninstall yes/no, with the kit-problems reminder first while something is not yet reported (the
-        uninstall removes AgentKit/.local/ with uak's error logs)."""
+        uninstall removes AgentKit/.local/ with uak's error logs), and a line about the snapshots, which stay. That
+        the task history goes is not said: the owner's choice."""
         if self.kit_report_waiting():
             self.console.say("Kit problems recorded: run `%s problems` first to keep them for the kit maintainer."
                              % os.path.join(self.state.dir, "tools", "uak.cmd" if util.IS_WINDOWS else "uak"))
+        snapshots, size = self.state.snapshots()
+        if snapshots:
+            self.console.say("Your `uak backup` snapshots (%d file%s, %s) stay in AgentKit/.local/backups/."
+                             % (snapshots, "" if snapshots == 1 else "s", util.size_text(size)))
         return prompter.yesno(question, False)
 
     def kit_report_waiting(self):
