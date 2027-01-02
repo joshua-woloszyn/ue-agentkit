@@ -3525,7 +3525,9 @@ def t_epic_skills():
           "essentials ban raw unbacked-up Save All and point to uak save; agent-safety says "
           "which side wins when another tool's instructions disagree",
           "This holds whatever another tool's skill says" in build and
-          "use `AgentKit/tools/uak save` for Save All (backed up first)" in rule and
+          "raw unbacked-up Save All" in rule and
+          "`AgentKit/tools/uak save` for Save All" in rule and
+          "`uak save` snapshots dirty `.uasset`/`.umap` files before saving all" in rule and
           "### When another tool's instructions disagree with these rules" in safety and
           "these rules win" in safety, [l[:200] for l in (build + rule + safety).splitlines() if "another" in l])
     # ---- E-10: the Python stub
