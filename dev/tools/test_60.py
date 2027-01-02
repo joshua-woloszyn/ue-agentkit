@@ -23083,6 +23083,114 @@ def t_cleanup_sessions_director_spawn():
           (cr, cs, list(groups.keys()), summary_txt[:300], d_hk_rule, d_hk_skill))
 
 
+def t_uninstall_keeps_snapshots():
+    """Uninstall deleted the whole AgentKit/.local/, the `uak backup` snapshots included, and ended with "backups ...
+    were kept" (the other backups, AgentKit/.backup/). A snapshot can be the only copy of work that was never
+    submitted, so it stays where it is: `uak backup --restore` finds it again after a new setup."""
+    print("\n== Uninstall keeps the uak backup snapshots")
+
+    def files_under(folder):
+        return sorted(os.path.relpath(os.path.join(d, n), folder).replace(os.sep, "/")
+                      for d, _dirs, names in os.walk(folder) for n in names)
+
+    def with_snapshot(name, vcs=""):
+        proj, env = new_project(name, vcs)
+        rc, out = setup(proj, env, ["--yes", "--agents", "claude"])
+        write(os.path.join(proj, "Config", "DefaultGame.ini"), "unsubmitted work\n")
+        snap = uak_run(proj, ["backup", "Config/DefaultGame.ini"], env=env)
+        local = os.path.join(proj, "AgentKit", ".local")
+        write(os.path.join(local, "history", "2027-01.jsonl"), "{}\n")
+        return proj, env, local, rc == 0 and snap[0] == 0
+
+    def one_snapshot(local):
+        """Nothing is left of .local but the index and the one snapshot, with its content."""
+        left = files_under(local)
+        return (len(left) == 2 and "backups/index.jsonl" in left and
+                [read(os.path.join(local, f)) for f in left if f.endswith("/Config/DefaultGame.ini")] ==
+                ["unsubmitted work\n"]), left
+
+    # US-1: the snapshots stay, the rest of .local goes, and the closing lines name the folder
+    proj, env, local, ready = with_snapshot("us_plain")
+    rc, out = setup(proj, env, ["--yes", "--uninstall"])
+    fine, left = one_snapshot(local)
+    check("US-1 uninstall keeps the `uak backup` snapshots, removes the rest of AgentKit/.local, and says where they "
+          "are, how big they are and how to get a file back",
+          ready and rc == 0 and fine and "AgentKit was removed" in out and "1 file, 17 bytes" in out and
+          "AgentKit/.local/backups/" in out and "uak backup --restore" in out and "version control" not in
+          out.split("AgentKit was removed")[-1], (ready, rc, left, out[-1200:]))
+
+    # US-2: after a new setup the old snapshot restores the file
+    write(os.path.join(proj, "Config", "DefaultGame.ini"), "broken later\n")
+    rc, out = setup(proj, env, ["--yes", "--agents", "claude"])
+    back = uak_run(proj, ["backup", "--restore", "Config/DefaultGame.ini"], env=env)
+    check("US-2 a setup after the uninstall works, and `uak backup --restore` brings the file back from the kept "
+          "snapshot", rc == 0 and back[0] == 0 and ".agentkit-new" not in out and
+          read(os.path.join(proj, "Config", "DefaultGame.ini")) == "unsubmitted work\n", (rc, back, out[-500:]))
+
+    # US-3: nothing to keep: no .local is left behind, also with an empty backups folder and an index without files
+    proj, env = new_project("us_none")
+    setup(proj, env, ["--yes", "--agents", "claude"])
+    write(os.path.join(proj, "AgentKit", ".local", "backups", "index.jsonl"), "{}\n")
+    os.makedirs(os.path.join(proj, "AgentKit", ".local", "backups", "20270101-000000"))
+    rc, out = setup(proj, env, ["--yes", "--uninstall"])
+    check("US-3 with no snapshot to keep, uninstall removes AgentKit/.local whole, says nothing about snapshots, and "
+          "does not speak of an AgentKit/.backup/ that is not there",
+          rc == 0 and not os.path.exists(os.path.join(proj, "AgentKit", ".local")) and "snapshot" not in out and
+          (".backup/" in out) == os.path.isdir(os.path.join(proj, "AgentKit", ".backup")), (rc, out[-900:]))
+
+    # US-4: the same when something could not be removed (a managed block that lost its end line)
+    proj, env, local, ready = with_snapshot("us_partial")
+    guide = os.path.join(proj, "AGENTS.md")
+    write(guide, read(guide).replace("<!-- agentkit:end agentkit -->", ""))
+    rc, out = setup(proj, env, ["--yes", "--uninstall"])
+    fine, left = one_snapshot(local)
+    check("US-4 an uninstall that has to leave an item behind keeps the snapshots too",
+          ready and "could not safely remove" in out and fine and "AgentKit/.local/backups/" in out,
+          (ready, rc, left, out[-1200:]))
+
+    # US-5: version control: the folder is not ignored any more, and the closing lines say so
+    proj, env, local, ready = with_snapshot("us_git", "git")
+    rc, out = setup(proj, env, ["--yes", "--uninstall"])
+    fine, left = one_snapshot(local)
+    seen = subprocess.run(["git", "status", "--porcelain", "-uall"], cwd=proj, stdout=subprocess.PIPE).stdout.decode()
+    check("US-5 in a git project the snapshots stay, git now lists them, and the closing lines say that they are no "
+          "longer ignored", ready and rc == 0 and fine and "AgentKit/.local/backups/" in seen and
+          "no longer ignored by version control" in out, (ready, rc, left, seen[:400], out[-1200:]))
+
+    # US-6: the question says what stays; "n" changes nothing. The task history goes without a word (the owner's choice)
+    proj, env, local, ready = with_snapshot("us_ask")
+    before = files_under(os.path.join(proj, "AgentKit"))
+    rc_n, out_n = setup_pty(proj, env, b"n\n", ["--uninstall"])
+    same = files_under(os.path.join(proj, "AgentKit")) == before
+    rc_y, out_y = setup_pty(proj, env, b"y\n\n", ["--uninstall"])
+    fine, left = one_snapshot(local)
+    check("US-6 the uninstall question says that the snapshots stay, \"n\" changes nothing, \"y\" keeps them, and the "
+          "task history goes without a word",
+          ready and rc_n == 1 and same and "stay in AgentKit/.local/backups/" in out_n and rc_y == 0 and fine and
+          "history" not in out_n and "history" not in out_y, (ready, rc_n, same, rc_y, left, out_n[-500:], out_y[-700:]))
+
+    # US-7: a .local (or backups) that is a link to another folder: nothing behind the link is deleted
+    if hasattr(os, "symlink") and os.name != "nt":
+        proj, env, local, ready = with_snapshot("us_link")
+        away = os.path.join(WORK, "us_link_away")
+        shutil.move(os.path.join(local, "backups"), away)
+        os.symlink(away, os.path.join(local, "backups"))
+        was = files_under(away)
+        rc, out = setup(proj, env, ["--yes", "--uninstall"])
+        check("US-7 snapshots behind a linked backups folder stay, and so does the link",
+              ready and rc == 0 and files_under(away) == was and os.path.islink(os.path.join(local, "backups")) and
+              os.listdir(local) == ["backups"], (ready, rc, files_under(away), os.path.isdir(local), out[-600:]))
+        proj, env, local, ready = with_snapshot("us_link_all")
+        away = os.path.join(WORK, "us_link_all_away")
+        shutil.move(local, away)
+        os.symlink(away, local)
+        was = [f for f in files_under(away) if f.startswith(("backups/", "history/"))]
+        rc, out = setup(proj, env, ["--yes", "--uninstall"])
+        check("US-7 an AgentKit/.local that is itself a link: nothing behind it is deleted, as before",
+              ready and rc == 0 and [f for f in files_under(away) if f.startswith(("backups/", "history/"))] == was,
+              (ready, rc, files_under(away), out[-600:]))
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -23127,7 +23235,7 @@ def main():
                t_1050_codex_astra, t_ue5_skills, t_prompt_facts_and_role_refs,
                t_wave2_runtime_and_backup, t_wave3_setup_json_hooks, t_wave4_rules_and_overlay,
                t_wave5_readonly_editor_mcp, t_plan_options, t_editor_close_restart, t_uak_save,
-               t_cleanup_sessions_director_spawn):
+               t_cleanup_sessions_director_spawn, t_uninstall_keeps_snapshots):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

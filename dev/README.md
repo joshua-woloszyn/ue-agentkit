@@ -1312,7 +1312,7 @@ What to know about the history:
 - **Whole tasks only.** Deleting removes whole tasks: a task that began before the point you picked goes, a task that began later stays. The task that is running now always stays.
 - **What is deleted is gone.** There is no undo.
 - **Only you delete it.** The kit never deletes history by itself. In the five agents with hooks, a write into the history folder is refused, and a command that deletes history is put to you as a question first (when the session began with the line "hooks are active").
-- **Uninstalling the kit removes the history,** with the rest of `AgentKit/.local/`. Copy the folder `AgentKit/.local/history/` somewhere else first if you want to keep it.
+- **Uninstalling the kit removes the history.** Copy the folder `AgentKit/.local/history/` somewhere else first if you want to keep it.
 - **`uak.py` and `uak_main.py`.** `AgentKit/tools/` has one more file, `uak_main.py`. It is the kit's program. `uak.py` is now a short file that starts it and keeps a ready-to-run copy of it in `AgentKit/.local/`, which is what makes the start faster. Keep calling `uak` (Windows: `uak.cmd`) as before, not `uak_main.py`. If the copy is missing, old or damaged, the kit makes a new one by itself. To switch the copy off, set the environment variable `UAK_NO_CODE_CACHE=1`.
 
 Fixed (the problems the bug test of 6.7 found):
