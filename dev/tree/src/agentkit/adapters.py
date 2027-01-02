@@ -216,27 +216,34 @@ BUILTIN = [
                               "timeout": 20},
                              {"name": "PostToolUse", "event": "post-tool",
                               "matcher": "Edit|Write|NotebookEdit|Bash|PowerShell|Monitor", "timeout": 20},
+                             {"name": "PostToolUse", "event": "post-tool", "matcher": CLAUDE_MCP_MATCHER,
+                              "timeout": 20},
+                             {"name": "PostToolUse", "event": "post-tool",
+                              "matcher": "Agent|Task|SendMessage|AskUserQuestion|WebFetch|WebSearch", "timeout": 20},
+                             {"name": "PostToolUseFailure", "event": "post-tool-failure", "timeout": 10},
                              {"name": "SessionStart", "event": "session-start", "timeout": 30},
                              # SubagentStart/SubagentStop cannot block here; uak only logs them (specialist runs
                              # for the report) and answers nothing
                              {"name": "SubagentStart", "event": "subagent-start", "timeout": 10},
                              {"name": "SubagentStop", "event": "subagent-stop", "timeout": 10},
-                             # Stop (end of every turn), SessionEnd and PreCompact only rewrite the handoff note for
-                             # the next session (AgentKit/.local/handoff.md); uak answers nothing, so they never
-                             # block a stop or a compaction
+                             # Stop (end of every turn), Interrupt, StopFailure, SessionEnd and PreCompact only rewrite
+                             # the handoff note for the next session (AgentKit/.local/handoff.md); uak answers nothing,
+                             # so they never block a stop or a compaction
                              {"name": "Stop", "event": "stop", "timeout": 10},
+                             {"name": "Interrupt", "event": "interrupt", "timeout": 3},
+                             {"name": "StopFailure", "event": "stop-failure", "timeout": 10},
                              {"name": "SessionEnd", "event": "session-end", "timeout": 10},
                              {"name": "PreCompact", "event": "pre-compact", "timeout": 10},
-                             # 6.3, the overlay (only when it is on): background hooks ("async": Claude Code does
-                             # not wait for them and reads no answer from them, code.claude.com/docs/en/hooks "Run
-                             # hooks in the background") that tell `uak` what is going on: every tool call (no
-                             # matcher: also the reads, searches and hand-offs the blocking hook above never sees),
-                             # the human's request, and a permission question of Claude Code's own
+                             # 6.3 / 10.55 (M25), the overlay (only when it is on): background hooks ("async": Claude
+                             # Code does not wait for them and reads no answer from them). Scoped to tools not already
+                             # handled by sync pre-tool so we never spawn duplicate parallel hooks on edits/shell/MCP.
                              {"name": "PreToolUse", "event": "activity", "async": True, "timeout": 10,
+                              "matcher": "Read|Grep|Glob|WebFetch|WebSearch|Skill|TodoWrite|TaskCreate|TaskUpdate|EnterPlanMode|ExitPlanMode|AskUserQuestion",
                               "needs": "overlay"},
-                             # 10.46: synchronous PreToolUse gate for Agent/Task/SendMessage (spawn_agents &
-                             # isolation: worktree); placed after activity so existing settings upgrade in-place
-                             {"name": "PreToolUse", "event": "pre-tool", "matcher": "Agent|Task|SendMessage",
+                             # 10.46 / 10.55 (M11): synchronous PreToolUse gate for delegation, worktrees, triggers,
+                             # and background task stops; placed after activity so existing settings upgrade in-place
+                             {"name": "PreToolUse", "event": "pre-tool",
+                              "matcher": "Agent|Task|SendMessage|EnterWorktree|CronCreate|RemoteTrigger|ScheduleWakeup|TaskStop",
                               "timeout": 20},
                              {"name": "UserPromptSubmit", "event": "activity", "async": True, "timeout": 10,
                               "needs": "overlay"},
@@ -364,8 +371,10 @@ BUILTIN = [
         # string)}; output {"permissionDecision", "permissionDecisionReason"}. cwd "." is the repository root. On
         # Windows the CLI runs pwsh, which must pipe its own stdin to the launcher ($input).
         "hooks": {"path": ".github/hooks/uak-agentkit.json", "key": ["hooks"], "format": "copilot",
-                  "command": "sh \"./{uak}\" hook {event} --agent copilot", "attribution": True,
-                  "command_powershell": "$input | & \".\\{uak_cmd}\" hook {event} --agent copilot",
+                  "command": "d=\"$PWD\"; while [ ! -f \"$d/{uak}\" ] && [ \"$d\" != \"${{d%/*}}\" ]; "
+                             "do d=\"${{d%/*}}\"; done; [ -f \"$d/{uak}\" ] || exit 0; "
+                             "exec sh \"$d/{uak}\" hook {event} --agent copilot", "attribution": True,
+                  "command_powershell": "$d=(Get-Location).ProviderPath; while($d -and !(Test-Path -LiteralPath (Join-Path $d {uak_cmd_ps}))){{$p=Split-Path -Parent $d; if($p -eq $d){{$d=''}}else{{$d=$p}}}}; if($d){{[Console]::InputEncoding=[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $input | & (Join-Path $d {uak_cmd_ps}) hook {event} --agent copilot; exit $LASTEXITCODE}}",
                   "events": [{"name": "preToolUse", "event": "pre-tool", "timeout": 20,
                               "matcher": "bash|powershell|create|edit|str_replace_editor|apply_patch"},
                              {"name": "postToolUse", "event": "post-tool", "timeout": 20,
@@ -591,7 +600,7 @@ BUILTIN = [
         "nested_agents_md": False,
         "agents": {"dir": ".opencode/agents", "ext": ".md", "format": "md",
                    "fields": {"description": "{description}", "mode": "subagent", "permission": {"task": "deny"}},
-                   "readonly_fields": {"permission": {"edit": "deny"}},
+                   "readonly_fields": {"permission": {"edit": "deny", "bash": "deny"}},
                    "director": {"fields": {"description": "{description}", "mode": "primary"}}},
         "skills": _SKILLS_STD,
         "mcp": [{"path": "opencode.json", "key": ["mcp"], "entry": {"type": "remote", "url": "{url}", "enabled": True}}],
@@ -603,7 +612,7 @@ BUILTIN = [
         "nested_agents_md": True,
         "agents": {"dir": ".kilo/agents", "ext": ".md", "format": "md",
                    "fields": {"description": "{description}", "mode": "subagent", "permission": {"task": "deny"}},
-                   "readonly_fields": {"permission": {"edit": "deny"}},
+                   "readonly_fields": {"permission": {"edit": "deny", "bash": "deny"}},
                    "director": {"fields": {"description": "{description}", "mode": "primary"}}},
         "skills": _SKILLS_STD,
         "mcp": [{"path": ".kilo/kilo.jsonc", "key": ["mcp"], "entry": {"type": "remote", "url": "{url}", "enabled": True}}],
@@ -1121,9 +1130,10 @@ def ignore_patterns(facts, answers):
 
 def claude_deny(answers):
     items = ["Read(**/Binaries/**)", "Read(**/Intermediate/**)", "Read(**/DerivedDataCache/**)",
-             "Edit(**/*.uasset)", "Edit(**/*.umap)", "Write(**/*.uasset)", "Write(**/*.umap)",
-             # the hook and permission configuration is the human's: deny rules reach subagents too
-             "Edit(.claude/settings.json)", "Write(.claude/settings.json)"]
+             "Edit(**/*.uasset)", "Edit(**/*.umap)",
+             # the hook and permission configuration is the human's: deny rules reach subagents too (Edit covers Write
+             # in Claude Code; leading / anchors to this settings file's folder so subfolder files stay unaffected)
+             "Edit(/.claude/settings.json)"]
     if answers.get("exclude_platform_folders"):
         items.append("Read(**/Platforms/**)")
     return items

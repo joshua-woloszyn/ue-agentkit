@@ -552,7 +552,7 @@ def _doctor_kit(checks, p):
     if any(f.startswith("antigravity") for f in found):
         _doctor_antigravity_hooks(checks, p)
     sh_hosts = []
-    for a, n in (("qwen", "Qwen Code"), ("factory", "Factory Droid"), ("goose", "Goose")):
+    for a, n in (("cursor", "Cursor"), ("qwen", "Qwen Code"), ("factory", "Factory Droid"), ("goose", "Goose")):
         if not any(f.startswith(a + " ") for f in found):
             continue
         if a == "qwen":
@@ -1036,7 +1036,9 @@ def _git_bash_found():
 # blocks.
 CLAUDE_AGENT_TYPE_VERSION = (2, 1, 69)
 CLAUDE_EXEC_FORM_VERSION = (2, 1, 139)
-CLAUDE_HOOK_TOOLS = ("Bash", "PowerShell", "Monitor", "Edit", "Write", "NotebookEdit")
+CLAUDE_HOOK_TOOLS = ("Bash", "PowerShell", "Monitor", "Edit", "Write", "NotebookEdit",
+                     "Agent", "Task", "SendMessage")
+CLAUDE_PRE_ONLY_TOOLS = ("EnterWorktree", "CronCreate", "RemoteTrigger", "ScheduleWakeup", "TaskStop")
 
 
 def claude_matcher_covers(matcher, tool):
@@ -1123,21 +1125,34 @@ def _doctor_claude_hooks(checks, p):
     handlers = claude_hook_handlers(p)
     if not handlers:
         return
-    missing = []
+    core_tools = ("Bash", "PowerShell", "Monitor", "Edit", "Write", "NotebookEdit")
+    missing_core = []
     for event in ("PreToolUse", "PostToolUse"):
-        for tool in CLAUDE_HOOK_TOOLS:
+        for tool in core_tools:
             if not any(e == event and claude_matcher_covers(m, tool) for _f, e, m, _h in handlers):
-                missing.append("%s %s" % (event, tool))
-    if missing:
+                missing_core.append("%s %s" % (event, tool))
+    missing_orch = []
+    for tool in ("Agent", "Task", "SendMessage") + CLAUDE_PRE_ONLY_TOOLS:
+        if not any(e == "PreToolUse" and claude_matcher_covers(m, tool) for _f, e, m, _h in handlers):
+            missing_orch.append("PreToolUse %s" % tool)
+    for tool in ("Agent", "Task", "SendMessage"):
+        if not any(e == "PostToolUse" and claude_matcher_covers(m, tool) for _f, e, m, _h in handlers):
+            missing_orch.append("PostToolUse %s" % tool)
+    if missing_core:
         _check(checks, "claude hooks", "warn", "the hook lines do not cover %s (made by an older AgentKit setup): "
                                                "commands Claude runs there skip the safety checks and the touched-"
-                                               "files log" % ", ".join(missing),
+                                               "files log" % ", ".join(missing_core),
                "Re-run AgentKit setup (Regenerate). On Windows, PowerShell is Claude Code's main shell.")
+    if missing_orch:
+        _check(checks, "claude hooks", "warn", "the hook lines do not cover %s (made by an older AgentKit setup): "
+                                               "subagent spawning, worktrees, or scheduled triggers can skip safety "
+                                               "checks" % ", ".join(missing_orch),
+               "Re-run AgentKit setup (Regenerate).")
     # the editor's MCP server under any name: the hook line for MCP tools, and the read-only roles' allowlist
     probe = "mcp__%s__call_tool" % EDITOR_PROXY_SERVER
     every_server = any(e == "PreToolUse" and claude_matcher_covers(m, probe) and
                        claude_matcher_covers(m, "mcp__any__tool") for _f, e, m, _h in handlers)
-    if not missing:
+    if not missing_core:
         _check(checks, "claude hooks", "ok", "cover edits and the shell tools (Bash, PowerShell, Monitor)%s"
                % (", and the tools of every MCP server" if every_server else ""))
     if not every_server:

@@ -355,12 +355,12 @@ def touched_summary(project, entries, session=None, since=None):
 # ---------------------------------------------------------------------------
 # hooks
 # ---------------------------------------------------------------------------
-HOOK_EVENTS = ("pre-tool", "post-tool", "session-start", "stop", "interrupt", "subagent-start", "subagent-stop",
-               "session-end", "pre-compact", "activity", "prompt", "reply")
+HOOK_EVENTS = ("pre-tool", "post-tool", "post-tool-failure", "session-start", "stop", "interrupt", "stop-failure",
+               "subagent-start", "subagent-stop", "session-end", "pre-compact", "activity", "prompt", "reply")
 # 7.7, the overlay in agents other than Claude Code: "prompt" is the human's request (Cursor beforeSubmitPrompt, Copilot
 # userPromptSubmitted, Gemini CLI BeforeAgent: each sends it as `prompt`), "reply" the agent's final text of a turn
 # (Cursor afterAgentResponse: `text`). Gemini CLI's AfterAgent is a "stop" whose final text is `prompt_response`.
-HANDOFF_EVENTS = ("stop", "interrupt", "session-end", "pre-compact")      # they only (re)write AgentKit/.local/handoff.md
+HANDOFF_EVENTS = ("stop", "interrupt", "stop-failure", "session-end", "pre-compact")      # they only (re)write AgentKit/.local/handoff.md
 # subagent lifecycle payloads: Claude SubagentStart/Stop {agent_id, agent_type}; Cursor subagentStart/Stop
 # {subagent_type, task, ...}; Copilot subagentStart {agentName, agentDisplayName}, subagentStop {agentId, agentType,
 # agentName}. Gemini CLI has no subagent hook event.
@@ -1954,7 +1954,7 @@ def _ps_slashes(call, targets):
     return [(v, t.replace("\\", "/") if isinstance(t, str) else t) for v, t in targets]
 
 
-def shell_write_targets(command, cwd=None, _depth=0, where=None, powershell=False):
+def shell_write_targets(command, cwd=None, _depth=0, where=None, powershell=False, include_also=True):
     """[(verb, path)] of the files a shell command line writes or deletes, as far as a tokenizer can tell: the
     target of > and >> redirections (in any shell's form), the destination of cp/mv/install/ln (and, when it is a
     folder, the file each source becomes inside it), the sources of mv/move (they leave their place: a delete), every
@@ -2041,7 +2041,8 @@ def shell_write_targets(command, cwd=None, _depth=0, where=None, powershell=Fals
                 own = [(_PS_PIPE_WRITERS[verb], "$_")]
             found.extend(own)
         for verb0, target0 in found:
-            for place in [prefix] + [a for a in also if a != prefix]:
+            places = [prefix] + ([a for a in also if a != prefix] if include_also else [])
+            for place in places:
                 verb, target = verb0, target0
                 if place and not os.path.isabs(target) and not target.startswith(("$", "(")) and \
                         not re.match(r"^[A-Za-z]:", target):
@@ -2158,12 +2159,13 @@ HOOK_AGENTS = {
     # (Windows; tools-reference#powershell-tool) sends its command in tool_input.command like Bash, and so does the
     # Monitor tool (a command run in the background; a WebSocket watch has no command).
     "claude": {
-        "tools": {"Edit": "edit", "Write": "edit", "MultiEdit": "edit", "NotebookEdit": "edit", "Bash": "shell",
+        "tools": {"Edit": "edit", "Write": "edit", "NotebookEdit": "edit", "Bash": "shell",
                   "PowerShell": "shell", "Monitor": "shell", "Read": "read", "Glob": "read", "Grep": "read"},
         "tool_key": "tool_name", "input_key": "tool_input", "response_key": "tool_response",
         "path_keys": ("file_path", "notebook_path", "path"), "command_key": "command",
         "subagent_keys": ("agent_id",), "who_keys": ("agent_type", "agent_id"), "role_key": "agent_type",
-        "session_key": "session_id", "cwd_key": "cwd", "format": "claude", "native_ask": True, "attribution": True,
+        "session_key": "session_id", "cwd_key": "cwd", "format": "claude", "native_ask": True,
+        "ask_unknown_path": True, "attribution": True,
     },
     # Cursor (cursor.com/docs/agent/hooks): preToolUse {tool_name, tool_input, cwd}, afterFileEdit {file_path, edits},
     # afterShellExecution {command, output}; the event name comes on the command line (--cursor-event).
@@ -2193,8 +2195,9 @@ HOOK_AGENTS = {
                   "grep": "read", "rg": "read"},
         "tool_key": "toolName", "input_key": "toolArgs", "response_key": "toolResult",
         "path_keys": ("path", "file_path", "filePath", "file", "filename"), "command_key": "command",
-        "subagent_keys": ("agentId",), "who_keys": ("agentType", "agentId"), "session_key": "sessionId",
-        "cwd_key": "cwd", "format": "copilot", "native_ask": True, "attribution": True,
+        "subagent_keys": ("agentId",), "who_keys": ("agentType", "agentId"), "role_key": "agentType",
+        "session_key": "sessionId", "cwd_key": "cwd", "format": "copilot", "native_ask": True,
+        "ask_unknown_path": True, "attribution": True,
     },
     # Google Antigravity: the App, the IDE and the agy CLI (antigravity.google/docs/hooks). camelCase payload; the
     # tool is in toolCall.name and its arguments in toolCall.args ("call_key"), with argument names that start with a
@@ -2449,6 +2452,9 @@ class HookCall(object):
                 # of its tools an edit)
                 inner = self.mcp_tool if self.mcp_server else ""
                 self.kind = _guess_tool_kind(inner or self.tool, self.input, spec)
+                if self.mcp_server and not self.editor_tool and self.kind == "edit" and \
+                        not _mcp_looks_local_fs(inner or self.tool):
+                    self.kind = "mcp"
                 if self.kind == "other" and self.mcp_server:
                     self.kind = "mcp"
         self.command = ""
@@ -2481,10 +2487,11 @@ class HookCall(object):
                 str(self.input.get("Action") or "").lower() == "send_input" and self.input["Input"].strip():
             self.kind, self.command = "shell", self.input["Input"]
         self.paths = []
-        for key in spec["path_keys"]:
-            value = self.input.get(key)
-            if isinstance(value, str) and value.strip():
-                self.paths.append(value.strip())
+        if not self.mcp_server or self.editor_tool or self.kind == "edit":
+            for key in spec["path_keys"]:
+                value = self.input.get(key)
+                if isinstance(value, str) and value.strip():
+                    self.paths.append(value.strip())
         # 6.9: a patch (Copilot's apply_patch, and any tool that hands over one): the files it adds, changes, deletes
         # or moves, from its own "*** Update File: <path>" lines.
         # 7.1: per file, what the call does to it when that is not a plain write: "rm" (it deletes the file) or
@@ -2503,29 +2510,39 @@ class HookCall(object):
                     self.paths.append(path)
                 if verb:
                     self.path_verbs[path] = verb
-        # 6.9: a file tool of another MCP server (Serena, JetBrains, a filesystem server) names its file in its own
-        # words: relative_path, pathInProject, destination. Every short text argument whose name says file, path,
-        # source, target or destination is judged. 7.1: also from/to, src/dst and uri, and for EVERY tool of such a
-        # server whose own name does not read as a read (insert_after_symbol, reformat_file, update_file: a tool
-        # counts as "may change files" unless its name clearly only reads); file:// in front is taken off.
+        # 6.9 / 7.1 / 10.55 (M13): a file/code-edit tool of another MCP server (Serena, JetBrains, a filesystem server)
+        # names its file in its own words (relative_path, pathInProject, destination, from/to, src/dst, uri).
+        # Do NOT flip generic `path`/`target`/`source`/`to`/`from`/`uri` on non-editor, non-filesystem MCP servers
+        # (e.g. GitHub PRs, Slack, Jira, Browser, URLs) into local "edit" calls unless the tool name looks like a local
+        # filesystem/code writer or the value is a file:// URI.
         own = self.mcp_tool or self.tool
         may_change = bool(self.mcp_server) and not self.editor_tool and (
             self.kind == "edit" or (self.kind == "mcp" and not readonly_mcp_reads(own, self.mcp_server)))
         if may_change:
+            is_fs_tool = (self.kind == "edit") or _mcp_looks_local_fs(own)
             moving = bool(re.search(r"move|rename", own, re.I))
             copying = bool(re.search(r"copy|duplicate", own, re.I)) and not moving
             found, dest = [], ""
             for key, value in sorted(self.input.items()):
+                kstr = str(key)
                 if not (isinstance(value, str) and value.strip() and "\n" not in value and len(value) < 1024 and
-                        re.search(r"file|path|dest|target|source|uri$|^(?:from|to|src|dst)$", str(key), re.I)):
+                        re.search(r"file|path|dest|target|source|uri$|^(?:from|to|src|dst)$", kstr, re.I)):
                     continue
-                value = re.sub(r"^file://(?:localhost)?(?=/)", "", value.strip())
-                is_dest = bool(re.search(r"dest|target|^to$|^dst$|new", str(key), re.I))
-                if copying and not is_dest and re.search(r"source|^src|^from", str(key), re.I):
+                val_s = value.strip()
+                # Skip non-file URLs (https://, http://, ws://, mailto:, etc.)
+                if re.match(r"^[a-z][a-z0-9+.-]{1,15}:(?://|[^/\\])", val_s, re.I) and \
+                        not re.match(r"^file://", val_s, re.I) and not re.match(r"^[A-Za-z]:[/\\]", val_s):
+                    continue
+                is_file_uri = bool(re.match(r"^file://", val_s, re.I))
+                if not is_fs_tool and not is_file_uri:
+                    continue
+                val_s = re.sub(r"^file://(?:localhost)?(?=/)", "", val_s, flags=re.I)
+                is_dest = bool(re.search(r"dest|target|^to$|^dst$|new", kstr, re.I))
+                if copying and not is_dest and re.search(r"source|^src|^from", kstr, re.I):
                     continue        # a copy only reads its source
-                found.append((value, is_dest))
+                found.append((val_s, is_dest))
                 if is_dest and not dest:
-                    dest = value
+                    dest = val_s
             for value, is_dest in found:
                 if value not in self.paths:
                     self.paths.append(value)
@@ -2582,7 +2599,7 @@ class HookCall(object):
         self.knows_subagent = bool(spec["subagent_keys"])
         self.conversation_id = str(self.payload.get("conversationId") or "").strip()
         self.root_conversation_id = str(self.payload.get("rootConversationId") or "").strip()
-        self.agent_id = str(self.payload.get("agent_id") or "").strip()
+        self.agent_id = str(self.payload.get("agent_id") or self.payload.get("agentId") or "").strip()
         self.child_id = ""
         if agent == "antigravity" and self.root_conversation_id:
             # 10.46: Antigravity App 2.38+ / CLI 1.5.22+ send both conversationId and rootConversationId on every
@@ -2599,7 +2616,12 @@ class HookCall(object):
         self.who = ""
         for key in spec["who_keys"]:
             if isinstance(self.payload.get(key), str) and self.payload[key]:
-                self.who = self.payload[key]
+                val_w = self.payload[key].strip()
+                # 10.55 (M31): `claude --agent <custom>` sets agent_type on the main session without agent_id.
+                # Only treat a non-uak-* agent_type as a subagent actor when subagent_keys confirm it is a subagent.
+                if spec["subagent_keys"] and not self.subagent and key == spec.get("role_key") and not self.role:
+                    continue
+                self.who = val_w
                 break
         if event.startswith("subagent"):        # hosts name the subagent in different fields
             self.who = ""                       # never the run id: the host's unnamed helpers stay unnamed
@@ -2614,7 +2636,7 @@ class HookCall(object):
         raw_s = str(raw_session or "").strip()
         if "/" in raw_s:
             raw_s = raw_s.rsplit("/", 1)[-1] or raw_s
-        self.session = raw_s[:16]
+        self.session = re.sub(r"[\r\n\t]", "", raw_s)[:128]
         cwd = self.payload.get(spec["cwd_key"])
         if not cwd and spec.get("cwd_list_key"):        # Antigravity before agy 1.5.4: only workspacePaths
             cwd = self.payload.get(spec["cwd_list_key"])
@@ -2967,6 +2989,33 @@ def _guess_tool_kind(tool, tool_input, spec):
     if spec["command_key"] in tool_input and not any(k in tool_input for k in spec["path_keys"]):
         return "shell"
     return "other"
+
+
+def _mcp_looks_write(tool):
+    """True when an MCP tool's own name looks like a create/edit/write/delete/move mutator (local or remote)."""
+    name = (tool or "").lower()
+    if re.search(r"edit|write|create|patch|replace|notebook", name):
+        return True
+    base = re.split(r"__|/|\.", name)[-1]
+    return bool(re.search(r"move|rename|copy|delete|remove|unlink|trash", name) and
+                not re.match(r"(?:list|get|read|view|search|find|show|describe|count|query|stat)", base))
+
+
+def _mcp_looks_local_fs(tool):
+    """True when a non-editor MCP tool's name looks like a local filesystem or code writer (not a remote SaaS
+    entity mutator like create_issue, update_pr, move_ticket, delete_comment)."""
+    own = tool or ""
+    fs_verb = bool(re.search(
+        r"(?:write|edit|patch|diff|insert|replace|delete|remove|unlink|trash|move|rename|copy|duplicate|"
+        r"reformat|format|create_text|create_file|create_dir|update_file|save|touch|mkdir|chmod|chown|symlink|apply_patch)",
+        own, re.I))
+    fs_noun = bool(re.search(r"(?:file|dir|folder|path|buffer|code|symbol|line|content|text|document)", own, re.I))
+    remote_entity = bool(re.search(
+        r"(?:pull_request|merge_request|\bpr\b|issue|comment|message|channel|email|mail|thread|ticket|card|"
+        r"board|page|event|meeting|calendar|user|member|team|repo|branch|release|workflow|deployment|tab|"
+        r"cookie|url|bookmark|note|task|reminder|alert|webhook|navigate|click|tweet)",
+        own, re.I))
+    return fs_verb and not (remote_entity and not fs_noun)
 
 
 # ---- read-only roles (code-reviewer, kit-doctor and any role setup made read-only) -----------------------------------

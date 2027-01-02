@@ -4927,8 +4927,8 @@ READONLY_WALLS = {
     # stops it. Active Antigravity tool names: read_file + run_command (hooks keep shell read-only).
     ".agents/agents": [("tools", "only", ["read_file", "run_command"]), ("inheritMcp", "is", "false")],
     ".devin/agents": [("allowed-tools", "only", ["read", "grep", "glob"])],
-    ".opencode/agents": [("permission", "has", ["edit: deny", "task: deny"])],
-    ".kilo/agents": [("permission", "has", ["edit: deny", "task: deny"])],
+    ".opencode/agents": [("permission", "has", ["edit: deny", "bash: deny", "task: deny"])],
+    ".kilo/agents": [("permission", "has", ["edit: deny", "bash: deny", "task: deny"])],
     ".kiro/agents": [("tools", "only", ["read"]), ("excludedTools", "has", ["subagent"])],
     ".junie/agents": [("tools", "only", ["Read", "Glob", "Grep"])],
     ".factory/droids": [("tools", "is", "read-only")],
@@ -5522,7 +5522,7 @@ def t_versioned_team_files_git():
     deny = (local.get("permissions") or {}).get("deny") or []
     check("7a D7: Claude Code's hooks and permission entries are in .claude/settings.local.json (listed in the local "
           "ignore list), the note says installed for Claude Code",
-          "PreToolUse" in (local.get("hooks") or {}) and "Edit(.claude/settings.local.json)" in deny and
+          "PreToolUse" in (local.get("hooks") or {}) and "Edit(/.claude/settings.local.json)" in deny and
           "Edit(**/*.uasset)" in deny and "/.claude/settings.local.json" in
           read(os.path.join(proj, ".git", "info", "exclude")) and "Tool hooks installed for Claude Code" in out and
           "settings.local.json" in rule, json.dumps(local)[:500] + out[-1500:])

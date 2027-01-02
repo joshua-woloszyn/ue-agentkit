@@ -246,7 +246,7 @@ check "A hook denies editing the graph plugin" "grep -q 'deny' '$A/hook.out' && 
 # --- review-fix checks ---
 check "A hook commands use sh prefix" "grep -q '\${CLAUDE_PROJECT_DIR}.*exec sh \\\\\"\$d/AgentKit/tools/uak\\\\\" hook pre-tool' '$A/.claude/settings.json' && grep -q '\${GEMINI_PROJECT_DIR}.*exec sh \\\\\"\$d/AgentKit/tools/uak\\\\\" hook' '$A/.gemini/settings.json'"
 check "A launchers executable" "test -x '$A/AgentKit/tools/uak' && test -x '$A/AgentKit/agentkit'"
-check "A settings.json denies its own edit" "grep -q 'Edit(.claude/settings.json)' '$A/.claude/settings.json'"
+check "A settings.json denies its own edit" "grep -q 'Edit(/.claude/settings.json)' '$A/.claude/settings.json'"
 hook pre-tool '{"session_id":"s1","cwd":"'"$A"'","tool_name":"Bash","tool_input":{"command":"git status; cp /tmp/x.uasset Content/Hacked.uasset && git push"}}'
 check "A chained: deny wins over ask" "grep -q 'permissionDecision.: .deny' '$A/hook.out'"
 hook pre-tool '{"session_id":"s1","cwd":"'"$A"'","tool_name":"Bash","tool_input":{"command":"p4 -c myws submit -d x"}}'

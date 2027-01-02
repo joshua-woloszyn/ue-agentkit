@@ -1216,20 +1216,20 @@ class HookPolicy(object):
     Edit tools and shell write targets go through the same classify_path, so no wall depends on which tool
     touched the file. Precedence: deny before ask before allow, over every path and rule that applies."""
 
-    def __init__(self, project):
+    def __init__(self, project, light=False):
         self.p = project
         self._project_real = os.path.realpath(project.dir)
         self.project_dir = os.path.normcase(self._project_real)
-        root = project.engine_root_hint()
+        root = "" if light else project.engine_root_hint()
         self.engine_root = os.path.normcase(os.path.realpath(root)) if root else ""
         self.autonomy = str(cfg_get(project.config, "autonomy") or "balanced").lower()
         self.delegation = str(cfg_get(project.config, "delegation") or "flexible").lower()
         sa = str(cfg_get(project.config, "spawn_agents") or "ask").strip().lower()
         self.spawn_agents = sa if sa in ("never", "ask", "always") else "ask"
-        self.specialist_roles = self._load_specialist_roles(project)
+        self.specialist_roles = frozenset() if light else self._load_specialist_roles(project)
         ws = cfg_get(project.config, "workspace") or "."
         self.workspace = os.path.normcase(os.path.realpath(os.path.join(project.dir, str(ws))))
-        self.vcs_kind = project_vcs_kind(project)
+        self.vcs_kind = "" if light else project_vcs_kind(project)
         self._wt_cache = {}
         self.main_repo_root = self._find_git_root(getattr(project, "main_dir", project.dir))
         self._editor_servers = None
@@ -1241,11 +1241,14 @@ class HookPolicy(object):
         # them (the files and the accepted copy together, the stricter of the two)
         self.rules = effective_rules(project)
         self.switches = self.rules["states"]
-        mine = self.rules["lists"]
-        self.never_touch = [(t, f) for t in mine["never_touch"] for f in custom_path_pattern(t)]
-        self.ask_first = [(t, f) for t in mine["ask_first"] for f in custom_path_pattern(t)]
-        self.never_run = [e for e in (custom_command_entry(t) for t in mine["never_run"]) if e]
-        self.ask_before_run = [e for e in (custom_command_entry(t) for t in mine["ask_before_run"]) if e]
+        if light:
+            self.never_touch = self.ask_first = self.never_run = self.ask_before_run = []
+        else:
+            mine = self.rules["lists"]
+            self.never_touch = [(t, f) for t in mine["never_touch"] for f in custom_path_pattern(t)]
+            self.ask_first = [(t, f) for t in mine["ask_first"] for f in custom_path_pattern(t)]
+            self.never_run = [e for e in (custom_command_entry(t) for t in mine["never_run"]) if e]
+            self.ask_before_run = [e for e in (custom_command_entry(t) for t in mine["ask_before_run"]) if e]
         self._glob_budget = [24, time.time() + 0.4]     # wildcards looked up on disk per call, and until when
         self.rules_dir = os.path.normcase(os.path.realpath(hook_rules_dir(project)))
         self.rules_file = os.path.normcase(os.path.realpath(custom_rules_path(project)))
@@ -1977,10 +1980,10 @@ class HookPolicy(object):
         if not call.mcp_server:
             return ("", "", "")
         proj_srvs = self.editor_servers(call.cwd)
-        user_srvs = self.user_editor_servers(call)
         raw_tool = str(call.tool or "")
         low_tool = raw_tool.lower()
         if call.format in ("gemini", "antigravity") and low_tool.startswith("mcp_"):
+            user_srvs = self.user_editor_servers(call)
             raw_rest = raw_tool[4:]
             low_rest = raw_rest.lower()
             cands = []
@@ -2003,6 +2006,7 @@ class HookPolicy(object):
             return (call.mcp_server, tool, "project")
         if editor_server_name(call.mcp_server):
             return (call.mcp_server, tool, "name")
+        user_srvs = self.user_editor_servers(call)
         if key in user_srvs:
             return (call.mcp_server, tool, "user")
         return ("", "", "")
@@ -3118,7 +3122,7 @@ class HookPolicy(object):
         if readonly_mcp_editor_tool(tool):
             return "deny", ("%s may use the MCP server %s only to read, but %s is a tool of the Unreal editor's MCP "
                             "server, and the editor stays closed to read-only roles.%s" % (role, server, tool, tail))
-        if call.kind == "edit":
+        if call.kind == "edit" or _mcp_looks_write(tool):
             return "deny", ("%s may use the MCP server %s only to read (the owner allowed it at setup), and %s looks "
                             "like it creates or changes something there, which a read-only role never does. Report "
                             "what should change to the Director instead (agent-safety)." % (role, server, tool))
@@ -3171,6 +3175,9 @@ class HookPolicy(object):
             granted = self.readonly_mcp_grant(call, role)
             if granted:
                 return granted
+            if _mcp_looks_write(call.mcp_tool or call.tool):
+                return "deny", ("%s: %s of the MCP server %s looks like it creates or changes something, which a "
+                                "read-only role never does.%s" % (who, call.mcp_tool or call.tool, call.mcp_server, tail))
             # not the editor's server as far as the project's MCP config says: the hook cannot know whether this
             # tool changes anything, so a read-only role does not call it on its own
             allowed = self.readonly_mcp_names()
@@ -3348,6 +3355,29 @@ class HookPolicy(object):
                                 "(agent-safety)." % (who, call.tool))
             return None
 
+        if low == "taskstop":
+            if ro or hk:
+                who = ro or hk
+                return "deny", ("%s cannot stop background tasks or agents (TaskStop): report back to the Director "
+                                "instead (agent-safety)." % who)
+            if is_child:
+                tid = _norm_actor_id(inp.get("task_id") or inp.get("taskId") or inp.get("id") or
+                                     inp.get("agent_id") or "")
+                own_aid = _norm_actor_id(getattr(call, "actor_id", ""))
+                if tid and tid != own_aid and _find_child(_read_subagents(self.p), tid):
+                    who = call.who or "this subagent"
+                    return "deny", ("%s cannot stop another subagent (`%s`) with TaskStop: only the Director manages "
+                                    "subagents (agent-safety)." % (who, tid))
+            return None
+
+        if low == "enterworktree":
+            if is_child or ro or hk:
+                who = ro or hk or call.who or "this subagent"
+                return "deny", ("%s cannot create or enter git worktrees (EnterWorktree): report back to the Director "
+                                "instead (agent-safety)." % who)
+            return "ask", ("EnterWorktree creates an isolated git worktree of this repository: the human decides "
+                           "(agent-safety).")
+
         if low == "manage_subagents":
             action = str(inp.get("Action") or inp.get("action") or "").strip().lower()
             if action in ("kill", "kill_all") and (is_child or ro or hk):
@@ -3383,7 +3413,8 @@ class HookPolicy(object):
                 return best if best[0] else None
             return None
 
-        if low in ("schedule", "create_trigger", "update_trigger", "delete_trigger", "run_workflow"):
+        if low in ("schedule", "create_trigger", "update_trigger", "delete_trigger", "run_workflow",
+                   "croncreate", "remotetrigger", "schedulewakeup"):
             if is_child or ro or hk:
                 who = ro or hk or call.who or "this subagent"
                 return "deny", ("%s cannot schedule, change, or delete tasks or run workflows (%s): report back to "
@@ -4193,6 +4224,11 @@ def hook_host_states(project):
             user = claude_user_settings()
             docs = [claude_settings_doc(user)] + docs
             named = ["%s (your own Claude Code settings, which count for every project)" % user] + named
+        elif agent == "qwen":
+            qpath = os.path.join(os.path.expanduser("~"), ".qwen", "settings.json")
+            if os.path.isfile(qpath):
+                docs = [_hooks_doc(qpath)] + docs
+                named = ["%s (your own Qwen Code settings, which count for every project)" % qpath] + named
         elif agent == "antigravity":
             gpath = os.path.join(os.path.expanduser("~"), ".gemini", "config", "hooks.json")
             if os.path.isfile(gpath):
@@ -4517,6 +4553,8 @@ def _hook_failed_answer(agent, event, what, unreadable=False):
         print(json.dumps({"permissionDecision": "ask", "permissionDecisionReason": reason}))
     elif event == "pre-tool" and fmt == "antigravity":
         print(json.dumps({"decision": "force_ask", "reason": reason}))
+    elif fmt == "cursor" and event == "prompt":
+        print('{"continue": true}')
     elif fmt in EMPTY_JSON_FORMATS:
         print("{}")
     sys.stdout.flush()
