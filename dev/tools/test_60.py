@@ -24037,6 +24037,373 @@ def t_1055_wave4_skills_and_reports():
           (rc59, "project_dir" in vc59, "sessions --clean" in hk_role, ctx_text[:300]))
 
 
+def t_1055_wave5_editor_and_impact():
+    """Wave 5 regressions: Win32 popup classifier & verified focus (M20/O3), cleanup log scoping & foreground runs
+    & EXIT_FAIL & --reopen --json & CREATE_NO_WINDOW (M21/M38a/M39e), cross-project process matching (M22),
+    Bridge game-thread flush_log & _LogCapture & screenshot stall/wait (M23/M38b), Graph plugin UE 5.0/ArrangeGraph
+    (M38c), native uak test & editor close McpDropped & McpProxy locking (M39j/l), impact C++ parser & _LocalLock
+    (M42/O13)."""
+    print("\n== 10.55 wave 5: editor automation, process safety, bridge, graph & impact")
+    import inspect
+    import threading
+    import types
+
+    uak = load("uak_w5", os.path.join(SRC, "content", "runtime", "uak.py"))
+    proj, env = new_project("p_w5")
+    rc0, _ = setup(proj, env, ["--yes", "--agents", "claude"], engine=E57)
+    check("W5-0 setup succeeds", rc0 == 0, rc0)
+    p_obj = uak.Project(proj)
+    p_obj.config["editor_link"] = "bridge"
+    p_obj.config.setdefault("editor", {})["link"] = "bridge"
+
+    # W5-1 (M20/O3): _classify_project_windows handles startup dialogs & excludes floating non-modal asset editors
+    proc_map = {1001: {"pid": 1001, "name": "UnrealEditor.exe", "role": "editor"}}
+    # Startup-only Slate dialog must NOT be elected as main_windows[pid]; must show up as slate_popup
+    res_startup = uak._classify_project_windows([
+        {"hwnd": 101, "pid": 1001, "process": "UnrealEditor.exe", "role": "editor",
+         "class_name": "UnrealWindow", "title": "Missing MyGame Modules", "owner_hwnd": 0,
+         "enabled": True, "hung": False, "style": 0x14CF0000, "rect": [100, 100, 620, 340]},
+    ], proc_map, project_name="MyGame")
+    # Floating Blueprint/Material editor alongside enabled main Unreal Editor must be excluded;
+    # modal/dialog-titled Slate popups and Win32 dialogs remain detected.
+    res_float = uak._classify_project_windows([
+        {"hwnd": 200, "pid": 1001, "process": "UnrealEditor.exe", "role": "editor",
+         "class_name": "UnrealWindow", "title": "MyGame - Unreal Editor", "owner_hwnd": 0,
+         "enabled": True, "hung": False, "style": 0x14CF0000, "rect": [0, 0, 1920, 1080]},
+        {"hwnd": 201, "pid": 1001, "process": "UnrealEditor.exe", "role": "editor",
+         "class_name": "UnrealWindow", "title": "BP_Hero", "owner_hwnd": 0,
+         "enabled": True, "hung": False, "style": 0x14CF0000, "rect": [200, 100, 1300, 820]},
+        {"hwnd": 202, "pid": 1001, "process": "UnrealEditor.exe", "role": "editor",
+         "class_name": "UnrealWindow", "title": "Save Content", "owner_hwnd": 0,
+         "enabled": True, "hung": False, "style": 0x14CF0000, "rect": [300, 200, 900, 600]},
+        {"hwnd": 203, "pid": 1001, "process": "UnrealEditor.exe", "role": "editor",
+         "class_name": "UnrealWindow", "title": "Small Prompt", "owner_hwnd": 0,
+         "enabled": True, "hung": False, "style": 0x14C80000, "rect": [400, 300, 720, 480]},
+    ], proc_map, project_name="MyGame")
+    focus_src = inspect.getsource(uak._win_focus_hwnd)
+    perf_src = inspect.getsource(uak._win_popup_perform)
+    term_src = inspect.getsource(uak._terminate_pid)
+    check("W5-1 (M20/O3/M39e) window classifier, verified focus before blind input, and CREATE_NO_WINDOW on taskkill",
+          not res_startup["main_windows"] and len(res_startup["popups"]) == 1 and
+          res_startup["popups"][0]["kind"] == "slate_popup" and
+          res_float["main_windows"][1001]["hwnd"] == 200 and
+          sorted(w["hwnd"] for w in res_float["popups"]) == [202, 203] and
+          "GetForegroundWindow" in focus_src and "focus_failed" in perf_src and
+          "CREATE_NO_WINDOW" in term_src,
+          (res_startup, [w["hwnd"] for w in res_float["popups"]]))
+
+    # W5-2 (M22): cross-project process matching (no basename fallback on full .uproject; full path for CrashReportClient)
+    u_a = os.path.join(proj, os.path.basename(p_obj.uproject))
+    other_u = "/tmp/other_branch_dir/" + os.path.basename(p_obj.uproject)
+    other_crash = os.path.join(WORK, "other_branch_crash")
+    os.makedirs(other_crash, exist_ok=True)
+    write(os.path.join(other_crash, "CrashContext.runtime-xml"),
+          "<FGenericCrashContext><RuntimeProperties><GameName>UE-%s</GameName>"
+          "<CommandLine>\"/tmp/other_branch_dir/%s\"</CommandLine></RuntimeProperties></FGenericCrashContext>"
+          % (p_obj.name, os.path.basename(p_obj.uproject)))
+    mine_crash = os.path.join(WORK, "mine_appdata_crash")
+    os.makedirs(mine_crash, exist_ok=True)
+    write(os.path.join(mine_crash, "CrashContext.runtime-xml"),
+          "<FGenericCrashContext><RuntimeProperties><GameName>UE-%s</GameName>"
+          "<CommandLine>\"%s\"</CommandLine></RuntimeProperties></FGenericCrashContext>"
+          % (p_obj.name, u_a))
+    check("W5-2 (M22) cmdline_mentions_project & _crash_dir_matches_project reject other-branch same-name projects",
+          uak.cmdline_mentions_project('UnrealEditor.exe "%s"' % u_a, u_a) and
+          uak.cmdline_mentions_project('UnrealEditor.exe %s' % os.path.basename(u_a), u_a) and
+          not uak.cmdline_mentions_project('UnrealEditor.exe "%s"' % other_u, u_a) and
+          not uak.cmdline_mentions_project('UnrealEditor.exe -project="%s"' % other_u, u_a) and
+          not uak._crash_dir_matches_project('CrashReportClientEditor.exe "%s"' % other_crash, p_obj) and
+          not uak._crash_dir_matches_project('CrashReportClientEditor.exe "/tmp/other/%s/Saved/Crashes/UECC-1"' % p_obj.name, p_obj) and
+          uak._crash_dir_matches_project('CrashReportClientEditor.exe "%s"' % mine_crash, p_obj),
+          (u_a, other_u))
+
+    # W5-3 (M21/M38a/M39e): cleanup ignores headless fatal logs & pre-launch fatal logs, protects active foreground runs,
+    # returns EXIT_FAIL (not NameError EXIT_FAILED) on kill failure, and preserves cleanup info under --reopen --json
+    hlog_dir = os.path.join(uak._isolated_userdir(p_obj), "Saved", "Logs")
+    mlog_dir = os.path.join(proj, "Saved", "Logs")
+    os.makedirs(hlog_dir, exist_ok=True)
+    os.makedirs(mlog_dir, exist_ok=True)
+    hlog = os.path.join(hlog_dir, p_obj.name + ".log")
+    mlog = os.path.join(mlog_dir, p_obj.name + ".log")
+    write(hlog, "Log file open\nLogWindows: Error: Fatal error: [File:Headless.cpp] [Line: 10]\n")
+    write(mlog, "Log file open\nLogWindows: Error: Fatal error: [File:OldCrash.cpp] [Line: 20]\n")
+    old_t = time.time() - 300.0
+    os.utime(mlog, (old_t, old_t))
+    # Foreground active-run marker
+    ar_dir = os.path.join(p_obj.local_dir, "active-runs")
+    os.makedirs(ar_dir, exist_ok=True)
+    fg_marker = os.path.join(ar_dir, "%d.json" % os.getpid())
+    write(fg_marker, json.dumps({"pid": 77777, "runner_pid": os.getpid(), "started": time.time()}))
+    orig_win = uak.IS_WINDOWS
+    orig_pid_alive = uak.pid_alive
+    orig_list_all = uak._list_all_unreal_processes
+    orig_inspect = uak._inspect_project_windows
+    orig_term = uak._terminate_pid
+    orig_launch = uak._editor_launch
+    orig_out_result = uak.OUT.result
+    try:
+        uak.IS_WINDOWS = True
+        uak.pid_alive = lambda pid: int(pid) in (os.getpid(), 77777)
+        now_t = time.time()
+        killed_w5 = []
+        uak._terminate_pid = lambda pid, polite_hwnd=None, grace=3.0: (killed_w5.append(pid) or (True, "mock"))
+        uak._inspect_project_windows = lambda procs, project_name="": {"popups": [], "main_windows": {}}
+        # Starting editor (started=now_t > old_t) + active foreground headless (ppid=os.getpid()) + orphan headless
+        uak._list_all_unreal_processes = lambda: [
+            {"pid": 3001, "ppid": 500, "name": "UnrealEditor.exe", "cmdline": '"%s"' % u_a, "started": now_t},
+            {"pid": 3002, "ppid": os.getpid(), "name": "UnrealEditor-Cmd.exe", "cmdline": '"%s" -run=py' % u_a, "started": now_t},
+            {"pid": 3003, "ppid": 99999, "name": "UnrealEditor-Cmd.exe", "cmdline": '"%s" -run=py' % u_a, "started": now_t},
+        ]
+        ctx_w5 = uak.Context(None)
+        ctx_w5._project = p_obj
+        parser = uak.build_parser()
+        rc_c1 = uak.cmd_editor(ctx_w5, parser.parse_args(["editor", "cleanup", "--include-headless"]))
+        killed_c1 = list(killed_w5)
+        killed_w5.clear()
+
+        # Now write a fresh main fatal log AFTER editor started -> 3001 IS detected as crashed_no_window
+        write(mlog, "Log file open\nLogWindows: Error: Fatal error: [File:FreshCrash.cpp] [Line: 30]\n")
+        uak._list_all_unreal_processes = lambda: [
+            {"pid": 3001, "ppid": 500, "name": "UnrealEditor.exe", "cmdline": '"%s"' % u_a, "started": now_t - 5.0},
+        ]
+        # Fail kill -> must return EXIT_FAIL without NameError: EXIT_FAILED
+        uak._terminate_pid = lambda pid, polite_hwnd=None, grace=3.0: (False, "mock_fail")
+        rc_c2 = uak.cmd_editor(ctx_w5, parser.parse_args(["editor", "cleanup"]))
+
+        # Successful kill + --reopen --json -> preserves killed/reopen fields
+        reopen_captured = []
+        uak._terminate_pid = lambda pid, polite_hwnd=None, grace=3.0: (True, "mock")
+        uak._editor_launch = lambda ctx, a, p, **kw: (reopen_captured.append(kw) or uak.EXIT_OK)
+        rc_c3 = uak.cmd_editor(ctx_w5, parser.parse_args(["editor", "cleanup", "--reopen", "--json"]))
+    finally:
+        uak.IS_WINDOWS = orig_win
+        uak.pid_alive = orig_pid_alive
+        uak._list_all_unreal_processes = orig_list_all
+        uak._inspect_project_windows = orig_inspect
+        uak._terminate_pid = orig_term
+        uak._editor_launch = orig_launch
+        uak.OUT.result = orig_out_result
+        if os.path.exists(fg_marker):
+            os.remove(fg_marker)
+    check("W5-3 (M21/M38a/M39e) cleanup protects starting editor & foreground runs, returns EXIT_FAIL on error, keeps --reopen --json data",
+          rc_c1 == uak.EXIT_OK and killed_c1 == [3003] and
+          rc_c2 == uak.EXIT_FAIL and rc_c3 == uak.EXIT_OK and
+          reopen_captured and reopen_captured[0].get("extra_json", {}).get("reopen") is True and
+          len(reopen_captured[0].get("extra_json", {}).get("killed") or []) == 1,
+          (rc_c1, killed_c1, rc_c2, rc_c3, reopen_captured))
+
+    # W5-4 (M39j/M39l): _editor_close handles McpDropped after quit_editor(); _test_in_editor_native checks results & fails on unreadable/0-pass; McpProxy locks initialize
+    orig_client = uak.McpClient
+    orig_resolve = uak.resolve_editor_tool
+    orig_invoke = uak.invoke_editor_tool
+    orig_wait = uak._wait_editor_exit
+    orig_ed_state = uak.editor_state
+    orig_list_p = uak.list_project_unreal_processes
+    try:
+        class _FakeClient(object):
+            def __init__(self, *args, **kwargs):
+                self.url = "http://127.0.0.1:8000/mcp"
+            def initialize(self):
+                pass
+            def list_tools(self):
+                return [{"name": "AutomationTestToolset.RunTests"}, {"name": "AutomationTestToolset.ListTests"}]
+            def call_tool(self, name, args, timeout=None):
+                if name.endswith("ListTests"):
+                    return {"content": [{"type": "text", "text": json.dumps({"tests": ["Project.A"]})}], "isError": False}
+                if name.endswith("RunTests"):
+                    return {"content": [{"type": "text", "text": native_case["summary"]}], "isError": False}
+                if name.endswith("GetTestStatus"):
+                    return {"content": [{"type": "text", "text": native_case["status"]}], "isError": False}
+                if name.endswith("GetTestResults"):
+                    return {"content": [{"type": "text", "text": native_case["results"]}], "isError": False}
+                return {"content": [{"type": "text", "text": "{}"}], "isError": False}
+            def close(self):
+                pass
+
+        uak.McpClient = _FakeClient
+        uak.resolve_editor_tool = lambda c, k: {"tool": "ue_run_python", "style": "bridge", "schema": {}}
+        def _drop_invoke(*args, **kwargs):
+            raise uak.McpDropped("connection closed while reading")
+        uak.invoke_editor_tool = _drop_invoke
+        uak._wait_editor_exit = lambda pids, timeout, main_hwnd=None: "closed"
+        uak.editor_state = lambda p: uak.EditorState(True, [4242], True)
+        uak.list_project_unreal_processes = lambda p: []
+        ctx_cl = uak.Context(None)
+        ctx_cl._project = p_obj
+        parser = uak.build_parser()
+        rc_drop, doc_drop = uak._editor_close(ctx_cl, parser.parse_args(["editor", "close"]), p_obj)
+
+        native_case = {"summary": "done", "status": "idle", "results": ""}
+        rc_unread = uak._test_in_editor_native(ctx_cl, parser.parse_args(["test", "Project.A"]), p_obj, uak.EditorState(True, [4242], True))
+        native_case = {"summary": "passed: 0, failed: 0", "status": "", "results": ""}
+        rc_zero = uak._test_in_editor_native(ctx_cl, parser.parse_args(["test", "Project.A"]), p_obj, uak.EditorState(True, [4242], True))
+        native_case = {"summary": "complete", "status": "", "results": json.dumps({"tests": [{"name": "Project.A", "passed": True}]})}
+        rc_res_ok = uak._test_in_editor_native(ctx_cl, parser.parse_args(["test", "Project.A"]), p_obj, uak.EditorState(True, [4242], True))
+    finally:
+        uak.McpClient = orig_client
+        uak.resolve_editor_tool = orig_resolve
+        uak.invoke_editor_tool = orig_invoke
+        uak._wait_editor_exit = orig_wait
+        uak.editor_state = orig_ed_state
+        uak.list_project_unreal_processes = orig_list_p
+    proxy_src = inspect.getsource(uak.McpProxy.forward)
+    check("W5-4 (M39j/l) _editor_close handles McpDropped cleanly, native uak test fails unreadable/0-pass & reads results, McpProxy locks initialize",
+          rc_drop == uak.EXIT_OK and doc_drop.get("closed") is True and doc_drop.get("method") == "python_quit" and
+          rc_unread == uak.EXIT_FAIL and rc_zero == uak.EXIT_FAIL and rc_res_ok == uak.EXIT_OK and
+          "with self.reinit_lock:" in proxy_src,
+          (rc_drop, doc_drop, rc_unread, rc_zero, rc_res_ok))
+
+    # W5-5 (M23/M38b): Bridge flush_log marshals via dispatcher, _LogCapture flushes before sizing,
+    # _GraphCapture catches post-tick stalls, and ue_graph_screenshot(wait=True) waits on Event off game thread
+    bridge_py = os.path.join(SRC, "content", "bridge_plugin", "Content", "Python")
+    saved_path = list(sys.path)
+    saved_unreal = sys.modules.get("unreal")
+    saved_ab = dict((k, sys.modules[k]) for k in list(sys.modules) if k == "agentkit_bridge" or k.startswith("agentkit_bridge."))
+    try:
+        for k in list(saved_ab):
+            sys.modules.pop(k, None)
+        fake_ue = types.ModuleType("unreal")
+        log_buf = ["stale prior line\n"]
+        flushed_on = []
+        fake_log_file = os.path.join(WORK, "bridge_w5.log")
+        write(fake_log_file, "")
+        def _fake_log_flush():
+            flushed_on.append(threading.current_thread().name)
+            if log_buf:
+                with open(fake_log_file, "a", encoding="utf-8") as fh:
+                    fh.writelines(log_buf)
+                log_buf.clear()
+        fake_ue.log_flush = _fake_log_flush
+        fake_ue.log = lambda m: None
+        fake_ue.log_warning = lambda m: None
+        class _FakeBP(object):
+            def __init__(self, p):
+                self._p = p
+            def get_path_name(self):
+                return self._p
+        class _FakeEAL(object):
+            @staticmethod
+            def load_asset(p):
+                return _FakeBP(p)
+        fake_ue.Blueprint = _FakeBP
+        fake_ue.EditorAssetLibrary = _FakeEAL
+        fake_ue.load_asset = lambda p: _FakeBP(p)
+        fake_cbs = []
+        fake_ue.register_slate_post_tick_callback = lambda fn: (fake_cbs.append(fn) or len(fake_cbs))
+        fake_ue.unregister_slate_post_tick_callback = lambda h: None
+        class _FakeGraphLib(object):
+            @staticmethod
+            def focus_graph(bp, g, z):
+                return json.dumps({"ok": True, "graph": g or "EventGraph", "graph_editor": True})
+            @staticmethod
+            def screenshot_graph(bp, g, path, z):
+                write(path, "PNG")
+                return json.dumps({"ok": True, "path": path})
+        fake_ue.AgentKitGraphLibrary = _FakeGraphLib
+        sys.modules["unreal"] = fake_ue
+        sys.path.insert(0, bridge_py)
+        import agentkit_bridge.tools as btools
+        import agentkit_bridge.mcp_server as bmcp
+
+        disp_calls = []
+        class _FakeDisp(object):
+            def call(self, fn, timeout=None):
+                disp_calls.append(getattr(fn, "__name__", "fn"))
+                return fn()
+
+        bctx = types.SimpleNamespace(
+            project_dir=proj, project_name=p_obj.name, log_dir=os.path.dirname(fake_log_file),
+            bridge_version="test", url="", dispatcher=_FakeDisp(), log_file=lambda: fake_log_file)
+        # 1) tool_log_tail with offset=0 marshals flush through dispatcher
+        tail_out = btools.tool_log_tail(bctx, {"offset": 0, "lines": 50}, None)
+        # 2) _LogCapture flushes stale buffered line before taking offset, so only post-command line is returned
+        log_buf.append("stale before cmd\n")
+        cap = btools._LogCapture(bctx)
+        log_buf.append("from cmd itself\n")
+        cap_lines = cap.lines()
+        # 3) _GraphCapture catches stalled capture whose last_tick went stale after ticks > 0
+        btools._CAPTURE_QUEUE[:] = []
+        btools._CAPTURE_EVENTS.clear()
+        first = btools.tool_graph_screenshot(bctx, {"asset_path": "/Game/BP_A", "graph": "EventGraph", "zoom_to_fit": False}, None)
+        head = btools._CAPTURE_QUEUE[0]
+        head.on_tick(0.016)
+        head.last_tick -= btools.SCREENSHOT_STUCK_SECONDS + 2
+        second = btools.tool_graph_screenshot(bctx, {"asset_path": "/Game/BP_B", "graph": "EventGraph", "zoom_to_fit": False}, None)
+        stall_evicted = os.path.isfile(first["error_path"]) and second["queued"] == 0
+        # 4) wait=True via McpApp._call_tool waits on Event and returns ready=True once Slate ticks run
+        btools._CAPTURE_QUEUE[:] = []
+        btools._CAPTURE_EVENTS.clear()
+        fake_cbs[:] = []
+        app = bmcp.McpApp(btools.build_tools(bctx), dispatcher=_FakeDisp())
+        def _pump_ticks():
+            time.sleep(0.05)
+            for _ in range(5):
+                if fake_cbs:
+                    fake_cbs[-1](0.02)
+        t_pump = threading.Thread(target=_pump_ticks)
+        t_pump.start()
+        wait_res = app._call_tool({"name": "ue_graph_screenshot",
+                                   "arguments": {"asset_path": "/Game/BP_Wait", "graph": "EventGraph",
+                                                 "zoom_to_fit": False, "wait": True}}, "s1")
+        t_pump.join(2)
+        wait_doc = json.loads(wait_res["content"][0]["text"])
+    finally:
+        sys.path[:] = saved_path
+        for k in list(sys.modules):
+            if k == "agentkit_bridge" or k.startswith("agentkit_bridge."):
+                sys.modules.pop(k, None)
+        sys.modules.update(saved_ab)
+        if saved_unreal is None:
+            sys.modules.pop("unreal", None)
+        else:
+            sys.modules["unreal"] = saved_unreal
+    check("W5-5 (M23/M38b) Bridge flush_log marshaled, _LogCapture flushes before offset, post-tick stall evicted, wait=True returns ready=True",
+          "_flush_log_now" in disp_calls and "stale prior line" in tail_out and
+          cap_lines == ["from cmd itself"] and stall_evicted and
+          not wait_res.get("isError") and wait_doc.get("ready") is True and os.path.isfile(wait_doc["path"]),
+          (disp_calls, cap_lines, stall_evicted, wait_doc))
+
+    # W5-6 (M38c): AgentKitGraphLibrary.cpp UE 5.1+ guard & ArrangeGraph fixes
+    cpp_src = read(os.path.join(SRC, "content", "graph_plugin", "Source", "AgentKitGraph", "Private",
+                                "AgentKitGraphLibrary.cpp"))
+    check("W5-6 (M38c) AgentKitGraphLibrary guards PNGCompressImageArray to UE 5.1+ and fixes ArrangeGraph row/pure overlap",
+          "ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 1" in cpp_src and
+          "Visited.Contains(Target)" in cpp_src and "OccupiedY" in cpp_src,
+          "check AgentKitGraphLibrary.cpp")
+
+    # W5-7 (M42/O13): impact_declarations handles UE_DEPRECATED/[[deprecated]] and inline UENUM/USTRUCT scoping; uses _LocalLock
+    hdr = """
+UCLASS()
+class MYGAME_API UE_DEPRECATED(5.3, "Use NewHero") AOldHero : public ACharacter
+{
+    GENERATED_BODY()
+    UENUM()
+    enum class EHeroMode : uint8 { Idle, Combat };
+    UPROPERTY()
+    float Health;
+    USTRUCT()
+    struct [[deprecated("old")]] FHeroSlot
+    {
+        GENERATED_BODY()
+        UPROPERTY()
+        int32 SlotCount;
+    };
+    UFUNCTION()
+    void TakeDamage();
+};
+"""
+    decls = uak.impact_declarations("Source/MyGame/OldHero.h", hdr)
+    by_name = dict((d["cpp"], d) for d in decls)
+    check("W5-7 (M42/O13) impact_declarations parses UE_DEPRECATED/[[deprecated]] & scopes inline UENUM/USTRUCT; _impact_lock removed",
+          not hasattr(uak, "_impact_lock") and
+          by_name.get("AOldHero", {}).get("base") == "ACharacter" and
+          by_name.get("FHeroSlot", {}).get("kind") == "struct" and
+          by_name.get("Health", {}).get("owner_cpp") == "AOldHero" and
+          by_name.get("SlotCount", {}).get("owner_cpp") == "FHeroSlot" and
+          by_name.get("TakeDamage", {}).get("owner_cpp") == "AOldHero",
+          by_name)
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -24082,7 +24449,7 @@ def main():
                t_wave2_runtime_and_backup, t_wave3_setup_json_hooks, t_wave4_rules_and_overlay,
                t_wave5_readonly_editor_mcp, t_plan_options, t_editor_close_restart, t_uak_save,
                t_cleanup_sessions_director_spawn, t_1055_wave1_safety, t_1055_wave2_claude_and_hooks,
-               t_1055_wave3_setup_and_formats, t_1055_wave4_skills_and_reports):
+               t_1055_wave3_setup_and_formats, t_1055_wave4_skills_and_reports, t_1055_wave5_editor_and_impact):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

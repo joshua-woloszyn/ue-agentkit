@@ -1883,7 +1883,8 @@ class McpProxy(object):
 
     def dispatch(self, msg):
         if isinstance(msg, dict) and msg.get("method") == "initialize":
-            self.init_params = msg.get("params")
+            with self.state_lock:
+                self.init_params = msg.get("params")
             self.forward(msg, initialize=True)
             return
         if _request_ids(msg):
@@ -1907,9 +1908,10 @@ class McpProxy(object):
         with self.state_lock:
             self.client.session_id = None
             self.client.protocol_version = None
+            params = self.init_params or {}
         try:
             status, hdrs, msgs = self.client.post({"jsonrpc": "2.0", "id": rid, "method": "initialize",
-                                                   "params": self.init_params or {}}, expect_ids=[rid])
+                                                   "params": params}, expect_ids=[rid])
             resp = _find_response(msgs, rid)
             if resp is None or "error" in resp:
                 return False
@@ -1931,13 +1933,30 @@ class McpProxy(object):
                 answered.add(m.get("id"))
             self.emit(m)
 
-        with self.state_lock:
-            if initialize:
-                self.client.session_id = None
-                self.client.protocol_version = None
-            session_used = self.client.session_id
+        def _do_post():
+            with self.state_lock:
+                if initialize:
+                    self.client.session_id = None
+                    self.client.protocol_version = None
+                session_used_local = self.client.session_id
+            status_local, hdrs_local, msgs_local = self.client.post(msg, on_message=on_message, expect_ids=ids)
+            if initialize and 200 <= status_local < 300:
+                new_ver = None
+                for m in msgs_local:
+                    if _is_response(m) and isinstance(m.get("result"), dict):
+                        new_ver = m["result"].get("protocolVersion") or None
+                with self.state_lock:
+                    self.client.session_id = hdrs_local.get("mcp-session-id") or None
+                    if new_ver is not None:
+                        self.client.protocol_version = new_ver
+            return session_used_local, status_local, hdrs_local, msgs_local
+
         try:
-            status, hdrs, msgs = self.client.post(msg, on_message=on_message, expect_ids=ids)
+            if initialize:
+                with self.reinit_lock:
+                    session_used, status, hdrs, msgs = _do_post()
+            else:
+                session_used, status, hdrs, msgs = _do_post()
         except McpUnreachable as e:
             for rid in ids:
                 self._error(rid, -32000, "unreal-mcp: %s. Is the Unreal Editor running with its MCP server "
@@ -1948,18 +1967,11 @@ class McpProxy(object):
                 if rid not in answered:
                     self._error(rid, -32001, "unreal-mcp: %s" % e.message)
             return
-        if initialize and 200 <= status < 300:
-            new_ver = None
-            for m in msgs:
-                if _is_response(m) and isinstance(m.get("result"), dict):
-                    new_ver = m["result"].get("protocolVersion") or None
-            with self.state_lock:
-                self.client.session_id = hdrs.get("mcp-session-id") or None
-                if new_ver is not None:
-                    self.client.protocol_version = new_ver
         if status >= 300:
+            with self.state_lock:
+                has_init = self.init_params is not None
             if (status == 404 and session_used and not initialize and _retry
-                    and self.init_params is not None and self._reinitialize(session_used)):
+                    and has_init and self._reinitialize(session_used)):
                 return self.forward(msg, _retry=False)
             for m in msgs:
                 if _is_response(m):

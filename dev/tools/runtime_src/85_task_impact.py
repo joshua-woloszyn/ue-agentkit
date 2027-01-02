@@ -658,9 +658,6 @@ _IMPACT_SCRIPT_BEFORE_RX = _rx(r"/script/[a-z0-9_]+\.$", re.I)     # text right 
 _IMPACT_NATIVE_RX = _rx(rb"NativeParentClass\x00.{4}[^'\x00]{0,96}'(/Script/[A-Za-z0-9_]+\.[A-Za-z0-9_]+)'", re.S)
 _IMPACT_ANSI_RUN_RX = _rx(rb"[\x20-\x7e]{2,1024}\x00")
 _IMPACT_MACRO_RX = _rx(r"\b(UCLASS|USTRUCT|UINTERFACE|UENUM|UPROPERTY|UFUNCTION)\s*\(")
-_IMPACT_TYPE_RX = _rx(r"\s*(?:template\s*<[^>]*>\s*)?(class|struct|enum)\s+(?:class\s+|struct\s+)?"
-                             r"(?:[A-Z0-9_]+_API\s+)?(\w+)(?:\s+final)?\s*"
-                             r"(?::\s*(?:public\s+|protected\s+|private\s+)?(?:\w+\s*::\s*)*(\w+))?")
 _IMPACT_MEMBER_END_RX = _rx(r"(\w+)\s*(?:\[[^\]]*\]\s*)?(?::\s*\d+\s*)?$")
 _IMPACT_TYPE_PREFIXES = {"class": "AU", "struct": "F", "interface": "UI"}
 _IMPACT_WIN = []                 # CreateFileW, CloseHandle, open_osfhandle, get_last_error, invalid handle (lazy)
@@ -1103,32 +1100,6 @@ def impact_cache_load(path):
     return obj["packages"], "loaded"
 
 
-def _impact_lock(path, wait=10.0, stale=60.0):
-    """Take a lock file (created exclusively) for one cache save; wait up to `wait` s, and take over a lock older than
-    `stale` s (a run that died). False when it could not be taken: the caller saves anyway, as before locks."""
-    try:
-        ensure_dir(os.path.dirname(path))       # the first save in a new AgentKit/.local/ needs the lock too
-    except OSError:
-        pass
-    end = time.time() + wait
-    while True:
-        try:
-            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-            return True
-        except OSError as e:
-            if e.errno not in (errno.EEXIST, errno.EACCES):
-                return False
-        try:
-            if time.time() - os.path.getmtime(path) > stale:
-                os.remove(path)
-                continue
-        except OSError:
-            pass
-        if time.time() > end:
-            return False
-        time.sleep(0.05)
-
-
 def _impact_drop_stale_temps(path, age=600):
     """Remove temporary cache files left by runs killed during a save (another run's live save rewrites its own about
     every MB, so one untouched for `age` seconds is dead). A file still open on Windows cannot be removed: left as is."""
@@ -1193,6 +1164,145 @@ def _impact_balanced_end(text, i):
     return -1
 
 
+def _impact_skip_cpp_trivia(text, pos, allow_api=False):
+    """Advance `pos` past whitespace, comments, C++ [[...]] attributes, UE_DEPRECATED(...), alignas(...),
+    PRAGMA_*_DEPRECATION_WARNINGS, and (when allow_api=True) *_API export macros."""
+    n = len(text)
+    while pos < n:
+        c = text[pos]
+        if c in " \t\r\n":
+            pos += 1
+            continue
+        if text.startswith("//", pos):
+            nl = text.find("\n", pos + 2)
+            pos = n if nl < 0 else nl + 1
+            continue
+        if text.startswith("/*", pos):
+            end_c = text.find("*/", pos + 2)
+            pos = n if end_c < 0 else end_c + 2
+            continue
+        if text.startswith("[[", pos):
+            end_a = text.find("]]", pos + 2)
+            if end_a >= 0:
+                pos = end_a + 2
+                continue
+        m_attr = re.match(r"(?:UE_DEPRECATED|DEPRECATED|alignas|__declspec)\s*\(", text[pos:])
+        if m_attr:
+            end_p = _impact_balanced_end(text, pos + m_attr.end() - 1)
+            if end_p > pos:
+                pos = end_p
+                continue
+        m_pragma = re.match(r"PRAGMA_(?:DISABLE|ENABLE)_DEPRECATION_WARNINGS\b", text[pos:])
+        if m_pragma:
+            pos += m_pragma.end()
+            continue
+        if allow_api:
+            m_api = re.match(r"[A-Z0-9_]+_API\b", text[pos:])
+            if m_api:
+                pos += m_api.end()
+                continue
+        break
+    return pos
+
+
+def _impact_parse_type_head(text, pos):
+    """Parse a UCLASS/USTRUCT/UINTERFACE/UENUM header starting at `pos` (after the macro's ')').
+    Handles template<...>, *_API, UE_DEPRECATED(...), [[deprecated(...)]] before or after class/struct/enum.
+    Returns (cpp_name, base_name, end_pos) or None."""
+    pos = _impact_skip_cpp_trivia(text, pos, allow_api=False)
+    m_tpl = re.match(r"template\s*<[^>]*>", text[pos:])
+    if m_tpl:
+        pos = _impact_skip_cpp_trivia(text, pos + m_tpl.end(), allow_api=False)
+    m_kw = re.match(r"(class|struct|enum)(?:\s+(?:class|struct))?\b", text[pos:])
+    if not m_kw:
+        return None
+    pos = _impact_skip_cpp_trivia(text, pos + m_kw.end(), allow_api=True)
+    m_name = re.match(r"(\w+)(?:\s+final\b)?", text[pos:])
+    if not m_name:
+        return None
+    cpp = m_name.group(1)
+    pos = _impact_skip_cpp_trivia(text, pos + m_name.end(), allow_api=False)
+    base = ""
+    if pos < len(text) and text[pos] == ":":
+        m_base = re.match(r":\s*(?:public\s+|protected\s+|private\s+)?(?:\w+\s*::\s*)*(\w+)", text[pos:])
+        if m_base:
+            base = m_base.group(1)
+            pos += m_base.end()
+    return cpp, base, pos
+
+
+def _impact_body_span(text, pos):
+    """Find the (open_brace, close_brace) span of a class/struct body starting after its header at `pos`.
+    Returns None for forward declarations (';' before '{'); returns (open, len(text)) if unclosed."""
+    n = len(text)
+    i = pos
+    open_at = -1
+    while i < n:
+        c = text[i]
+        if c == "/" and i + 1 < n:
+            if text[i + 1] == "/":
+                nl = text.find("\n", i + 2)
+                i = n if nl < 0 else nl + 1
+                continue
+            if text[i + 1] == "*":
+                ec = text.find("*/", i + 2)
+                i = n if ec < 0 else ec + 2
+                continue
+        if c in ("'", '"'):
+            q = c
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if c == ";":
+            return None
+        if c == "{":
+            open_at = i
+            break
+        i += 1
+    if open_at < 0:
+        return None
+    depth = 0
+    i = open_at
+    while i < n:
+        c = text[i]
+        if c == "/" and i + 1 < n:
+            if text[i + 1] == "/":
+                nl = text.find("\n", i + 2)
+                i = n if nl < 0 else nl + 1
+                continue
+            if text[i + 1] == "*":
+                ec = text.find("*/", i + 2)
+                i = n if ec < 0 else ec + 2
+                continue
+        if c in ("'", '"'):
+            q = c
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return open_at, i
+        i += 1
+    return open_at, n
+
+
 def _impact_module_of(rel, build_dirs=None):
     """The module a Source file belongs to: the nearest folder above it with a <Module>.Build.cs (build_dirs maps
     lowered folders to module names), else the folder right under Source."""
@@ -1211,7 +1321,7 @@ def _impact_module_of(rel, build_dirs=None):
 def impact_declarations(rel, text, build_dirs=None):
     """Reflected declarations in one C++ file: UCLASS/USTRUCT/UINTERFACE/UENUM types and UPROPERTY/UFUNCTION
     members, each with its reflected name (the A/U/F/I prefix removed the way UHT does), owner, base and line."""
-    out, types = [], []
+    out, types, scopes = [], [], []
     module = _impact_module_of(rel, build_dirs)
     line, at = 1, 0
     for m in _IMPACT_MACRO_RX.finditer(text):
@@ -1225,16 +1335,20 @@ def impact_declarations(rel, text, build_dirs=None):
         line += text.count("\n", at, m.start())
         at = m.start()
         if macro in ("UCLASS", "USTRUCT", "UINTERFACE", "UENUM"):
-            t = _IMPACT_TYPE_RX.match(text, end)
-            if not t:
+            parsed = _impact_parse_type_head(text, end)
+            if not parsed:
                 continue
+            cpp, base, head_end = parsed
             kind = {"UCLASS": "class", "USTRUCT": "struct", "UINTERFACE": "interface", "UENUM": "enum"}[macro]
-            cpp = t.group(2)
             prefixes = _IMPACT_TYPE_PREFIXES.get(kind, "")
             name = cpp[1:] if len(cpp) > 2 and cpp[0] in prefixes and cpp[1].isupper() else cpp
-            decl = {"kind": kind, "cpp": cpp, "name": name, "owner": "", "base": t.group(3) or "",
+            decl = {"kind": kind, "cpp": cpp, "name": name, "owner": "", "base": base,
                     "file": rel, "line": line, "module": module, "pos": m.start()}
             types.append(decl)
+            if kind != "enum":
+                span = _impact_body_span(text, head_end)
+                if span is not None:
+                    scopes.append((span[0], span[1], decl))
             out.append(decl)
             continue
         stop = text.find("(" if macro == "UFUNCTION" else ";", end)
@@ -1250,8 +1364,12 @@ def impact_declarations(rel, text, build_dirs=None):
             name = mm.group(1) if mm else ""
         if not name or name[0].isdigit():
             continue
-        owner = [d for d in types if d["pos"] < m.start()]
-        owner = owner[-1] if owner else None
+        enclosing = [s for s in scopes if s[0] < m.start() < s[1]]
+        if enclosing:
+            owner = max(enclosing, key=lambda s: s[0])[2]
+        else:
+            non_enum = [d for d in types if d["pos"] < m.start() and d["kind"] != "enum"]
+            owner = non_enum[-1] if non_enum else None
         out.append({"kind": "function" if macro == "UFUNCTION" else "property", "cpp": name, "name": name,
                     "owner": owner["name"] if owner else "", "owner_cpp": owner["cpp"] if owner else "",
                     "owner_kind": owner["kind"] if owner else "", "base": "", "file": rel, "line": line,
@@ -2416,23 +2534,17 @@ class ImpactRun(object):
 
     def write_cache(self, skip=()):
         """Save the cache now, under the lock: two runs at once, one merges, writes and renames (skip: merge_saved)."""
-        locked = _impact_lock(self.cache_path + ".lock")
-        try:
-            _impact_drop_stale_temps(self.cache_path)
-            if _impact_stat(self.cache_path) != self.cache_stat:
-                self.merge_saved(self.new_cache, skip)
-            impact_cache_save(self.cache_path, self.new_cache,
-                              lambda done, total: self.progress("cache MB written", done, total))
-            self.cache_stat = _impact_stat(self.cache_path)     # this run's own save: nothing to merge next time
-            self.cache_written, self.cache_changed, self.cache_error = True, False, None
-        except (OSError, IOError) as e:
-            self.cache_error = str(e)
-        finally:
-            if locked:
-                try:
-                    os.remove(self.cache_path + ".lock")
-                except OSError:
-                    pass
+        with _LocalLock(self.cache_path + ".lock", timeout=10.0, best_effort=True, cleanup=True):
+            try:
+                _impact_drop_stale_temps(self.cache_path)
+                if _impact_stat(self.cache_path) != self.cache_stat:
+                    self.merge_saved(self.new_cache, skip)
+                impact_cache_save(self.cache_path, self.new_cache,
+                                  lambda done, total: self.progress("cache MB written", done, total))
+                self.cache_stat = _impact_stat(self.cache_path)     # this run's own save: nothing to merge next time
+                self.cache_written, self.cache_changed, self.cache_error = True, False, None
+            except (OSError, IOError) as e:
+                self.cache_error = str(e)
 
     def save_cache(self, skip=()):
         """Count what was not read, save the cache when it changed, and take the current records outside --under."""

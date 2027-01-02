@@ -834,27 +834,69 @@ def _test_in_editor_native(ctx, a, p, st):
             pass
     finally:
         client.close()
-    blob = "\n".join([summary or "", status or ""])
-    low = blob.lower()
-    def count(words):
+    primary_blob = "\n".join([summary or "", status or ""])
+    full_blob = "\n".join([primary_blob, results or ""])
+
+    def _count_in(text, words):
         for w in words:
-            m = re.search(r'"?%s"?\s*[:=]\s*(\d+)' % w, blob, re.I)
+            m = re.search(r'"?%s"?\s*[:=]\s*(\d+)' % w, text, re.I)
             if m:
                 return int(m.group(1))
         return None
-    failed = count(("failed", "failures", "numfailed", "fail"))
-    passed = count(("passed", "succeeded", "numpassed", "success"))
-    if failed is None and re.search(r"\bfail", low):
+
+    failed = _count_in(primary_blob, ("failed", "failures", "numfailed", "fail"))
+    passed = _count_in(primary_blob, ("passed", "succeeded", "numpassed", "success"))
+    if failed is None:
+        failed = _count_in(results or "", ("failed", "failures", "numfailed", "fail"))
+    if passed is None:
+        passed = _count_in(results or "", ("passed", "succeeded", "numpassed", "success"))
+    if (failed is None or passed is None) and (results or "").strip():
+        try:
+            rdata = json.loads(results)
+            items = rdata if isinstance(rdata, list) else (
+                rdata.get("tests") or rdata.get("results") if isinstance(rdata, dict) else None)
+            if isinstance(items, list) and items:
+                p_cnt, f_cnt, seen = 0, 0, 0
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    if isinstance(item.get("passed"), bool):
+                        seen += 1
+                        p_cnt += 1 if item["passed"] else 0
+                        f_cnt += 0 if item["passed"] else 1
+                    elif isinstance(item.get("succeeded"), bool):
+                        seen += 1
+                        p_cnt += 1 if item["succeeded"] else 0
+                        f_cnt += 0 if item["succeeded"] else 1
+                    else:
+                        st_val = str(item.get("state") or item.get("status") or item.get("result") or "").lower()
+                        if st_val in ("success", "succeeded", "passed", "pass"):
+                            seen += 1
+                            p_cnt += 1
+                        elif st_val in ("fail", "failed", "failure", "error"):
+                            seen += 1
+                            f_cnt += 1
+                if seen:
+                    if passed is None:
+                        passed = p_cnt
+                    if failed is None:
+                        failed = f_cnt
+        except (ValueError, TypeError, AttributeError):
+            pass
+    low = full_blob.lower()
+    if failed is None and re.search(r"\bfail(?:ed|ure|ures)?\b", low):
         failed = -1              # failures mentioned, count unknown
     result = {"filter": filt, "mode": "editor-native", "editor_url": p.editor_url, "tests": chosen,
               "total": len(chosen), "failed": failed, "succeeded": passed, "summary": summary[:4000],
               "status": status[:2000], "results": results[:20000]}
     if failed is None and passed is None:
-        code, reason = EXIT_OK, "the run finished; uak could not read the counts, read the results below"
+        code, reason = EXIT_FAIL, "the run finished, but uak could not verify test pass/fail counts; read the results below"
     elif failed:
         code, reason = EXIT_FAIL, ("%d test(s) failed" % failed) if failed > 0 else "failures reported"
+    elif not passed:
+        code, reason = EXIT_FAIL, "0 tests passed (no verified test passes)"
     else:
-        code, reason = EXIT_OK, "all tests passed"
+        code, reason = EXIT_OK, "%d test(s) passed" % passed
     result["ok"] = code == EXIT_OK
     result["exit_code"] = code
     result["reason"] = reason

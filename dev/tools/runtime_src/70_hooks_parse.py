@@ -157,13 +157,13 @@ def _first_line(path):
         return f.readline(400).decode("utf-8", "replace").strip()
 
 
-def log_fatal_line(project):
+def log_fatal_line(project, include_headless=True):
     """(mtime, key, path, line) for the last fatal line in the newest editor log, or None. An editor that died with
     crash reporting off, or was killed while reporting, leaves no crash folder, only this. The key joins the log's
     first line (the engine writes its open time there) with the fatal line, so the same crash is announced once
     and a later crash in a new log with the same message is announced again."""
     try:
-        path = _pick_log(project, None)
+        path = _pick_log(project, None, include_headless=include_headless)
         if not path:
             return None
         lines = _tail_text_lines(path, _CRASH_LOG_TAIL_BYTES)

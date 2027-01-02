@@ -620,12 +620,26 @@ def run_logged(cmd, log_path, cwd=None, echo=None, timeout=None):
     else:
         kw["start_new_session"] = True
     logf = open(log_path, "wb")
+    run_marker = None
     try:
         try:
             proc = _popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           stdin=subprocess.DEVNULL, **kw)
         except OSError as e:
             raise UakError("could not start %s: %s" % (cmd[0], e), EXIT_ENV)
+
+        # Record live foreground child PID under AgentKit/.local/active-runs/ so `uak editor cleanup --include-headless`
+        # never kills a running foreground `uak test` / `uak py --headless` / `uak check` process.
+        try:
+            log_dir = os.path.dirname(os.path.abspath(log_path))
+            local_parent = os.path.dirname(log_dir)
+            if os.path.basename(log_dir) == "logs" and os.path.basename(local_parent) == ".local":
+                runs_dir = os.path.join(local_parent, "active-runs")
+                ensure_dir(runs_dir)
+                run_marker = os.path.join(runs_dir, "%d.json" % proc.pid)
+                write_json_atomic(run_marker, {"pid": proc.pid, "runner_pid": os.getpid(), "started": time.time()})
+        except OSError:
+            run_marker = None
 
         def pump():
             for raw in iter(proc.stdout.readline, b""):
@@ -658,6 +672,11 @@ def run_logged(cmd, log_path, cwd=None, echo=None, timeout=None):
         reader.join(10)
         return proc.returncode, timed_out
     finally:
+        if run_marker:
+            try:
+                os.remove(run_marker)
+            except OSError:
+                pass
         logf.close()
 
 
@@ -759,31 +778,56 @@ def pid_alive(pid):
 
 
 class _LocalLock(object):
-    """Cross-platform binary advisory file lock under AgentKit/.local/ (never unlinks the lockfile)."""
+    """Cross-platform binary advisory file lock under AgentKit/.local/ (never unlinks unless cleanup=True)."""
 
-    def __init__(self, path, timeout=10.0, best_effort=False):
+    def __init__(self, path, timeout=10.0, best_effort=False, cleanup=False):
         self.path = path
         self.timeout = float(timeout)
         self.best_effort = bool(best_effort)
+        self.cleanup = bool(cleanup)
         self.fp = None
         self.locked = False
 
-    def __enter__(self):
+    def _open_file(self):
+        ensure_dir(os.path.dirname(self.path))
+        fp = open(self.path, "a+b")
+        fp.seek(0, os.SEEK_END)
+        if fp.tell() == 0:
+            fp.write(b"\0")
+            fp.flush()
+        return fp
+
+    def _unlock_close(self, fp, unlock=False):
+        if fp is None:
+            return
+        if unlock:
+            try:
+                if IS_WINDOWS:
+                    import msvcrt
+                    fp.seek(0)
+                    msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+            except (OSError, IOError):
+                pass
         try:
-            ensure_dir(os.path.dirname(self.path))
-            self.fp = open(self.path, "a+b")
-            self.fp.seek(0, os.SEEK_END)
-            if self.fp.tell() == 0:
-                self.fp.write(b"\0")
-                self.fp.flush()
+            fp.close()
         except (OSError, IOError):
-            self.fp = None
-            if self.best_effort:
-                return self
-            raise
+            pass
+
+    def __enter__(self):
         deadline = time.time() + self.timeout
         step = 0
         while True:
+            if self.fp is None:
+                try:
+                    self.fp = self._open_file()
+                except (OSError, IOError):
+                    self.fp = None
+                    if self.best_effort:
+                        return self
+                    raise
             try:
                 if IS_WINDOWS:
                     import msvcrt
@@ -792,14 +836,27 @@ class _LocalLock(object):
                 else:
                     import fcntl
                     fcntl.flock(self.fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if self.cleanup:
+                        # Verify the locked fd is still the directory entry at self.path (prevents unlink races).
+                        try:
+                            st_fd = os.fstat(self.fp.fileno())
+                            st_p = os.stat(self.path)
+                            same = (st_fd.st_ino == st_p.st_ino and st_fd.st_dev == st_p.st_dev)
+                        except OSError:
+                            same = False
+                        if not same:
+                            self._unlock_close(self.fp, unlock=True)
+                            self.fp = None
+                            if time.time() >= deadline:
+                                if self.best_effort:
+                                    return self
+                                raise UakError("timed out waiting for lock %s" % self.path, EXIT_ENV)
+                            continue
                 self.locked = True
                 return self
             except (OSError, IOError):
                 if time.time() >= deadline:
-                    try:
-                        self.fp.close()
-                    except (OSError, IOError):
-                        pass
+                    self._unlock_close(self.fp, unlock=False)
                     self.fp = None
                     if self.best_effort:
                         return self
@@ -809,23 +866,20 @@ class _LocalLock(object):
 
     def __exit__(self, _et, _ev, _tb):
         if self.fp is not None:
-            if self.locked:
+            was_locked = self.locked
+            if was_locked and self.cleanup and not IS_WINDOWS:
                 try:
-                    if IS_WINDOWS:
-                        import msvcrt
-                        self.fp.seek(0)
-                        msvcrt.locking(self.fp.fileno(), msvcrt.LK_UNLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(self.fp.fileno(), fcntl.LOCK_UN)
-                except (OSError, IOError):
+                    os.remove(self.path)
+                except OSError:
                     pass
-                self.locked = False
-            try:
-                self.fp.close()
-            except (OSError, IOError):
-                pass
+            self._unlock_close(self.fp, unlock=was_locked)
+            self.locked = False
             self.fp = None
+            if was_locked and self.cleanup and IS_WINDOWS:
+                try:
+                    os.remove(self.path)
+                except OSError:
+                    pass
 
 
 LOCAL_TEST_REPORTS_KEEP = 20

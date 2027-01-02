@@ -620,12 +620,26 @@ def run_logged(cmd, log_path, cwd=None, echo=None, timeout=None):
     else:
         kw["start_new_session"] = True
     logf = open(log_path, "wb")
+    run_marker = None
     try:
         try:
             proc = _popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           stdin=subprocess.DEVNULL, **kw)
         except OSError as e:
             raise UakError("could not start %s: %s" % (cmd[0], e), EXIT_ENV)
+
+        # Record live foreground child PID under AgentKit/.local/active-runs/ so `uak editor cleanup --include-headless`
+        # never kills a running foreground `uak test` / `uak py --headless` / `uak check` process.
+        try:
+            log_dir = os.path.dirname(os.path.abspath(log_path))
+            local_parent = os.path.dirname(log_dir)
+            if os.path.basename(log_dir) == "logs" and os.path.basename(local_parent) == ".local":
+                runs_dir = os.path.join(local_parent, "active-runs")
+                ensure_dir(runs_dir)
+                run_marker = os.path.join(runs_dir, "%d.json" % proc.pid)
+                write_json_atomic(run_marker, {"pid": proc.pid, "runner_pid": os.getpid(), "started": time.time()})
+        except OSError:
+            run_marker = None
 
         def pump():
             for raw in iter(proc.stdout.readline, b""):
@@ -658,6 +672,11 @@ def run_logged(cmd, log_path, cwd=None, echo=None, timeout=None):
         reader.join(10)
         return proc.returncode, timed_out
     finally:
+        if run_marker:
+            try:
+                os.remove(run_marker)
+            except OSError:
+                pass
         logf.close()
 
 
@@ -759,31 +778,56 @@ def pid_alive(pid):
 
 
 class _LocalLock(object):
-    """Cross-platform binary advisory file lock under AgentKit/.local/ (never unlinks the lockfile)."""
+    """Cross-platform binary advisory file lock under AgentKit/.local/ (never unlinks unless cleanup=True)."""
 
-    def __init__(self, path, timeout=10.0, best_effort=False):
+    def __init__(self, path, timeout=10.0, best_effort=False, cleanup=False):
         self.path = path
         self.timeout = float(timeout)
         self.best_effort = bool(best_effort)
+        self.cleanup = bool(cleanup)
         self.fp = None
         self.locked = False
 
-    def __enter__(self):
+    def _open_file(self):
+        ensure_dir(os.path.dirname(self.path))
+        fp = open(self.path, "a+b")
+        fp.seek(0, os.SEEK_END)
+        if fp.tell() == 0:
+            fp.write(b"\0")
+            fp.flush()
+        return fp
+
+    def _unlock_close(self, fp, unlock=False):
+        if fp is None:
+            return
+        if unlock:
+            try:
+                if IS_WINDOWS:
+                    import msvcrt
+                    fp.seek(0)
+                    msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+            except (OSError, IOError):
+                pass
         try:
-            ensure_dir(os.path.dirname(self.path))
-            self.fp = open(self.path, "a+b")
-            self.fp.seek(0, os.SEEK_END)
-            if self.fp.tell() == 0:
-                self.fp.write(b"\0")
-                self.fp.flush()
+            fp.close()
         except (OSError, IOError):
-            self.fp = None
-            if self.best_effort:
-                return self
-            raise
+            pass
+
+    def __enter__(self):
         deadline = time.time() + self.timeout
         step = 0
         while True:
+            if self.fp is None:
+                try:
+                    self.fp = self._open_file()
+                except (OSError, IOError):
+                    self.fp = None
+                    if self.best_effort:
+                        return self
+                    raise
             try:
                 if IS_WINDOWS:
                     import msvcrt
@@ -792,14 +836,27 @@ class _LocalLock(object):
                 else:
                     import fcntl
                     fcntl.flock(self.fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if self.cleanup:
+                        # Verify the locked fd is still the directory entry at self.path (prevents unlink races).
+                        try:
+                            st_fd = os.fstat(self.fp.fileno())
+                            st_p = os.stat(self.path)
+                            same = (st_fd.st_ino == st_p.st_ino and st_fd.st_dev == st_p.st_dev)
+                        except OSError:
+                            same = False
+                        if not same:
+                            self._unlock_close(self.fp, unlock=True)
+                            self.fp = None
+                            if time.time() >= deadline:
+                                if self.best_effort:
+                                    return self
+                                raise UakError("timed out waiting for lock %s" % self.path, EXIT_ENV)
+                            continue
                 self.locked = True
                 return self
             except (OSError, IOError):
                 if time.time() >= deadline:
-                    try:
-                        self.fp.close()
-                    except (OSError, IOError):
-                        pass
+                    self._unlock_close(self.fp, unlock=False)
                     self.fp = None
                     if self.best_effort:
                         return self
@@ -809,23 +866,20 @@ class _LocalLock(object):
 
     def __exit__(self, _et, _ev, _tb):
         if self.fp is not None:
-            if self.locked:
+            was_locked = self.locked
+            if was_locked and self.cleanup and not IS_WINDOWS:
                 try:
-                    if IS_WINDOWS:
-                        import msvcrt
-                        self.fp.seek(0)
-                        msvcrt.locking(self.fp.fileno(), msvcrt.LK_UNLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(self.fp.fileno(), fcntl.LOCK_UN)
-                except (OSError, IOError):
+                    os.remove(self.path)
+                except OSError:
                     pass
-                self.locked = False
-            try:
-                self.fp.close()
-            except (OSError, IOError):
-                pass
+            self._unlock_close(self.fp, unlock=was_locked)
+            self.locked = False
             self.fp = None
+            if was_locked and self.cleanup and IS_WINDOWS:
+                try:
+                    os.remove(self.path)
+                except OSError:
+                    pass
 
 
 LOCAL_TEST_REPORTS_KEEP = 20
@@ -1991,12 +2045,45 @@ def list_editor_processes():
     return procs
 
 
+def _path_in_text(path_norm, text_norm):
+    """True when `path_norm` (forward-slashed, lowered) appears in `text_norm` at path/token boundaries."""
+    if not path_norm or not text_norm:
+        return False
+    return re.search(r'(?:^|[\s"\'=<>])%s(?=$|[\s"\'/\\,;:<>])' % re.escape(path_norm), text_norm) is not None
+
+
+def _cmdline_uproject_paths(cmdline_norm):
+    """Return explicit .uproject tokens that include a non-trivial directory component (forward-slashed, lowered)."""
+    paths = []
+    for m in re.finditer(r'(?:[^\s"\']+=)?"([^"]+)"|(?:[^\s"\']+=)?\'([^\']+)\'|(\S+)', cmdline_norm):
+        tok = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        if not tok:
+            continue
+        if m.group(3) and "=" in tok and not tok.startswith("/") and not re.match(r"^[a-z]:/", tok):
+            _, _, rhs = tok.partition("=")
+            tok = rhs.strip("\"'")
+        if tok.endswith(".uproject") and "/" in tok:
+            # './MyGame.uproject' has no real folder name; treat it like a bare filename
+            if tok.startswith("./") and "/" not in tok[2:]:
+                continue
+            paths.append(tok)
+    return paths
+
+
 def cmdline_mentions_project(cmdline, uproject):
     c = cmdline.replace("\\", "/").lower()
-    u = uproject.replace("\\", "/").lower()
-    if u in c:
+    u_raw = uproject.replace("\\", "/").lower()
+    u_norm = os.path.normpath(uproject).replace("\\", "/").lower()
+    if _path_in_text(u_raw, c) or (u_norm != u_raw and _path_in_text(u_norm, c)):
         return True
-    base = re.escape(os.path.basename(u))
+    explicit = _cmdline_uproject_paths(c)
+    if explicit:
+        for tok in explicit:
+            if tok == u_raw or os.path.normpath(tok).replace("\\", "/").lower() == u_norm:
+                return True
+        # Command line explicitly names another project's full .uproject path: never fall back to basename.
+        return False
+    base = re.escape(os.path.basename(u_norm))
     return re.search(r'(^|[\s"\'/=])%s(["\'\s]|$)' % base, c) is not None
 
 
@@ -2035,25 +2122,40 @@ _UNREAL_ALL_WIN_NAMES = (
 _WERFAULT_PID_RX = _rx(r"(?:^|\s)[/-]p\s+(\d+)\b", re.I)
 
 
+def _pid_start_time(pid):
+    """Best-effort Unix epoch start time of `pid` (Linux /proc; None when unavailable)."""
+    if IS_WINDOWS:
+        return None
+    try:
+        return float(os.stat("/proc/%d" % int(pid)).st_mtime)
+    except (OSError, ValueError):
+        return None
+
+
 def _list_all_unreal_processes():
-    """Return [{"pid", "ppid", "name", "cmdline"}] for Unreal Editor, commandlets, CrashReportClient, and WerFault."""
+    """Return [{"pid", "ppid", "name", "cmdline", "started"}] for Unreal Editor, commandlets, CrashReportClient, and WerFault."""
     rows = []
     if IS_WINDOWS:
         filt = " OR ".join("Name=''%s''" % n for n in _UNREAL_ALL_WIN_NAMES)
         script = ("Get-CimInstance -ClassName Win32_Process -Filter '%s' | "
-                  "ForEach-Object { [string]$_.ProcessId + '|' + [string]$_.ParentProcessId + '|' + "
-                  "[string]$_.Name + '|' + [string]$_.CommandLine }" % filt)
+                  "ForEach-Object { $s = if ($_.CreationDate) { "
+                  "[string][int64](New-TimeSpan -Start ([DateTime]'1970-01-01T00:00:00Z') "
+                  "-End $_.CreationDate.ToUniversalTime()).TotalSeconds } else { '' }; "
+                  "[string]$_.ProcessId + '|' + [string]$_.ParentProcessId + '|' + "
+                  "$s + '|' + [string]$_.Name + '|' + [string]$_.CommandLine }" % filt)
         rc, text = capture(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], timeout=30)
         if rc == 0:
             for line in text.splitlines():
-                parts = line.split("|", 3)
-                if len(parts) == 4 and parts[0].strip().isdigit():
+                parts = line.split("|", 4)
+                if len(parts) == 5 and parts[0].strip().isdigit():
                     ppid = int(parts[1].strip()) if parts[1].strip().isdigit() else 0
+                    started = float(parts[2].strip()) if parts[2].strip().isdigit() else None
                     rows.append({
                         "pid": int(parts[0].strip()),
                         "ppid": ppid,
-                        "name": parts[2].strip(),
-                        "cmdline": parts[3].strip(),
+                        "started": started,
+                        "name": parts[3].strip(),
+                        "cmdline": parts[4].strip(),
                     })
             return rows
         if which("wmic"):
@@ -2075,6 +2177,7 @@ def _list_all_unreal_processes():
                         cur["name"] = name
                         cur.setdefault("ppid", 0)
                         cur.setdefault("cmdline", "")
+                        cur.setdefault("started", None)
                 if cur.get("pid"):
                     rows.append(cur)
         return rows
@@ -2087,9 +2190,11 @@ def _list_all_unreal_processes():
         m = rx.search(parts[2].split(" -")[0])
         if not m:
             continue
+        pid = int(parts[0])
         rows.append({
-            "pid": int(parts[0]),
+            "pid": pid,
             "ppid": int(parts[1]) if parts[1].isdigit() else 0,
+            "started": _pid_start_time(pid),
             "name": m.group(1),
             "cmdline": parts[2].strip(),
         })
@@ -2097,40 +2202,43 @@ def _list_all_unreal_processes():
 
 
 def _crash_dir_matches_project(cmdline, project):
-    """True when a CrashReportClient command line points to a crash folder whose CrashContext belongs to `project`."""
+    """True when a CrashReportClient command line points to `project`'s full path or a crash folder whose
+    CrashContext.runtime-xml explicitly names `project`'s full path / .uproject (never bare project name alone)."""
     if not cmdline:
         return False
-    pdir = project.dir.replace("\\", "/").lower().rstrip("/")
-    pname = (project.name or "").lower()
-    if pdir and pdir in cmdline.replace("\\", "/").lower():
+    c_norm = cmdline.replace("\\", "/").lower()
+    pdir = os.path.normpath(project.dir).replace("\\", "/").lower().rstrip("/")
+    u_norm = os.path.normpath(project.uproject).replace("\\", "/").lower() if project.uproject else ""
+    if pdir and _path_in_text(pdir, c_norm):
         return True
-    if project.uproject and cmdline_mentions_project(cmdline, project.uproject):
-        return True
-    if pname and re.search(r'(?:^|[\s"\'/=:\\-])(?:ue-)?%s(?=["\'\s/\\,;.]|$)' % re.escape(pname),
-                           cmdline, re.I):
+    if u_norm and _path_in_text(u_norm, c_norm):
         return True
     # Check any crash folder path token on the command line for CrashContext.runtime-xml
-    for tok in re.findall(r'"([^"]+)"|(\S+)', cmdline):
-        cand = (tok[0] or tok[1] or "").strip().rstrip("\\/")
+    for m in re.finditer(r'(?:[^\s"\']+=)?"([^"]+)"|(?:[^\s"\']+=)?\'([^\']+)\'|(\S+)', cmdline):
+        cand = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        if m.group(3) and "=" in cand and not cand.startswith("/") and not re.match(r"^[A-Za-z]:[\\/]", cand):
+            _, _, rhs = cand.partition("=")
+            cand = rhs.strip("\"'")
+        cand = cand.rstrip("\\/")
         if not cand or cand.startswith("-"):
             continue
         xml = os.path.join(cand, "CrashContext.runtime-xml") if os.path.isdir(cand) else ""
         if xml and os.path.isfile(xml):
             try:
                 with open(xml, "rb") as f:
-                    raw = f.read(16384)
-                head = raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8", "replace").lower()
+                    raw = f.read(32768)
+                head = raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8", "replace")
             except Exception:  # noqa: BLE001
                 head = ""
-            if head and ((pname and (("<gamename>ue-%s<" % pname) in head or ("<gamename>%s<" % pname) in head or
-                                     ("<projectname>%s<" % pname) in head)) or
-                         (pdir and pdir in head.replace("\\", "/"))):
+            head_norm = head.replace("\\", "/").lower()
+            if head_norm and ((pdir and _path_in_text(pdir, head_norm)) or
+                              (u_norm and _path_in_text(u_norm, head_norm))):
                 return True
     return False
 
 
 def list_project_unreal_processes(project):
-    """Project-scoped Unreal processes: [{"pid", "ppid", "name", "role", "cmdline", "target_pid"}].
+    """Project-scoped Unreal processes: [{"pid", "ppid", "name", "role", "cmdline", "target_pid", "started"}].
     Roles: 'editor', 'headless', 'crash_reporter', 'werfault'. Strictly limited to `project`."""
     if not project.uproject:
         return []
@@ -2145,35 +2253,37 @@ def list_project_unreal_processes(project):
         cmd = str(row.get("cmdline") or "")
         pid = int(row.get("pid") or 0)
         ppid = int(row.get("ppid") or 0)
+        started = row.get("started")
         if not pid:
             continue
         if low.startswith(("unrealeditor-cmd", "ue4editor-cmd")):
             if cmdline_mentions_project(cmd, project.uproject):
                 out.append({"pid": pid, "ppid": ppid, "name": name, "role": "headless",
-                            "cmdline": cmd, "target_pid": None})
+                            "cmdline": cmd, "target_pid": None, "started": started})
                 project_pids.add(pid)
         elif low.startswith(("unrealeditor", "ue4editor")):
             if cmdline_mentions_project(cmd, project.uproject):
                 role = "headless" if _NON_INTERACTIVE_RX.search(cmd) else "editor"
                 out.append({"pid": pid, "ppid": ppid, "name": name, "role": role,
-                            "cmdline": cmd, "target_pid": None})
+                            "cmdline": cmd, "target_pid": None, "started": started})
                 project_pids.add(pid)
         elif low.startswith("crashreportclient"):
-            deferred_crash.append((pid, ppid, name, cmd))
+            deferred_crash.append((pid, ppid, name, cmd, started))
         elif low.startswith("werfault"):
-            deferred_wer.append((pid, ppid, name, cmd))
-    for pid, ppid, name, cmd in deferred_crash:
+            deferred_wer.append((pid, ppid, name, cmd, started))
+    for pid, ppid, name, cmd, started in deferred_crash:
         attached = ppid if ppid in project_pids else None
         if attached is not None or _crash_dir_matches_project(cmd, project):
             out.append({"pid": pid, "ppid": ppid, "name": name, "role": "crash_reporter",
-                        "cmdline": cmd, "target_pid": attached})
+                        "cmdline": cmd, "target_pid": attached, "started": started})
             project_pids.add(pid)
-    for pid, ppid, name, cmd in deferred_wer:
+    for pid, ppid, name, cmd, started in deferred_wer:
         m = _WERFAULT_PID_RX.search(cmd)
         target = int(m.group(1)) if m else None
         if (target and target in project_pids) or ppid in project_pids:
             out.append({"pid": pid, "ppid": ppid, "name": name, "role": "werfault",
-                        "cmdline": cmd, "target_pid": target or (ppid if ppid in project_pids else None)})
+                        "cmdline": cmd, "target_pid": target or (ppid if ppid in project_pids else None),
+                        "started": started})
     return out
 
 
@@ -3936,27 +4046,69 @@ def _test_in_editor_native(ctx, a, p, st):
             pass
     finally:
         client.close()
-    blob = "\n".join([summary or "", status or ""])
-    low = blob.lower()
-    def count(words):
+    primary_blob = "\n".join([summary or "", status or ""])
+    full_blob = "\n".join([primary_blob, results or ""])
+
+    def _count_in(text, words):
         for w in words:
-            m = re.search(r'"?%s"?\s*[:=]\s*(\d+)' % w, blob, re.I)
+            m = re.search(r'"?%s"?\s*[:=]\s*(\d+)' % w, text, re.I)
             if m:
                 return int(m.group(1))
         return None
-    failed = count(("failed", "failures", "numfailed", "fail"))
-    passed = count(("passed", "succeeded", "numpassed", "success"))
-    if failed is None and re.search(r"\bfail", low):
+
+    failed = _count_in(primary_blob, ("failed", "failures", "numfailed", "fail"))
+    passed = _count_in(primary_blob, ("passed", "succeeded", "numpassed", "success"))
+    if failed is None:
+        failed = _count_in(results or "", ("failed", "failures", "numfailed", "fail"))
+    if passed is None:
+        passed = _count_in(results or "", ("passed", "succeeded", "numpassed", "success"))
+    if (failed is None or passed is None) and (results or "").strip():
+        try:
+            rdata = json.loads(results)
+            items = rdata if isinstance(rdata, list) else (
+                rdata.get("tests") or rdata.get("results") if isinstance(rdata, dict) else None)
+            if isinstance(items, list) and items:
+                p_cnt, f_cnt, seen = 0, 0, 0
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    if isinstance(item.get("passed"), bool):
+                        seen += 1
+                        p_cnt += 1 if item["passed"] else 0
+                        f_cnt += 0 if item["passed"] else 1
+                    elif isinstance(item.get("succeeded"), bool):
+                        seen += 1
+                        p_cnt += 1 if item["succeeded"] else 0
+                        f_cnt += 0 if item["succeeded"] else 1
+                    else:
+                        st_val = str(item.get("state") or item.get("status") or item.get("result") or "").lower()
+                        if st_val in ("success", "succeeded", "passed", "pass"):
+                            seen += 1
+                            p_cnt += 1
+                        elif st_val in ("fail", "failed", "failure", "error"):
+                            seen += 1
+                            f_cnt += 1
+                if seen:
+                    if passed is None:
+                        passed = p_cnt
+                    if failed is None:
+                        failed = f_cnt
+        except (ValueError, TypeError, AttributeError):
+            pass
+    low = full_blob.lower()
+    if failed is None and re.search(r"\bfail(?:ed|ure|ures)?\b", low):
         failed = -1              # failures mentioned, count unknown
     result = {"filter": filt, "mode": "editor-native", "editor_url": p.editor_url, "tests": chosen,
               "total": len(chosen), "failed": failed, "succeeded": passed, "summary": summary[:4000],
               "status": status[:2000], "results": results[:20000]}
     if failed is None and passed is None:
-        code, reason = EXIT_OK, "the run finished; uak could not read the counts, read the results below"
+        code, reason = EXIT_FAIL, "the run finished, but uak could not verify test pass/fail counts; read the results below"
     elif failed:
         code, reason = EXIT_FAIL, ("%d test(s) failed" % failed) if failed > 0 else "failures reported"
+    elif not passed:
+        code, reason = EXIT_FAIL, "0 tests passed (no verified test passes)"
     else:
-        code, reason = EXIT_OK, "all tests passed"
+        code, reason = EXIT_OK, "%d test(s) passed" % passed
     result["ok"] = code == EXIT_OK
     result["exit_code"] = code
     result["reason"] = reason
@@ -5810,12 +5962,15 @@ def _editor_close(ctx, a, p, quiet_if_closed=False):
     # 1. If a live editor Python tool is reachable (Bridge or UE 5.9 PythonScriptingTools), atomically check PIE and
     #    dirty packages on the game thread before closing.
     py_spec_found = False
+    close_invoked = False
+    before_fatal = log_fatal_line(p, include_headless=False)
     if p.editor_link in ("bridge", "native"):
         client = McpClient(p.editor_url, timeout=15, handshake_timeout=5.0)
         try:
             spec = resolve_editor_tool(client, "python")
             if spec is not None:
                 py_spec_found = True
+                close_invoked = True
                 res = invoke_editor_tool(client, spec, editor_tool_args(spec, "python", _EDITOR_SAFE_CLOSE_PY),
                                          timeout=15)
                 text = unwrap_return_value(tool_result_text(res))
@@ -5871,8 +6026,25 @@ def _editor_close(ctx, a, p, quiet_if_closed=False):
                            "may be blocking it)", EXIT_USAGE,
                            hint="Inspect open popups with `uak editor popups` (or clean up a crashed/hung editor with "
                                 "`uak editor cleanup`), or ask the human to finish the dialog and save.")
-        except McpUnreachable:
+        except McpUnreachable as exc:
             if py_spec_found:
+                # quit_editor() can close the Bridge HTTP server before the response flushes (McpDropped).
+                # If the editor PID exits promptly with no new crash, treat it as a clean python_quit.
+                if close_invoked and isinstance(exc, McpDropped) and st.pids:
+                    drop_wait = min(a.timeout or 30, 15)
+                    outcome = _wait_editor_exit(st.pids, drop_wait)
+                    if outcome == "closed":
+                        after_fatal = log_fatal_line(p, include_headless=False)
+                        new_fatal = bool(after_fatal and (before_fatal is None or after_fatal[1] != before_fatal[1]))
+                        has_crash = any(pr.get("role") in ("crash_reporter", "werfault")
+                                        for pr in list_project_unreal_processes(p))
+                        if not new_fatal and not has_crash:
+                            OUT.info("Editor closed cleanly.")
+                            res_doc = {"ok": True, "action": "close", "already_closed": False, "closed": True,
+                                       "method": "python_quit", "pids": list(st.pids), "map": "", "exit_code": EXIT_OK}
+                            if save_info is not None:
+                                res_doc["save"] = save_info
+                            return EXIT_OK, res_doc
                 raise UakError("editor MCP disconnected while checking for unsaved changes", EXIT_ENV,
                                hint="Check the editor state (`uak info`) or run `uak editor cleanup` if it crashed.")
             # MCP server is not listening: fall through to polite Windows WM_CLOSE fallback below
@@ -5922,7 +6094,7 @@ def _editor_close(ctx, a, p, quiet_if_closed=False):
                    hint="Inspect with `uak editor popups` or run `uak editor cleanup` if the editor is hung/crashed.")
 
 
-def _editor_launch(ctx, a, p, map_override=None, action="open", close_info=None):
+def _editor_launch(ctx, a, p, map_override=None, action="open", close_info=None, extra_json=None):
     e = ctx.engine()
     if action == "open":
         st = editor_state(p)
@@ -5962,6 +6134,9 @@ def _editor_launch(ctx, a, p, map_override=None, action="open", close_info=None)
             doc["map"] = m or ""
             if (close_info or {}).get("save") is not None:
                 doc["save"] = close_info["save"]
+        if extra_json:
+            for k, v in extra_json.items():
+                doc.setdefault(k, v)
         OUT.result(doc)
     return EXIT_OK
 
@@ -6186,6 +6361,111 @@ def _win_uia_invoke(hwnd, button_label):
     return rc == 0 and "INVOKED" in out
 
 
+_POPUP_TITLE_RX = _rx(
+    r"\b(?:missing\s+.*modules?|restore\s+packages?|package\s+recovery|save\s+content|"
+    r"confirm\s+delete|warning|error|message|alert|confirm|assertion\s+failed|crash\s+reporter|"
+    r"failed\s+to\s+(?:load|open|compile)|recompile|rebuild\s+.*now|plugin.*missing|"
+    r"convert\s+project|open\s+project|unreal\s+project\s+browser|check\s+out\s+files?|"
+    r"source\s+control|unsaved\s+changes?)\b", re.I)
+_WS_THICKFRAME = 0x00040000
+
+
+def _window_size(w):
+    rc = w.get("rect") or [0, 0, 0, 0]
+    return max(0, int(rc[2]) - int(rc[0])), max(0, int(rc[3]) - int(rc[1]))
+
+
+def _is_dialog_title(title):
+    t = str(title or "")
+    return bool(_POPUP_TITLE_RX.search(t) or _SAVE_DIALOG_RX.search(t) or _DELETE_DIALOG_RX.search(t))
+
+
+def _is_floating_asset_editor(w, main):
+    """True for large, resizable, unowned, responsive non-dialog top-level windows (e.g. Blueprint, Material,
+    Animation, or docked-out Output Log / Content Browser windows) open alongside an enabled main editor."""
+    if main is None or not main.get("enabled"):
+        return False
+    if w.get("owner_hwnd") or w.get("hung") or w.get("class_name") == "#32770":
+        return False
+    if _is_dialog_title(w.get("title")):
+        return False
+    width, height = _window_size(w)
+    style = w.get("style")
+    if style is not None:
+        return bool(style & _WS_THICKFRAME) and width >= 500 and height >= 350
+    return width >= 640 and height >= 420
+
+
+def _classify_project_windows(raw_wins, proc_by_pid, project_name="", inspect_children=None):
+    """Pure window classifier for `_win_list_project_windows`: elects main Unreal Editor windows (never mistaking
+    a lone startup dialog for the main editor), excludes floating non-modal Blueprint/Material/Asset editors while
+    keeping modal/owned/startup/dialog-titled Slate popups, and tags Win32/CrashReportClient/hung windows."""
+    proj_low = (project_name or "").lower()
+    main_windows = {}
+    by_pid = {}
+    for w in raw_wins:
+        by_pid.setdefault(w["pid"], []).append(w)
+
+    for pid, wins in by_pid.items():
+        pr = proc_by_pid.get(pid)
+        if not pr or pr.get("role") != "editor":
+            continue
+        top = []
+        for w in wins:
+            if w.get("owner_hwnd") or w.get("class_name") == "#32770":
+                continue
+            if _is_dialog_title(w.get("title")):
+                continue
+            width, height = _window_size(w)
+            low = (w.get("title") or "").lower()
+            if (width >= 640 and height >= 400) or ("unreal editor" in low and width >= 400 and height >= 300):
+                top.append(w)
+        if not top:
+            continue
+
+        def _score(w):
+            low = (w.get("title") or "").lower()
+            width, height = _window_size(w)
+            area = width * height
+            hit = 2 if ("unreal editor" in low or (proj_low and proj_low in low)) else (1 if low else 0)
+            return (hit, area, len(w.get("title") or ""))
+
+        main_windows[pid] = max(top, key=_score)
+
+    popups = []
+    popups_by_pid = {}
+    for w in raw_wins:
+        pid = w["pid"]
+        main = main_windows.get(pid)
+        is_main = main is not None and main["hwnd"] == w["hwnd"]
+        if w["role"] in ("crash_reporter", "werfault") or "crash reporter" in (w.get("title") or "").lower():
+            kind = "crash_reporter"
+        elif w["class_name"] == "#32770":
+            kind = "win32_dialog"
+        elif is_main:
+            if w["hung"]:
+                kind = "hung_editor"
+            else:
+                continue
+        elif _is_floating_asset_editor(w, main):
+            continue
+        else:
+            kind = "slate_popup"
+        if inspect_children is not None:
+            texts, btns = inspect_children(w, kind)
+        else:
+            texts, btns = [], []
+        item = dict(w, kind=kind, text=texts, buttons=btns)
+        popups.append(item)
+        popups_by_pid.setdefault(pid, []).append(item)
+
+    for pid, main in main_windows.items():
+        if not main["enabled"] and not main["hung"] and not popups_by_pid.get(pid):
+            popups.append(dict(main, kind="modal_blocked", text=[], buttons=[]))
+
+    return {"popups": popups, "main_windows": main_windows}
+
+
 def _win_list_project_windows(procs, project_name=""):
     """Windows only: inspect visible top-level windows & popups for `procs`.
     Returns {"popups": [...], "main_windows": {pid: {...}}}."""
@@ -6293,6 +6573,7 @@ def _win_list_project_windows(procs, project_name=""):
             "owner_hwnd": int(owner) if owner else 0,
             "enabled": bool(u32.IsWindowEnabled(hwnd)),
             "hung": bool(u32.IsHungAppWindow(hwnd)),
+            "style": int(u32.GetWindowLongW(hwnd, -16)) & 0xFFFFFFFF,
             "rect": rect,
         })
         return 1
@@ -6300,45 +6581,7 @@ def _win_list_project_windows(procs, project_name=""):
     cb = enum_cb_t(_cb)
     u32.EnumWindows(cb, 0)
 
-    proj_low = (project_name or "").lower()
-    main_windows = {}
-    by_pid = {}
-    for w in raw_wins:
-        by_pid.setdefault(w["pid"], []).append(w)
-
-    for pid, wins in by_pid.items():
-        pr = proc_by_pid[pid]
-        if pr["role"] != "editor":
-            continue
-        top = [w for w in wins if not w["owner_hwnd"] and w["class_name"] != "#32770"]
-        if not top:
-            continue
-
-        def _score(w):
-            low = w["title"].lower()
-            area = max(0, w["rect"][2] - w["rect"][0]) * max(0, w["rect"][3] - w["rect"][1])
-            hit = 2 if ("unreal editor" in low or (proj_low and proj_low in low)) else (1 if low else 0)
-            return (hit, area, len(w["title"]))
-
-        main_windows[pid] = max(top, key=_score)
-
-    popups = []
-    popups_by_pid = {}
-    for w in raw_wins:
-        pid = w["pid"]
-        main = main_windows.get(pid)
-        is_main = main is not None and main["hwnd"] == w["hwnd"]
-        if w["role"] in ("crash_reporter", "werfault") or "crash reporter" in w["title"].lower():
-            kind = "crash_reporter"
-        elif w["class_name"] == "#32770":
-            kind = "win32_dialog"
-        elif is_main:
-            if w["hung"]:
-                kind = "hung_editor"
-            else:
-                continue
-        else:
-            kind = "slate_popup"
+    def _inspect_children(w, kind):
         texts, btns = _child_info(w["hwnd"])
         if not btns and w["class_name"] != "#32770" and kind in ("slate_popup", "crash_reporter"):
             utexts, ubtns = _win_uia_inspect(w["hwnd"])
@@ -6346,15 +6589,10 @@ def _win_list_project_windows(procs, project_name=""):
                 if t not in texts:
                     texts.append(t)
             btns.extend(ubtns)
-        item = dict(w, kind=kind, text=texts, buttons=btns)
-        popups.append(item)
-        popups_by_pid.setdefault(pid, []).append(item)
+        return texts, btns
 
-    for pid, main in main_windows.items():
-        if not main["enabled"] and not main["hung"] and not popups_by_pid.get(pid):
-            popups.append(dict(main, kind="modal_blocked", text=[], buttons=[]))
-
-    return {"popups": popups, "main_windows": main_windows}
+    return _classify_project_windows(raw_wins, proc_by_pid, project_name=project_name,
+                                     inspect_children=_inspect_children)
 
 
 def _inspect_project_windows(procs, project_name=""):
@@ -6449,6 +6687,7 @@ def _win_hwnd_alive(hwnd):
 
 
 def _win_focus_hwnd(hwnd):
+    """Bring `hwnd` to the foreground and return True only when Windows confirms it is the foreground window."""
     import ctypes
     u32 = ctypes.WinDLL("user32", use_last_error=True)
     u32.IsIconic.argtypes = [ctypes.c_void_p]
@@ -6459,11 +6698,15 @@ def _win_focus_hwnd(hwnd):
     u32.BringWindowToTop.restype = ctypes.c_int
     u32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
     u32.SetForegroundWindow.restype = ctypes.c_int
+    u32.GetForegroundWindow.argtypes = []
+    u32.GetForegroundWindow.restype = ctypes.c_void_p
     if u32.IsIconic(hwnd):
         u32.ShowWindow(hwnd, 9)  # SW_RESTORE
     u32.BringWindowToTop(hwnd)
-    u32.SetForegroundWindow(hwnd)
+    ok = bool(u32.SetForegroundWindow(hwnd))
     time.sleep(0.08)
+    fg = u32.GetForegroundWindow()
+    return bool(ok and fg and int(fg) == int(hwnd))
 
 
 def _win_popup_perform(hwnd, action, value, button_info=None, valid_pids=()):
@@ -6509,7 +6752,8 @@ def _win_popup_perform(hwnd, action, value, button_info=None, valid_pids=()):
         vk = _POPUP_VKEYS.get(str(value or "").lower())
         if not vk:
             return False, "bad_key", False, "unsupported key '%s'" % value
-        _win_focus_hwnd(hwnd)
+        if not _win_focus_hwnd(hwnd):
+            return False, "focus_failed", False, "could not focus popup window %s; refused to send key input" % hwnd
         if not _win_verify_hwnd_in_pids(hwnd, set(valid_pids)):
             return False, "stale_hwnd", False, "popup closed before key was sent"
         u32.keybd_event(vk, 0, 0, 0)
@@ -6524,7 +6768,8 @@ def _win_popup_perform(hwnd, action, value, button_info=None, valid_pids=()):
         w, h = int(rc.right - rc.left), int(rc.bottom - rc.top)
         if x < 0 or y < 0 or x >= w or y >= h:
             return False, "click_at", False, "coordinates (%d,%d) are outside popup size %dx%d" % (x, y, w, h)
-        _win_focus_hwnd(hwnd)
+        if not _win_focus_hwnd(hwnd):
+            return False, "focus_failed", False, "could not focus popup window %s; refused to send click input" % hwnd
         if not _win_verify_hwnd_in_pids(hwnd, set(valid_pids)):
             return False, "stale_hwnd", False, "popup closed before click was sent"
         u32.SetCursorPos(int(rc.left) + x, int(rc.top) + y)
@@ -6564,7 +6809,7 @@ def _terminate_pid(pid, polite_hwnd=None, grace=3.0):
             pass
     if IS_WINDOWS:
         subprocess.call(["taskkill", "/PID", str(pid), "/T", "/F"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
         time.sleep(0.3)
         return (not pid_alive(pid)), "taskkill"
     try:
@@ -6824,25 +7069,36 @@ def _editor_popup_act(ctx, a, p):
 
 
 def _active_job_pids(project):
-    """PIDs of currently running background `uak` jobs tracked in AgentKit/.local/jobs/*.json."""
+    """PIDs of currently running `uak` background jobs (jobs/*.json) and foreground runs (active-runs/*.json)."""
     out = set()
-    jdir = jobs_dir(project)
-    if not os.path.isdir(jdir):
-        return out
-    try:
-        names = os.listdir(jdir)
-    except OSError:
-        return out
-    for name in names:
-        if not name.endswith(".json"):
+    for folder in (jobs_dir(project), os.path.join(project.local_dir, "active-runs")):
+        if not os.path.isdir(folder):
             continue
-        job = load_json_or(os.path.join(jdir, name), None)
-        if not isinstance(job, dict) or job.get("status") != "running":
+        is_fg = os.path.basename(folder) == "active-runs"
+        try:
+            names = os.listdir(folder)
+        except OSError:
             continue
-        for key in ("pid", "runner_pid"):
-            val = job.get(key)
-            if isinstance(val, int) and val > 0 and pid_alive(val):
-                out.add(val)
+        for name in names:
+            if not name.endswith(".json"):
+                continue
+            path = os.path.join(folder, name)
+            rec = load_json_or(path, None)
+            if not isinstance(rec, dict):
+                continue
+            if not is_fg and rec.get("status") != "running":
+                continue
+            any_alive = False
+            for key in ("pid", "runner_pid"):
+                val = rec.get(key)
+                if isinstance(val, int) and val > 0 and pid_alive(val):
+                    out.add(val)
+                    any_alive = True
+            if is_fg and not any_alive:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
     return out
 
 
@@ -6860,12 +7116,13 @@ def _editor_cleanup(ctx, a, p):
             crash_attached_pids.add(int(pr["target_pid"]))
     has_crash_reporter = any(pr["role"] in ("crash_reporter", "werfault") for pr in procs)
 
+    # Check only the project's main Saved/Logs/ (never isolated headless logs) so a headless crash never kills
+    # a live GUI editor that is still starting up.
     fatal = None
     try:
-        fatal = log_fatal_line(p)
+        fatal = log_fatal_line(p, include_headless=False)
     except Exception:  # noqa: BLE001
         fatal = None
-    recent_fatal = bool(fatal and (time.time() - float(fatal[0])) < 1800.0)
 
     crashes_info = []
     try:
@@ -6917,8 +7174,16 @@ def _editor_cleanup(ctx, a, p):
                     reason = "hung_window"
             else:
                 reason = "hung_window"
-        elif main is None and IS_WINDOWS and (has_crash_reporter or recent_fatal):
-            reason = "crashed_no_window"
+        elif main is None and IS_WINDOWS and fatal:
+            # Only treat a windowless editor as crashed when a fatal main-editor log line was written AFTER
+            # this editor process started (never from an older crash or an unattached stale crash reporter).
+            started = pr.get("started")
+            fatal_ts = float(fatal[0])
+            if started is not None:
+                if fatal_ts >= float(started) - 1.0:
+                    reason = "crashed_no_window"
+            elif (time.time() - fatal_ts) < 120.0:
+                reason = "crashed_no_window"
 
         if not reason:
             pid_popups = [{"hwnd": w["hwnd"], "title": w["title"], "kind": w["kind"]}
@@ -6944,10 +7209,12 @@ def _editor_cleanup(ctx, a, p):
         pid = int(pr["pid"])
         if pid in self_pids:
             continue
+        ppid = int(pr.get("ppid") or 0)
+        is_tracked = (pid in active_jobs) or (ppid in active_jobs)
         pid_wins = [w for w in popups if w.get("pid") == pid]
         is_hung_or_crashed = (pid in crash_attached_pids or
                               any(w.get("hung") or w.get("kind") == "win32_dialog" for w in pid_wins))
-        if is_hung_or_crashed or (include_headless and pid not in active_jobs):
+        if is_hung_or_crashed or (include_headless and not is_tracked):
             reason = "crashed_or_hung_headless" if is_hung_or_crashed else "orphan_headless"
             if OUT.dry_run:
                 killed.append({"pid": pid, "name": pr["name"], "role": "headless", "reason": reason, "method": "dry_run"})
@@ -6956,7 +7223,7 @@ def _editor_cleanup(ctx, a, p):
             rec = {"pid": pid, "name": pr["name"], "role": "headless", "reason": reason, "method": meth}
             (killed if ok else failed_kill).append(rec)
         else:
-            kept_headless.append({"pid": pid, "name": pr["name"], "tracked_job": pid in active_jobs})
+            kept_headless.append({"pid": pid, "name": pr["name"], "tracked_job": is_tracked})
 
     pruned_shots = 0 if OUT.dry_run else _prune_old_popup_shots(p)
     reopen_asked = bool(getattr(a, "reopen", False))
@@ -6978,16 +7245,28 @@ def _editor_cleanup(ctx, a, p):
         "pruned_screenshots": pruned_shots,
         "recent_crashes": crashes_info[:3],
         "reopen": reopened,
-        "exit_code": EXIT_OK if not failed_kill else EXIT_FAILED,
+        "exit_code": EXIT_OK if not failed_kill else EXIT_FAIL,
     }
     if reopened:
         if not a.json and killed:
             OUT.info("Cleaned up %d crashed/hung Unreal process(es); reopening editor..." % len(killed))
-        return _editor_launch(ctx, a, p, action="cleanup", close_info={"closed": bool(killed), "method": "cleanup"})
+        return _editor_launch(
+            ctx, a, p, action="cleanup",
+            close_info={"closed": bool(killed), "method": "cleanup"},
+            extra_json={
+                "killed": killed,
+                "failed": failed_kill,
+                "kept_healthy": kept_healthy,
+                "kept_headless": kept_headless,
+                "pruned_screenshots": pruned_shots,
+                "recent_crashes": crashes_info[:3],
+                "reopen": True,
+            },
+        )
 
     if a.json:
         OUT.result(doc)
-        return EXIT_OK if not failed_kill else EXIT_FAILED
+        return EXIT_OK if not failed_kill else EXIT_FAIL
 
     prefix = "Would clean up: " if OUT.dry_run else "Cleaned up: "
     if killed:
@@ -7010,7 +7289,7 @@ def _editor_cleanup(ctx, a, p):
         top = crashes_info[0]
         OUT.info("Latest crash: %s (%s) — %s (run `uak logs --crash` for full report)"
                  % (top["time"], os.path.basename(top["path"]), top["line"][:140]))
-    return EXIT_OK if not failed_kill else EXIT_FAILED
+    return EXIT_OK if not failed_kill else EXIT_FAIL
 
 
 def cmd_editor(ctx, a):
@@ -7939,8 +8218,8 @@ def _log_dirs(p):
     return [os.path.join(p.dir, "Saved", "Logs"), os.path.join(_isolated_userdir(p), "Saved", "Logs")]
 
 
-def _pick_log(p, name):
-    dirs = _log_dirs(p)
+def _pick_log(p, name, include_headless=True):
+    dirs = _log_dirs(p) if include_headless else [os.path.join(p.dir, "Saved", "Logs")]
     if name:
         for logs in dirs:
             for cand in (name, os.path.join(logs, name), os.path.join(logs, name + ".log")):
@@ -9999,7 +10278,8 @@ class McpProxy(object):
 
     def dispatch(self, msg):
         if isinstance(msg, dict) and msg.get("method") == "initialize":
-            self.init_params = msg.get("params")
+            with self.state_lock:
+                self.init_params = msg.get("params")
             self.forward(msg, initialize=True)
             return
         if _request_ids(msg):
@@ -10023,9 +10303,10 @@ class McpProxy(object):
         with self.state_lock:
             self.client.session_id = None
             self.client.protocol_version = None
+            params = self.init_params or {}
         try:
             status, hdrs, msgs = self.client.post({"jsonrpc": "2.0", "id": rid, "method": "initialize",
-                                                   "params": self.init_params or {}}, expect_ids=[rid])
+                                                   "params": params}, expect_ids=[rid])
             resp = _find_response(msgs, rid)
             if resp is None or "error" in resp:
                 return False
@@ -10047,13 +10328,30 @@ class McpProxy(object):
                 answered.add(m.get("id"))
             self.emit(m)
 
-        with self.state_lock:
-            if initialize:
-                self.client.session_id = None
-                self.client.protocol_version = None
-            session_used = self.client.session_id
+        def _do_post():
+            with self.state_lock:
+                if initialize:
+                    self.client.session_id = None
+                    self.client.protocol_version = None
+                session_used_local = self.client.session_id
+            status_local, hdrs_local, msgs_local = self.client.post(msg, on_message=on_message, expect_ids=ids)
+            if initialize and 200 <= status_local < 300:
+                new_ver = None
+                for m in msgs_local:
+                    if _is_response(m) and isinstance(m.get("result"), dict):
+                        new_ver = m["result"].get("protocolVersion") or None
+                with self.state_lock:
+                    self.client.session_id = hdrs_local.get("mcp-session-id") or None
+                    if new_ver is not None:
+                        self.client.protocol_version = new_ver
+            return session_used_local, status_local, hdrs_local, msgs_local
+
         try:
-            status, hdrs, msgs = self.client.post(msg, on_message=on_message, expect_ids=ids)
+            if initialize:
+                with self.reinit_lock:
+                    session_used, status, hdrs, msgs = _do_post()
+            else:
+                session_used, status, hdrs, msgs = _do_post()
         except McpUnreachable as e:
             for rid in ids:
                 self._error(rid, -32000, "unreal-mcp: %s. Is the Unreal Editor running with its MCP server "
@@ -10064,18 +10362,11 @@ class McpProxy(object):
                 if rid not in answered:
                     self._error(rid, -32001, "unreal-mcp: %s" % e.message)
             return
-        if initialize and 200 <= status < 300:
-            new_ver = None
-            for m in msgs:
-                if _is_response(m) and isinstance(m.get("result"), dict):
-                    new_ver = m["result"].get("protocolVersion") or None
-            with self.state_lock:
-                self.client.session_id = hdrs.get("mcp-session-id") or None
-                if new_ver is not None:
-                    self.client.protocol_version = new_ver
         if status >= 300:
+            with self.state_lock:
+                has_init = self.init_params is not None
             if (status == 404 and session_used and not initialize and _retry
-                    and self.init_params is not None and self._reinitialize(session_used)):
+                    and has_init and self._reinitialize(session_used)):
                 return self.forward(msg, _retry=False)
             for m in msgs:
                 if _is_response(m):
@@ -11041,13 +11332,13 @@ def _first_line(path):
         return f.readline(400).decode("utf-8", "replace").strip()
 
 
-def log_fatal_line(project):
+def log_fatal_line(project, include_headless=True):
     """(mtime, key, path, line) for the last fatal line in the newest editor log, or None. An editor that died with
     crash reporting off, or was killed while reporting, leaves no crash folder, only this. The key joins the log's
     first line (the engine writes its open time there) with the fatal line, so the same crash is announced once
     and a later crash in a new log with the same message is announced again."""
     try:
-        path = _pick_log(project, None)
+        path = _pick_log(project, None, include_headless=include_headless)
         if not path:
             return None
         lines = _tail_text_lines(path, _CRASH_LOG_TAIL_BYTES)
@@ -26525,9 +26816,6 @@ _IMPACT_SCRIPT_BEFORE_RX = _rx(r"/script/[a-z0-9_]+\.$", re.I)     # text right 
 _IMPACT_NATIVE_RX = _rx(rb"NativeParentClass\x00.{4}[^'\x00]{0,96}'(/Script/[A-Za-z0-9_]+\.[A-Za-z0-9_]+)'", re.S)
 _IMPACT_ANSI_RUN_RX = _rx(rb"[\x20-\x7e]{2,1024}\x00")
 _IMPACT_MACRO_RX = _rx(r"\b(UCLASS|USTRUCT|UINTERFACE|UENUM|UPROPERTY|UFUNCTION)\s*\(")
-_IMPACT_TYPE_RX = _rx(r"\s*(?:template\s*<[^>]*>\s*)?(class|struct|enum)\s+(?:class\s+|struct\s+)?"
-                             r"(?:[A-Z0-9_]+_API\s+)?(\w+)(?:\s+final)?\s*"
-                             r"(?::\s*(?:public\s+|protected\s+|private\s+)?(?:\w+\s*::\s*)*(\w+))?")
 _IMPACT_MEMBER_END_RX = _rx(r"(\w+)\s*(?:\[[^\]]*\]\s*)?(?::\s*\d+\s*)?$")
 _IMPACT_TYPE_PREFIXES = {"class": "AU", "struct": "F", "interface": "UI"}
 _IMPACT_WIN = []                 # CreateFileW, CloseHandle, open_osfhandle, get_last_error, invalid handle (lazy)
@@ -26970,32 +27258,6 @@ def impact_cache_load(path):
     return obj["packages"], "loaded"
 
 
-def _impact_lock(path, wait=10.0, stale=60.0):
-    """Take a lock file (created exclusively) for one cache save; wait up to `wait` s, and take over a lock older than
-    `stale` s (a run that died). False when it could not be taken: the caller saves anyway, as before locks."""
-    try:
-        ensure_dir(os.path.dirname(path))       # the first save in a new AgentKit/.local/ needs the lock too
-    except OSError:
-        pass
-    end = time.time() + wait
-    while True:
-        try:
-            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-            return True
-        except OSError as e:
-            if e.errno not in (errno.EEXIST, errno.EACCES):
-                return False
-        try:
-            if time.time() - os.path.getmtime(path) > stale:
-                os.remove(path)
-                continue
-        except OSError:
-            pass
-        if time.time() > end:
-            return False
-        time.sleep(0.05)
-
-
 def _impact_drop_stale_temps(path, age=600):
     """Remove temporary cache files left by runs killed during a save (another run's live save rewrites its own about
     every MB, so one untouched for `age` seconds is dead). A file still open on Windows cannot be removed: left as is."""
@@ -27060,6 +27322,145 @@ def _impact_balanced_end(text, i):
     return -1
 
 
+def _impact_skip_cpp_trivia(text, pos, allow_api=False):
+    """Advance `pos` past whitespace, comments, C++ [[...]] attributes, UE_DEPRECATED(...), alignas(...),
+    PRAGMA_*_DEPRECATION_WARNINGS, and (when allow_api=True) *_API export macros."""
+    n = len(text)
+    while pos < n:
+        c = text[pos]
+        if c in " \t\r\n":
+            pos += 1
+            continue
+        if text.startswith("//", pos):
+            nl = text.find("\n", pos + 2)
+            pos = n if nl < 0 else nl + 1
+            continue
+        if text.startswith("/*", pos):
+            end_c = text.find("*/", pos + 2)
+            pos = n if end_c < 0 else end_c + 2
+            continue
+        if text.startswith("[[", pos):
+            end_a = text.find("]]", pos + 2)
+            if end_a >= 0:
+                pos = end_a + 2
+                continue
+        m_attr = re.match(r"(?:UE_DEPRECATED|DEPRECATED|alignas|__declspec)\s*\(", text[pos:])
+        if m_attr:
+            end_p = _impact_balanced_end(text, pos + m_attr.end() - 1)
+            if end_p > pos:
+                pos = end_p
+                continue
+        m_pragma = re.match(r"PRAGMA_(?:DISABLE|ENABLE)_DEPRECATION_WARNINGS\b", text[pos:])
+        if m_pragma:
+            pos += m_pragma.end()
+            continue
+        if allow_api:
+            m_api = re.match(r"[A-Z0-9_]+_API\b", text[pos:])
+            if m_api:
+                pos += m_api.end()
+                continue
+        break
+    return pos
+
+
+def _impact_parse_type_head(text, pos):
+    """Parse a UCLASS/USTRUCT/UINTERFACE/UENUM header starting at `pos` (after the macro's ')').
+    Handles template<...>, *_API, UE_DEPRECATED(...), [[deprecated(...)]] before or after class/struct/enum.
+    Returns (cpp_name, base_name, end_pos) or None."""
+    pos = _impact_skip_cpp_trivia(text, pos, allow_api=False)
+    m_tpl = re.match(r"template\s*<[^>]*>", text[pos:])
+    if m_tpl:
+        pos = _impact_skip_cpp_trivia(text, pos + m_tpl.end(), allow_api=False)
+    m_kw = re.match(r"(class|struct|enum)(?:\s+(?:class|struct))?\b", text[pos:])
+    if not m_kw:
+        return None
+    pos = _impact_skip_cpp_trivia(text, pos + m_kw.end(), allow_api=True)
+    m_name = re.match(r"(\w+)(?:\s+final\b)?", text[pos:])
+    if not m_name:
+        return None
+    cpp = m_name.group(1)
+    pos = _impact_skip_cpp_trivia(text, pos + m_name.end(), allow_api=False)
+    base = ""
+    if pos < len(text) and text[pos] == ":":
+        m_base = re.match(r":\s*(?:public\s+|protected\s+|private\s+)?(?:\w+\s*::\s*)*(\w+)", text[pos:])
+        if m_base:
+            base = m_base.group(1)
+            pos += m_base.end()
+    return cpp, base, pos
+
+
+def _impact_body_span(text, pos):
+    """Find the (open_brace, close_brace) span of a class/struct body starting after its header at `pos`.
+    Returns None for forward declarations (';' before '{'); returns (open, len(text)) if unclosed."""
+    n = len(text)
+    i = pos
+    open_at = -1
+    while i < n:
+        c = text[i]
+        if c == "/" and i + 1 < n:
+            if text[i + 1] == "/":
+                nl = text.find("\n", i + 2)
+                i = n if nl < 0 else nl + 1
+                continue
+            if text[i + 1] == "*":
+                ec = text.find("*/", i + 2)
+                i = n if ec < 0 else ec + 2
+                continue
+        if c in ("'", '"'):
+            q = c
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if c == ";":
+            return None
+        if c == "{":
+            open_at = i
+            break
+        i += 1
+    if open_at < 0:
+        return None
+    depth = 0
+    i = open_at
+    while i < n:
+        c = text[i]
+        if c == "/" and i + 1 < n:
+            if text[i + 1] == "/":
+                nl = text.find("\n", i + 2)
+                i = n if nl < 0 else nl + 1
+                continue
+            if text[i + 1] == "*":
+                ec = text.find("*/", i + 2)
+                i = n if ec < 0 else ec + 2
+                continue
+        if c in ("'", '"'):
+            q = c
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return open_at, i
+        i += 1
+    return open_at, n
+
+
 def _impact_module_of(rel, build_dirs=None):
     """The module a Source file belongs to: the nearest folder above it with a <Module>.Build.cs (build_dirs maps
     lowered folders to module names), else the folder right under Source."""
@@ -27078,7 +27479,7 @@ def _impact_module_of(rel, build_dirs=None):
 def impact_declarations(rel, text, build_dirs=None):
     """Reflected declarations in one C++ file: UCLASS/USTRUCT/UINTERFACE/UENUM types and UPROPERTY/UFUNCTION
     members, each with its reflected name (the A/U/F/I prefix removed the way UHT does), owner, base and line."""
-    out, types = [], []
+    out, types, scopes = [], [], []
     module = _impact_module_of(rel, build_dirs)
     line, at = 1, 0
     for m in _IMPACT_MACRO_RX.finditer(text):
@@ -27092,16 +27493,20 @@ def impact_declarations(rel, text, build_dirs=None):
         line += text.count("\n", at, m.start())
         at = m.start()
         if macro in ("UCLASS", "USTRUCT", "UINTERFACE", "UENUM"):
-            t = _IMPACT_TYPE_RX.match(text, end)
-            if not t:
+            parsed = _impact_parse_type_head(text, end)
+            if not parsed:
                 continue
+            cpp, base, head_end = parsed
             kind = {"UCLASS": "class", "USTRUCT": "struct", "UINTERFACE": "interface", "UENUM": "enum"}[macro]
-            cpp = t.group(2)
             prefixes = _IMPACT_TYPE_PREFIXES.get(kind, "")
             name = cpp[1:] if len(cpp) > 2 and cpp[0] in prefixes and cpp[1].isupper() else cpp
-            decl = {"kind": kind, "cpp": cpp, "name": name, "owner": "", "base": t.group(3) or "",
+            decl = {"kind": kind, "cpp": cpp, "name": name, "owner": "", "base": base,
                     "file": rel, "line": line, "module": module, "pos": m.start()}
             types.append(decl)
+            if kind != "enum":
+                span = _impact_body_span(text, head_end)
+                if span is not None:
+                    scopes.append((span[0], span[1], decl))
             out.append(decl)
             continue
         stop = text.find("(" if macro == "UFUNCTION" else ";", end)
@@ -27117,8 +27522,12 @@ def impact_declarations(rel, text, build_dirs=None):
             name = mm.group(1) if mm else ""
         if not name or name[0].isdigit():
             continue
-        owner = [d for d in types if d["pos"] < m.start()]
-        owner = owner[-1] if owner else None
+        enclosing = [s for s in scopes if s[0] < m.start() < s[1]]
+        if enclosing:
+            owner = max(enclosing, key=lambda s: s[0])[2]
+        else:
+            non_enum = [d for d in types if d["pos"] < m.start() and d["kind"] != "enum"]
+            owner = non_enum[-1] if non_enum else None
         out.append({"kind": "function" if macro == "UFUNCTION" else "property", "cpp": name, "name": name,
                     "owner": owner["name"] if owner else "", "owner_cpp": owner["cpp"] if owner else "",
                     "owner_kind": owner["kind"] if owner else "", "base": "", "file": rel, "line": line,
@@ -28283,23 +28692,17 @@ class ImpactRun(object):
 
     def write_cache(self, skip=()):
         """Save the cache now, under the lock: two runs at once, one merges, writes and renames (skip: merge_saved)."""
-        locked = _impact_lock(self.cache_path + ".lock")
-        try:
-            _impact_drop_stale_temps(self.cache_path)
-            if _impact_stat(self.cache_path) != self.cache_stat:
-                self.merge_saved(self.new_cache, skip)
-            impact_cache_save(self.cache_path, self.new_cache,
-                              lambda done, total: self.progress("cache MB written", done, total))
-            self.cache_stat = _impact_stat(self.cache_path)     # this run's own save: nothing to merge next time
-            self.cache_written, self.cache_changed, self.cache_error = True, False, None
-        except (OSError, IOError) as e:
-            self.cache_error = str(e)
-        finally:
-            if locked:
-                try:
-                    os.remove(self.cache_path + ".lock")
-                except OSError:
-                    pass
+        with _LocalLock(self.cache_path + ".lock", timeout=10.0, best_effort=True, cleanup=True):
+            try:
+                _impact_drop_stale_temps(self.cache_path)
+                if _impact_stat(self.cache_path) != self.cache_stat:
+                    self.merge_saved(self.new_cache, skip)
+                impact_cache_save(self.cache_path, self.new_cache,
+                                  lambda done, total: self.progress("cache MB written", done, total))
+                self.cache_stat = _impact_stat(self.cache_path)     # this run's own save: nothing to merge next time
+                self.cache_written, self.cache_changed, self.cache_error = True, False, None
+            except (OSError, IOError) as e:
+                self.cache_error = str(e)
 
     def save_cache(self, skip=()):
         """Count what was not read, save the cache when it changed, and take the current records outside --under."""
