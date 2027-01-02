@@ -1109,6 +1109,32 @@ def impact_cache_load(path):
     return obj["packages"], "loaded"
 
 
+def _impact_lock(path, wait=10.0, stale=60.0):
+    """Take a lock file (created exclusively) for one cache save; wait up to `wait` s, and take over a lock older than
+    `stale` s (a run that died). Kept for backwards compatibility; impact_cache_save uses _LocalLock."""
+    try:
+        ensure_dir(os.path.dirname(path))
+    except OSError:
+        pass
+    end = time.time() + wait
+    while True:
+        try:
+            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            return True
+        except OSError as e:
+            if e.errno not in (errno.EEXIST, errno.EACCES):
+                return False
+        try:
+            if time.time() - os.path.getmtime(path) > stale:
+                os.remove(path)
+                continue
+        except OSError:
+            pass
+        if time.time() > end:
+            return False
+        time.sleep(0.05)
+
+
 def _impact_drop_stale_temps(path, age=600):
     """Remove temporary cache files left by runs killed during a save (another run's live save rewrites its own about
     every MB, so one untouched for `age` seconds is dead). A file still open on Windows cannot be removed: left as is."""

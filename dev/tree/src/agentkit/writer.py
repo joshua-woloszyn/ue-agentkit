@@ -906,23 +906,45 @@ class Writer(object):
                 # 7.1: an entry of AgentKit's that the owner edited is still AgentKit's (it runs AgentKit's hook):
                 # it is kept, or replaced with --overwrite, and never gets a second copy beside it
                 kept_edits = self._match_edited_hooks(lst, o.items, added, path, label, notes)
-                for item in o.items:
-                    kept_edit = any(item is w for w, _theirs in kept_edits)
-                    if item not in lst and not kept_edit:
-                        lst.append(item)
-                    if item not in added:
-                        added.append(item)      # AgentKit's entry (or kept edited copy): tracked in manifest
+                kept_by_want = dict((id(w), t) for w, t in kept_edits)
+                kept_theirs = [t for _w, t in kept_edits]
                 for item in list(added):
                     if item not in o.items:
                         if item in lst:
                             lst.remove(item)
                         added.remove(item)
+                user_items = [x for x in lst if x not in o.items and not any(x is t for t in kept_theirs)]
+                kit_items = [kept_by_want[id(item)] if id(item) in kept_by_want else item for item in o.items]
+                lst[:] = user_items + kit_items
+                added = list(o.items)
                 if lst is not cur and (lst or cur is not None):
                     doc.set(o.json_key, lst)
                 entry["added"] = added
                 entry["owner"] = o.owner
                 entry["created_file"] = created
                 plan.entries.append(entry)
+        if created:
+            order_by_parent = OrderedDict()
+            for o in outs:
+                for depth in range(len(o.json_key)):
+                    parent = tuple(o.json_key[:depth])
+                    child = o.json_key[depth]
+                    bucket = order_by_parent.setdefault(parent, [])
+                    if child not in bucket:
+                        bucket.append(child)
+            for parent, want_keys in order_by_parent.items():
+                node = doc.data if not parent else doc.get(list(parent))
+                if isinstance(node, dict):
+                    reordered = OrderedDict()
+                    for k in want_keys:
+                        if k in node:
+                            reordered[k] = node[k]
+                    for k, v in node.items():
+                        if k not in reordered:
+                            reordered[k] = v
+                    if list(reordered.keys()) != list(node.keys()):
+                        node.clear()
+                        node.update(reordered)
         changed = doc.dumps() != before
         if doc.had_comments and changed:
             # Claude Code skips a settings file with a comment completely (generate.claude_reads): entries added by

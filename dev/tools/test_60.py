@@ -24394,8 +24394,9 @@ class MYGAME_API UE_DEPRECATED(5.3, "Use NewHero") AOldHero : public ACharacter
 """
     decls = uak.impact_declarations("Source/MyGame/OldHero.h", hdr)
     by_name = dict((d["cpp"], d) for d in decls)
-    check("W5-7 (M42/O13) impact_declarations parses UE_DEPRECATED/[[deprecated]] & scopes inline UENUM/USTRUCT; _impact_lock removed",
-          not hasattr(uak, "_impact_lock") and
+    save_src = inspect.getsource(uak.impact_cache_save)
+    check("W5-7 (M42/O13) impact_declarations parses UE_DEPRECATED/[[deprecated]] & scopes inline UENUM/USTRUCT; impact_cache_save uses _LocalLock",
+          "_LocalLock(" in save_src and
           by_name.get("AOldHero", {}).get("base") == "ACharacter" and
           by_name.get("FHeroSlot", {}).get("kind") == "struct" and
           by_name.get("Health", {}).get("owner_cpp") == "AOldHero" and
