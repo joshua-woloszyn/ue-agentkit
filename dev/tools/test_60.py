@@ -10780,10 +10780,10 @@ def t_71_overlay_window():
     off_win, _w = tried_71(lambda: command(["overlay", "--state"], "/usr/bin/python3", False), ([], {}))
     check("A71-8 every `uak` the window starts on Windows gets the flag CREATE_NO_WINDOW (a console that has no "
           "window, which the programs `uak` starts share) and no input; elsewhere no flag",
-          on_win[0][:1] == ["C:\\Py312\\python.exe"] and on_win[0][2:] == ["overlay", "--state"] and
+          on_win[0][:3] == ["C:\\Py312\\python.exe", "-X", "utf8"] and on_win[0][4:] == ["overlay", "--state"] and
           on_win[1].get("creationflags") == 0x08000000 and on_win[1].get("stdin") == subprocess.DEVNULL and
-          off_win[0][:1] == ["/usr/bin/python3"] and
-          [os.path.abspath(x) for x in off_win[0][1:2]] == [os.path.abspath(UAK)] and
+          off_win[0][:3] == ["/usr/bin/python3", "-X", "utf8"] and
+          [os.path.abspath(x) for x in off_win[0][3:4]] == [os.path.abspath(UAK)] and
           "creationflags" not in off_win[1], (on_win, off_win))
     ran, threads = [], []
 
@@ -24539,6 +24539,106 @@ def t_1055_wave6_runtime_and_launchers():
           (cached_after_0, bad_hits, good_hits))
 
 
+def t_1055_wave7_ui_and_companion():
+    """Wave 7 regressions: overlay Compare popup stability on lightweight multi-option plans, standalone saved
+    small/bar view retention, -X utf8 in uak_command & OutputRun, ButtonWin32.preview_bitmap GDI HFONT cleanup,
+    unpinned tab dismissal in app.close_tab, companion incremental DOM updates + plan_options + 0-pass test failure
+    red badge + bounded tailscale up timeout."""
+    print("\n== 10.55 wave 7: overlay, desktop app, and phone companion UI")
+    import inspect
+
+    ov = load("ov_w7", os.path.join(SRC, "content", "runtime", "overlay.py"))
+    sys.path.insert(0, os.path.join(SRC, "src"))
+    from agentkit import app as appmod, companion as co
+
+    # W7-1: Compare popup stability (sync_list key ignores volatile df.last/time.time()) & standalone saved view kept
+    sync_src = inspect.getsource(ov.Overlay.sync_list)
+    main_src = inspect.getsource(ov.main)
+    feed = ov.Board([])
+    t0 = time.time()
+    feed.add({"ts": t0, "session": "s1", "kind": "prompt", "what": "Choose option"})
+    feed.add({"ts": t0 + 1, "session": "s1", "kind": "wait", "who": "director", "what": "Plan ready for approval",
+              "plan_options": [
+                  {"label": "Option A", "title": "Fast patch", "recommended": True,
+                   "steps": [{"text": "Edit Foo.cpp", "status": "pending"}]},
+                  {"label": "Option B", "title": "Full refactor", "recommended": False,
+                   "steps": [{"text": "Rewrite Bar.cpp", "status": "pending"}]},
+              ]})
+    win = overlay_window_71(ov, feed)
+    win.list_win = None
+    win.started = 0.0
+    ov.Overlay.sync_list(win)
+    k1 = win.list_key
+    # Simulate subsequent ticks and unrelated activity advancing df.last while list_ts == 0
+    feed.front().last = t0 + 99.0
+    ov.Overlay.sync_list(win)
+    k2 = win.list_key
+    check("W7-1 overlay sync_list key stays stable across ticks on lightweight multi-option plans; standalone main keeps saved view",
+          k1 is not None and k1 == k2 and "app.set_view(\"full\")" not in main_src and "df.list_ts" in sync_src,
+          (k1, k2))
+
+    # W7-2: -X utf8 in overlay.uak_command and app.run_output; preview_bitmap restores old_font & DeleteDC before DeleteObject
+    cmd_w, _kw = ov.uak_command(["doctor"], "C:\\Py312\\pythonw.exe", True, lambda p: True, "C:\\Game\\AgentKit\\tools")
+    ro_src = inspect.getsource(appmod.App.run_output)
+    pb_src = inspect.getsource(ov.ButtonWin32.preview_bitmap)
+    ps_src = inspect.getsource(ov.ButtonWin32.preview_start)
+    check("W7-2 -X utf8 in uak_command & OutputRun; preview_bitmap deselects HFONT and deletes DC before DeleteObject while keeping taskbar hook",
+          cmd_w[1:3] == ["-X", "utf8"] and '"-X", "utf8"' in ro_src and
+          "old_font" in pb_src and pb_src.index("g.DeleteDC(dc)") < pb_src.index("g.DeleteObject(f)") and
+          "gc.disable()" in ps_src,
+          (cmd_w[:4],))
+
+    # W7-3: closing an unpinned tab records effective_session() in dismissed_sessions and auto _request respects it
+    ct_src = inspect.getsource(appmod.App.close_tab)
+    req_src = inspect.getsource(appmod.App._request)
+    check("W7-3 app.close_tab records effective_session() for unpinned tabs and _request guards dismissed sessions",
+          "tab.effective_session()" in ct_src and "dismissed_sessions" in req_src, "")
+
+    # W7-4: companion exports plan_options + tests.ok, trims option reports under STATE_MAX, and PAGE has incremental DOM + plan_options + red 0-pass test
+    f_co = ov.Feed([])
+    f_co.add({"ts": t0, "kind": "prompt", "what": "Pick approach"})
+    f_co.add({"ts": t0 + 1, "kind": "report", "planned": True, "who": "director",
+              "plan_options": [
+                  {"label": "Option A", "title": "Minimal change", "recommended": True,
+                   "steps": [{"text": "Patch actor", "status": "in_progress"}], "report": "Task: A\nSummary:\n- Fast"},
+                  {"label": "Option B", "title": "Clean rewrite", "recommended": False,
+                   "steps": [{"text": "Refactor system", "status": "pending"}], "report": "Task: B\nSummary:\n- Clean"},
+              ]})
+    f_co.add({"ts": t0 + 2, "kind": "result", "of": "test", "ok": False, "passed": 0, "failed": 0})
+    fdoc = co.feed_doc(ov, f_co, t0 + 5)
+    big_opts = {"projects": [{"sessions": [{"plan_options": [{"label": "A", "report": "x" * 600000}],
+                                            "steps": [], "files": [], "plan": []}]}]}
+    enc_small = co.encode_doc(big_opts)
+    page = co.PAGE
+    check("W7-4 companion exports plan_options & tests.ok (0-pass failure), trims oversized option reports, and PAGE does incremental DOM without innerHTML",
+          len(fdoc.get("plan_options") or []) == 2 and fdoc.get("tests", {}).get("ok") is False and
+          len(enc_small) <= co.STATE_MAX and b'"report"' not in enc_small and
+          "updateTimes(" in page and "cardSigs" in page and "plan_options" in page and "s.tests.ok === false" in page and
+          not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function", page),
+          (fdoc.get("tests"), len(fdoc.get("plan_options") or []), len(enc_small)))
+
+    # W7-5: TailscaleSetup clamps fractional limit >= 1s (never --timeout=0s) and caps <= 900s
+    lab = os.path.join(WORK, "w7_ts_timeout")
+    os.makedirs(lab, exist_ok=True)
+    ts_args_file = os.path.join(lab, "up.args")
+    fake_ts = os.path.join(lab, "tailscale")
+    write(fake_ts, "#!/bin/sh\nif [ \"$1\" = \"status\" ]; then\n"
+                   "  echo '{\"BackendState\":\"NeedsLogin\",\"AuthURL\":\"\",\"Self\":{\"DNSName\":\"\",\"TailscaleIPs\":null}}'\n"
+                   "elif [ \"$1\" = \"up\" ]; then\n"
+                   "  echo \"$@\" > \"%s\"\n"
+                   "  sleep 2\n"
+                   "fi\n" % ts_args_file)
+    os.chmod(fake_ts, 0o755)
+    ts_runner = co.TailscaleSetup(opener=lambda u: None, places=(fake_ts,), winget="", poll=0.05, limit=0.3, settle=1.0)
+    ts_runner.start()
+    end = time.time() + 6.0
+    while time.time() < end and ts_runner.state not in ("done", "failed"):
+        time.sleep(0.05)
+    up_args = read(ts_args_file).strip() if os.path.isfile(ts_args_file) else ""
+    check("W7-5 TailscaleSetup clamps fractional timeout to --timeout=1s (never 0s) and exits cleanly on timeout",
+          ts_runner.state == "failed" and "--timeout=1s" in up_args, (ts_runner.state, up_args))
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -24585,7 +24685,7 @@ def main():
                t_wave5_readonly_editor_mcp, t_plan_options, t_editor_close_restart, t_uak_save,
                t_cleanup_sessions_director_spawn, t_1055_wave1_safety, t_1055_wave2_claude_and_hooks,
                t_1055_wave3_setup_and_formats, t_1055_wave4_skills_and_reports, t_1055_wave5_editor_and_impact,
-               t_1055_wave6_runtime_and_launchers):
+               t_1055_wave6_runtime_and_launchers, t_1055_wave7_ui_and_companion):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

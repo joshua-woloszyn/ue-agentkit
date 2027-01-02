@@ -1415,7 +1415,7 @@ class ButtonWin32(object):
         bitmap = g.CreateDIBSection(None, ct.byref(head), 0, ct.byref(bits), None, 0)
         if not bitmap or not bits.value:
             return None
-        n, done, fonts = w * h, False, {}
+        n, done, fonts, before, old_font = w * h, False, {}, None, None
         dc = g.CreateCompatibleDC(None)
         try:
             if not dc:
@@ -1426,10 +1426,15 @@ class ButtonWin32(object):
             size = wt.SIZE()
 
             def font(px, bold):
+                nonlocal old_font
                 if (px, bold) not in fonts:             # Segoe UI, smoothed without ClearType's colours
                     fonts[(px, bold)] = g.CreateFontW(-int(px), 0, 0, 0, 700 if bold else 400, 0, 0, 0, 1, 0, 0, 4,
                                                       0, "Segoe UI")
-                g.SelectObject(dc, fonts[(px, bold)])
+                hfont = fonts[(px, bold)]
+                if hfont:
+                    prev = g.SelectObject(dc, hfont)
+                    if old_font is None and prev:
+                        old_font = prev
 
             def measure(text, px, bold):
                 font(px, bold)
@@ -1442,7 +1447,12 @@ class ButtonWin32(object):
                 box = wt.RECT(int(x), int(y), int(right), int(y + px * 1.5))
                 u.DrawTextW(dc, text, -1, ct.byref(box), 0x20 | 0x800 | 0x8000)   # one line, no &, "..." at its end
             ct.windll.gdi32.GdiFlush()
-            g.SelectObject(dc, before)
+            if old_font:
+                g.SelectObject(dc, old_font)
+                old_font = None
+            if before:
+                g.SelectObject(dc, before)
+                before = None
             # GDI leaves the pixels it wrote text on see-through (their alpha 0): every pixel solid
             data = bytearray((ct.c_ubyte * (n * 4)).from_address(bits.value))
             data[3::4] = b"\xff" * n
@@ -1450,10 +1460,15 @@ class ButtonWin32(object):
             done = True
             return bitmap
         finally:
-            for f in fonts.values():
-                g.DeleteObject(f)
             if dc:
+                if old_font:
+                    g.SelectObject(dc, old_font)
+                if before:
+                    g.SelectObject(dc, before)
                 g.DeleteDC(dc)
+            for f in fonts.values():
+                if f:
+                    g.DeleteObject(f)
             if not done:
                 g.DeleteObject(bitmap)
 
@@ -1683,7 +1698,7 @@ def uak_command(args, exe=None, windows=None, exists=os.path.isfile, here=None):
     kw = {"stdin": subprocess.DEVNULL}
     if windows:
         kw["creationflags"] = NO_WINDOW
-    return [console_python(exe, windows, exists), uak] + list(args), kw
+    return [console_python(exe, windows, exists), "-X", "utf8", uak] + list(args), kw
 
 
 def file_tip(path, f):
@@ -8568,11 +8583,16 @@ class Overlay(object):
             # Lightweight plan-mode options (before planned-report arrives) still populate the popup/tabs.
             raw_opts = list(df_opts)
         if len(raw_opts) >= 2:
-            ts_val = df.list_ts or getattr(df, "last", 0.0) or time.time()
             sel_i = max(0, min(len(raw_opts) - 1, sel_i))
-            opt_sig = tuple((str(o.get("label") or ""), len(o.get("report") or o.get("body") or ""),
-                             len(o.get("steps") or ())) for o in raw_opts)
-            key = ("opts", dsess, df.task_started, ts_val, sel_i, opt_sig)
+            opt_sig = tuple((
+                str(o.get("label") or ""),
+                str(o.get("title") or ""),
+                bool(o.get("recommended")),
+                tuple((s.get("text") if isinstance(s, dict) else str(s),
+                       s.get("status") if isinstance(s, dict) else "") for s in (o.get("steps") or ())),
+                o.get("report") or o.get("body") or "",
+            ) for o in raw_opts)
+            key = ("opts", dsess, df.task_started, df.list_ts, sel_i, opt_sig)
         elif df.list_ts and df.list_body:
             key = ("line", dsess, df.task_started, df.list_ts)
             doc = {"ts": df.list_ts, "format": df.list_body[0], "body": df.list_body[1]}
@@ -8582,7 +8602,7 @@ class Overlay(object):
             return
         self.list_key = key
         if len(raw_opts) >= 2:
-            ts_val = df.list_ts or getattr(df, "last", 0.0) or time.time()
+            ts_val = df.list_ts or getattr(df, "last", 0.0) or getattr(df, "task_started", 0.0) or time.time()
             parsed_opts = []
             for o in raw_opts:
                 blocks = self._parse_option_blocks(o, ts_val)
@@ -8617,9 +8637,11 @@ class Overlay(object):
         df = self.viewed()
         if hasattr(df, "select_plan_option"):
             df.select_plan_option(index)
+        was_cmp = bool(self.list_compare)
         self.list_compare = False
+        prev_key = self.list_key
         self.sync_list()
-        if self.list_win is not None and self.list_doc:
+        if (was_cmp or self.list_key == prev_key) and self.list_win is not None and self.list_doc:
             self._list_title()
             self.fill_list()
         self.redraw()
@@ -11293,8 +11315,6 @@ def main(argv=None):
         app.set_scale(min(200, max(75, a.scale)) / 100.0)
     if a.minimized:
         root.after(40, app.minimize)
-    elif not a.view and not a.demo and a.at is None and app.view != "full":
-        app.set_view("full")
     if a.tasks or a.task or a.scroll:
         def history():
             app.archive.scan(force=True)

@@ -265,6 +265,42 @@ def feed_doc(ovmod, feed, now):
     doc["plan"] = [{"text": _text(p.get("text"), 200), "status": str(p.get("status") or "pending"),
                     "by": label(p.get("by")) if p.get("by") else ""}
                    for p in list(feed.plan)[:60] if isinstance(p, dict)]
+
+    def _clean_report(raw, fmt="text", limit=20000):
+        text = str(raw or "")
+        if str(fmt or "").lower() == "html" or "<html" in text[:200].lower():
+            import re
+            import html as _html
+            text = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", text)
+            text = re.sub(r"(?i)<(?:br|/p|/div|/tr|/li|/h\d)\b[^>]*>", "\n", text)
+            text = re.sub(r"<[^>]+>", " ", text)
+            text = _html.unescape(text)
+        lines = [" ".join(line.split()) for line in text.splitlines()]
+        return _text("\n".join(x for x in lines if x), limit)
+
+    raw_opts = getattr(feed, "plan_options", None) or []
+    if isinstance(raw_opts, list) and len(raw_opts) >= 2:
+        opts_out = []
+        for o in raw_opts[:6]:
+            if not isinstance(o, dict):
+                continue
+            osteps = []
+            for st in (o.get("steps") or [])[:40]:
+                if isinstance(st, dict):
+                    osteps.append({"text": _text(st.get("text"), 200), "status": str(st.get("status") or "pending"),
+                                   "by": label(st.get("by")) if st.get("by") else ""})
+                elif isinstance(st, str) and st.strip():
+                    osteps.append({"text": _text(st, 200), "status": "pending", "by": ""})
+            rep_txt = _clean_report(o.get("report") or o.get("body") or "", limit=8000)
+            entry = {"label": _text(o.get("label") or "Option", 40),
+                     "title": _text(o.get("title") or o.get("label") or "Option", 160),
+                     "recommended": bool(o.get("recommended")), "steps": osteps}
+            if rep_txt:
+                entry["report"] = rep_txt
+            opts_out.append(entry)
+        if len(opts_out) >= 2:
+            doc["plan_options"] = opts_out
+            doc["plan_opt_sel"] = max(0, min(len(opts_out) - 1, int(_num(getattr(feed, "plan_opt_sel", 0)))))
     steps = []
     raw_steps = list(feed.steps)
     raw_keys = feed.step_key_list() if hasattr(feed, "step_key_list") else [st[1] for st in raw_steps]
@@ -292,21 +328,15 @@ def feed_doc(ovmod, feed, now):
         doc["build"] = {"ok": bool(build.get("ok")), "errors": int(_num(build.get("errors"))),
                         "ts": _num(build.get("ts"))}
     if isinstance(tests, dict):
-        doc["tests"] = {"passed": int(_num(tests.get("passed"))), "failed": int(_num(tests.get("failed"))),
+        failed_n = int(_num(tests.get("failed")))
+        passed_n = int(_num(tests.get("passed")))
+        ok_flag = bool(tests.get("ok", failed_n == 0)) and failed_n == 0
+        doc["tests"] = {"passed": passed_n, "failed": failed_n, "ok": ok_flag,
                         "ts": _num(tests.get("ts")), "names": [_text(x, 120) for x in (tests.get("names") or [])[:10]]}
     body = getattr(feed, "list_body", None)
     if isinstance(body, tuple) and len(body) == 2 and isinstance(body[1], str) and body[1].strip():
-        text = body[1]
-        if str(body[0]).lower() == "html":      # the report as a page: its words only
-            import re
-            text = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", text)
-            text = re.sub(r"(?i)<(?:br|/p|/div|/tr|/li|/h\d)\b[^>]*>", "\n", text)
-            text = re.sub(r"<[^>]+>", " ", text)
-            import html
-            text = html.unescape(text)
-        lines = [" ".join(line.split()) for line in text.splitlines()]
         doc["report"] = {"planned": bool(getattr(feed, "list_planned", False)),
-                         "text": _text("\n".join(x for x in lines if x), 20000)}
+                         "text": _clean_report(body[1], fmt=body[0], limit=20000)}
     return doc
 
 
@@ -361,6 +391,9 @@ def encode_doc(doc):
             for s in p.get("sessions") or []:
                 if cut == "report":
                     s.pop("report", None)
+                    for opt in s.get("plan_options") or []:
+                        if isinstance(opt, dict):
+                            opt.pop("report", None)
                 else:
                     for key in ("steps", "files", "plan"):
                         s[key] = (s.get(key) or [])[-15:] if key == "steps" else (s.get(key) or [])[:15]
@@ -564,23 +597,29 @@ class TailscaleSetup(object):
             except OSError:
                 pass
         said = []
+        limit_s = max(0.2, min(900.0, float(self.limit)))
+        timeout_arg = max(1, min(900, int(limit_s) + (1 if limit_s > int(limit_s) else 0)))
         try:
-            proc = subprocess.Popen([exe, "up", "--timeout=%ds" % int(self.limit)], **kw)
+            proc = subprocess.Popen([exe, "up", "--timeout=%ds" % timeout_arg], **kw)
         except OSError as exc:
             return self._say("failed", "Tailscale is installed but its sign-in could not be started (%s). Open "
                                        "Tailscale from the Start menu, sign in, then click \"Look again\"." % exc)
 
         def read():
-            for raw in iter(proc.stdout.readline, b""):
-                said.append(raw.decode("utf-8", "replace"))
+            try:
+                for raw in iter(proc.stdout.readline, b""):
+                    said.append(raw.decode("utf-8", "replace"))
+            except (OSError, ValueError):
+                pass
         reader = threading.Thread(target=read, daemon=True)
         reader.start()
-        end = time.time() + self.limit
+        end = time.time() + limit_s
         waiting_text = ("Sign in to Tailscale in the browser page that opened (you can create a free account "
                         "there). This window goes on by itself when that is done.")
         try:
             while time.time() < end:
-                info = tailscale_info(self.places) or info
+                rem = max(0.5, min(3.0, end - time.time()))
+                info = tailscale_info(self.places, timeout=rem) or info
                 if info.get("running"):
                     self.info = info
                     return self._say("done", "Tailscale is on. This PC is %s." % (info.get("name") or info.get("ip")))
@@ -599,14 +638,14 @@ class TailscaleSetup(object):
                     self._say("signin", "Signed in. Your Tailscale network wants this PC approved by its "
                                         "administrator (the Machines page of Tailscale's admin console).")
                 if proc.poll() is not None and proc.returncode != 0 and not url:
-                    time.sleep(self.poll)
-                    info = tailscale_info(self.places) or info
+                    time.sleep(min(self.poll, max(0.05, end - time.time())))
+                    info = tailscale_info(self.places, timeout=max(0.5, min(3.0, end - time.time()))) or info
                     if info.get("running"):
                         continue
                     last = [x.strip() for x in said if x.strip()][-1:] or ["no message"]
                     return self._say("failed", "Tailscale did not start its sign-in (%s). Open Tailscale from the "
                                                "Start menu, sign in, then click \"Look again\"." % last[0][:200])
-                time.sleep(self.poll)
+                time.sleep(min(self.poll, max(0.05, end - time.time())))
             self._say("failed", "Tailscale's sign-in was not finished in time. Click \"Set up Tailscale on this PC\" to "
                                 "try again.")
         finally:
@@ -628,6 +667,11 @@ class TailscaleSetup(object):
                     proc.wait(timeout=1)
                 except (OSError, subprocess.SubprocessError):
                     pass
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except OSError:
+                pass
 
 
 def base_private(base):
@@ -919,6 +963,13 @@ li small { display:block; color:#7d8494; font-size:12.5px; }
 .team span { font-size:13px; padding:4px 9px; border-radius:999px; border:1px solid var(--line); color:#7d8494; }
 .team span.worked { color:var(--dim); } .team span.active { color:var(--ink); border-color:var(--blue);
                     background:#1d2a40; }
+.opts { display:flex; flex-wrap:wrap; gap:6px; margin:4px 0 8px; }
+.opt { font:inherit; font-size:13px; padding:5px 10px; border-radius:8px; background:#1c202b; color:var(--dim);
+       border:1px solid var(--line); cursor:pointer; }
+.opt.on { color:var(--ink); border-color:var(--accent); background:#321f38; font-weight:600; }
+.opt-title { font-size:14px; color:var(--dim); margin:0 0 6px; display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+.rec { font-size:11px; font-weight:650; color:var(--green); background:#183326; border:1px solid #235a40;
+       border-radius:999px; padding:1px 7px; }
 pre { white-space:pre-wrap; overflow-wrap:anywhere; font:13px/1.4 ui-monospace,Menlo,Consolas,monospace;
       color:var(--dim); background:#1c202b; border:1px solid var(--line); border-radius:10px; padding:10px; margin:0;
       max-height:50vh; overflow:auto; }
@@ -939,6 +990,8 @@ var KEY = (function () {
   return k;
 })();
 var open = {};          // which cards are unfolded, by project and session
+var optSel = {};        // chosen plan option index, by card key
+var projNodes = {}, projSigs = {}, cardNodes = {}, cardSigs = {}, noteKey = "";
 var last = null, lastOk = 0, timer = null, offset = 0;
 function el(tag, cls, text) {
   var n = document.createElement(tag);
@@ -962,6 +1015,35 @@ function clock(ts) {
 }
 function color(c) { return /^#[0-9a-fA-F]{6}$/.test(c || "") ? c : "#c6cad3"; }
 function section(parent, title) { parent.appendChild(el("h2", "", title)); }
+function updateTimes(now) {
+  var nodes = document.querySelectorAll("time[data-since]"), i;
+  for (i = 0; i < nodes.length; i++) {
+    var ts = Number(nodes[i].getAttribute("data-since") || 0);
+    var txt = ago(ts, now);
+    if (nodes[i].textContent !== txt) { nodes[i].textContent = txt; }
+  }
+}
+function clearMain() {
+  var main = document.getElementById("main");
+  while (main.firstChild) { main.removeChild(main.firstChild); }
+  projNodes = {}; projSigs = {}; cardNodes = {}; cardSigs = {};
+}
+function showNote(id, title, body) {
+  if (noteKey === id) { return; }
+  clearMain();
+  noteKey = id;
+  var n = el("div", "note");
+  n.appendChild(el("b", "", title));
+  n.appendChild(document.createTextNode(body));
+  document.getElementById("main").appendChild(n);
+}
+function optionIndex(s, key) {
+  var opts = s.plan_options || [];
+  if (opts.length < 2) { return 0; }
+  var idx = optSel.hasOwnProperty(key) ? optSel[key] : (s.plan_opt_sel || 0);
+  if (idx < 0 || idx >= opts.length) { idx = 0; }
+  return idx;
+}
 function sessionCard(p, s, key, now) {
   var card = el("div", "card");
   var head = el("button", "head");
@@ -971,19 +1053,31 @@ function sessionCard(p, s, key, now) {
   var dot = el("i"); dot.style.background = color(h.color);
   who.appendChild(dot);
   who.appendChild(el("span", "", h.who || "Director"));
-  var t = el("time", "", ago(h.since, now)); who.appendChild(t);
+  var t = el("time", "", ago(h.since, now));
+  t.setAttribute("data-since", String(h.since || 0));
+  who.appendChild(t);
   head.appendChild(who);
   head.appendChild(el("div", "what", h.what || ""));
   if (h.sub) { head.appendChild(el("div", "sub", h.sub)); }
   if (h.why) { head.appendChild(el("div", "why", String(h.why).replace(/^for: /, "your request: "))); }
-  var plan = s.plan || [], done = 0, i;
+  var opts = (s.plan_options && s.plan_options.length >= 2) ? s.plan_options : null;
+  var sel = optionIndex(s, key);
+  var activeOpt = opts ? opts[sel] : null;
+  var plan = (activeOpt && activeOpt.steps && activeOpt.steps.length) ? activeOpt.steps : (s.plan || []);
+  var done = 0, i;
   for (i = 0; i < plan.length; i++) { if (plan[i].status === "completed") { done++; } }
   var chips = el("div", "chips");
+  if (opts) { chips.appendChild(el("span", "chip plan", opts.length + " plan options")); }
   if (plan.length) { chips.appendChild(el("span", "chip plan", "Plan " + done + "/" + plan.length)); }
   if (s.build) { chips.appendChild(el("span", "chip " + (s.build.ok ? "ok" : "bad"),
       s.build.ok ? "Build OK" : "Build failed" + (s.build.errors ? " (" + s.build.errors + ")" : ""))); }
-  if (s.tests) { chips.appendChild(el("span", "chip " + (s.tests.failed ? "bad" : "ok"),
-      "Tests " + s.tests.passed + " passed" + (s.tests.failed ? ", " + s.tests.failed + " failed" : ""))); }
+  if (s.tests) {
+    var tBad = Boolean(s.tests.failed || s.tests.ok === false);
+    var tLbl = (tBad && !s.tests.failed && !s.tests.passed)
+      ? "Tests failed (0 ran)"
+      : ("Tests " + s.tests.passed + " passed" + (s.tests.failed ? ", " + s.tests.failed + " failed" : (tBad ? " (failed)" : "")));
+    chips.appendChild(el("span", "chip " + (tBad ? "bad" : "ok"), tLbl));
+  }
   var changed = 0, files = s.files || [];
   for (i = 0; i < files.length; i++) { if (files[i].edit) { changed++; } }
   if (changed) { chips.appendChild(el("span", "chip", changed + (changed === 1 ? " file changed" : " files changed"))); }
@@ -993,7 +1087,23 @@ function sessionCard(p, s, key, now) {
   if (!open[key]) { return card; }
   var more = el("div", "more");
   if (s.task) { section(more, "Your request"); more.appendChild(el("div", "sub", s.task)); }
-  section(more, "Plan");
+  section(more, opts ? "Plan options" : "Plan");
+  if (opts) {
+    var bar = el("div", "opts");
+    for (i = 0; i < opts.length; i++) {
+      (function (idx, opt) {
+        var b = el("button", "opt" + (idx === sel ? " on" : ""), opt.label + (opt.recommended ? " ★" : ""));
+        b.type = "button";
+        b.addEventListener("click", function () { optSel[key] = idx; render(); });
+        bar.appendChild(b);
+      })(i, opts[i]);
+    }
+    more.appendChild(bar);
+    var ot = el("div", "opt-title");
+    if (activeOpt.title && activeOpt.title !== activeOpt.label) { ot.appendChild(el("span", "", activeOpt.title)); }
+    if (activeOpt.recommended) { ot.appendChild(el("span", "rec", "Recommended")); }
+    if (ot.childNodes.length) { more.appendChild(ot); }
+  }
   if (plan.length) {
     var ul = el("ul");
     for (i = 0; i < plan.length; i++) {
@@ -1049,42 +1159,106 @@ function sessionCard(p, s, key, now) {
     for (i = 0; i < s.tests.names.length; i++) { var li4 = el("li"); li4.appendChild(el("span", "t", s.tests.names[i])); ul4.appendChild(li4); }
     more.appendChild(ul4);
   }
-  if (s.report && s.report.text) {
-    section(more, s.report.planned ? "Planned report" : "Report");
-    more.appendChild(el("pre", "", s.report.text));
+  var repText = (activeOpt && activeOpt.report) ? activeOpt.report : (s.report && s.report.text ? s.report.text : "");
+  if (repText) {
+    var repTitle = (activeOpt && activeOpt.report) ? ("Planned report · " + activeOpt.label)
+      : (s.report && s.report.planned ? "Planned report" : "Report");
+    section(more, repTitle);
+    more.appendChild(el("pre", "", repText));
   }
   card.appendChild(more);
   return card;
 }
+function projectHead(p) {
+  var name = el("div", "pname");
+  var dot = el("i"); dot.style.background = color(p.color); name.appendChild(dot);
+  name.appendChild(el("span", "", p.name));
+  if (p.state === "wait") { name.appendChild(el("em", "", "waiting for you")); }
+  return name;
+}
 function render() {
   var main = document.getElementById("main"), doc = last;
-  var y = window.scrollY;
-  while (main.firstChild) { main.removeChild(main.firstChild); }
   if (!KEY) {
-    var n0 = el("div", "note"); n0.appendChild(el("b", "", "No pairing code"));
-    n0.appendChild(document.createTextNode("Open this page with the QR code the UE AgentKit app shows on your PC (corner menu, Phone companion)."));
-    main.appendChild(n0); return;
+    showNote("nokey", "No pairing code",
+      "Open this page with the QR code the UE AgentKit app shows on your PC (corner menu, Phone companion).");
+    return;
   }
   if (!doc) { return; }
   var now = doc.t || (Date.now() / 1000), ps = doc.projects || [], i, j;
   if (!ps.length) {
-    var n1 = el("div", "note"); n1.appendChild(el("b", "", "No project is open"));
-    n1.appendChild(document.createTextNode("Open a project's overlay in the UE AgentKit window on your PC. It shows up here by itself."));
-    main.appendChild(n1);
+    showNote("empty", "No project is open",
+      "Open a project's overlay in the UE AgentKit window on your PC. It shows up here by itself.");
+    document.getElementById("foot").textContent = "UE AgentKit " + (doc.version || "") + (doc.pc ? " · " + doc.pc : "") + " · experimental";
+    return;
   }
+  if (noteKey || (main.firstChild && !main.firstChild.classList.contains("proj"))) {
+    clearMain();
+    noteKey = "";
+  }
+  var seenP = {}, seenC = {};
   for (i = 0; i < ps.length; i++) {
-    var p = ps[i], box = el("div", "proj"), name = el("div", "pname");
-    var dot = el("i"); dot.style.background = color(p.color); name.appendChild(dot);
-    name.appendChild(el("span", "", p.name));
-    if (p.state === "wait") { name.appendChild(el("em", "", "waiting for you")); }
-    box.appendChild(name);
-    if (p.error) { box.appendChild(el("div", "empty", "This tab cannot be shown (" + p.error + ").")); }
-    var ss = p.sessions || [], pid = p.id || (p.name + "#" + i);
-    for (j = 0; j < ss.length; j++) { box.appendChild(sessionCard(p, ss[j], pid + "\u0000" + (ss[j].id || j), now)); }
-    main.appendChild(box);
+    var p = ps[i], pid = p.id || (p.name + "#" + i);
+    seenP[pid] = true;
+    var box = projNodes[pid], pSig = JSON.stringify([p.name, p.state, p.color, p.error || ""]);
+    if (!box) {
+      box = el("div", "proj");
+      box.appendChild(projectHead(p));
+      if (p.error) { box.appendChild(el("div", "empty", "This tab cannot be shown (" + p.error + ").")); }
+      box.appendChild(el("div", "cards"));
+      projNodes[pid] = box;
+      projSigs[pid] = pSig;
+    } else if (projSigs[pid] !== pSig) {
+      var cardsWrap = box.lastChild;
+      while (box.firstChild && box.firstChild !== cardsWrap) { box.removeChild(box.firstChild); }
+      box.insertBefore(projectHead(p), cardsWrap);
+      if (p.error) { box.insertBefore(el("div", "empty", "This tab cannot be shown (" + p.error + ")."), cardsWrap); }
+      projSigs[pid] = pSig;
+    }
+    var refP = main.children[i] || null;
+    if (refP !== box) { main.insertBefore(box, refP); }
+    var host = box.lastChild, ss = p.sessions || [];
+    for (j = 0; j < ss.length; j++) {
+      var s = ss[j], ckey = pid + "\u0000" + (s.id || j);
+      seenC[ckey] = true;
+      var sel = optionIndex(s, ckey);
+      var cSig = JSON.stringify([s, Boolean(open[ckey]), sel]);
+      var card = cardNodes[ckey];
+      if (!card || cardSigs[ckey] !== cSig) {
+        var oldPre = card ? card.querySelector("pre") : null;
+        var preTop = oldPre ? oldPre.scrollTop : 0, preLeft = oldPre ? oldPre.scrollLeft : 0;
+        var fresh = sessionCard(p, s, ckey, now);
+        if (card && card.parentNode === host) {
+          host.replaceChild(fresh, card);
+        } else {
+          host.insertBefore(fresh, host.children[j] || null);
+        }
+        var newPre = fresh.querySelector("pre");
+        if (newPre && (preTop || preLeft)) { newPre.scrollTop = preTop; newPre.scrollLeft = preLeft; }
+        cardNodes[ckey] = fresh;
+        cardSigs[ckey] = cSig;
+        card = fresh;
+      }
+      var refC = host.children[j] || null;
+      if (refC !== card) { host.insertBefore(card, refC); }
+    }
+    while (host.children.length > ss.length) { host.removeChild(host.lastChild); }
   }
-  document.getElementById("foot").textContent = "UE AgentKit " + (doc.version || "") + (doc.pc ? " · " + doc.pc : "") + " · experimental";
-  window.scrollTo(0, y);
+  var k;
+  for (k in projNodes) {
+    if (projNodes.hasOwnProperty(k) && !seenP[k]) {
+      if (projNodes[k].parentNode === main) { main.removeChild(projNodes[k]); }
+      delete projNodes[k]; delete projSigs[k];
+    }
+  }
+  for (k in cardNodes) {
+    if (cardNodes.hasOwnProperty(k) && !seenC[k]) {
+      delete cardNodes[k]; delete cardSigs[k];
+    }
+  }
+  updateTimes(now);
+  var foot = "UE AgentKit " + (doc.version || "") + (doc.pc ? " · " + doc.pc : "") + " · experimental";
+  var footEl = document.getElementById("foot");
+  if (footEl.textContent !== foot) { footEl.textContent = foot; }
 }
 function live(cls, text) {
   var n = document.getElementById("live"); n.className = cls; n.lastChild.textContent = text;
@@ -1103,17 +1277,16 @@ function poll() {
     if (x.status === 200) {
       var got;
       try { got = JSON.parse(x.responseText); } catch (e) { return; }
-      if (got.same && last) { last.t = got.t; } else if (!got.same) { last = got; }
+      var unchanged = Boolean(got.same && last);
+      if (unchanged) { last.t = got.t; } else if (!got.same) { last = got; }
       lastOk = Date.now(); offset = last && last.t ? (Date.now() / 1000 - last.t) : 0;
-      live("on", "Live"); render();
+      live("on", "Live");
+      if (unchanged) { updateTimes(last.t || (Date.now() / 1000)); } else { render(); }
     } else if (x.status === 403) {
       stop();
       last = null; live("off", "Code not valid");
-      var main = document.getElementById("main");
-      while (main.firstChild) { main.removeChild(main.firstChild); }
-      var n = el("div", "note"); n.appendChild(el("b", "", "This code is no longer valid"));
-      n.appendChild(document.createTextNode("Scan the QR code in the UE AgentKit app on your PC again (corner menu, Phone companion)."));
-      main.appendChild(n);
+      showNote("badkey", "This code is no longer valid",
+        "Scan the QR code in the UE AgentKit app on your PC again (corner menu, Phone companion).");
     } else if (Date.now() - lastOk > 5000) {
       live("off", lastOk ? "PC not reachable" : "Connecting");
     }
