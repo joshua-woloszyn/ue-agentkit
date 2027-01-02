@@ -10820,6 +10820,8 @@ def t_71_overlay_window():
             win.show_cleanup()                  # 7.97: the "Clean up notes and memory..." list
         if hasattr(win, "delete_task"):         # 7.99: one task of the history
             win.delete_task((dict(s="s71", t0=t0 - 200.0, t1=t0 - 150.0, title="Old task"), "f.jsonl.gz"))
+        if hasattr(win, "open_editor"):         # quick-open Unreal project button in top bar
+            win.open_editor()
     finally:
         ov.subprocess.run, ov.threading.Thread = real_run, real_thread
         if command is not None:
@@ -10829,16 +10831,18 @@ def t_71_overlay_window():
     starts = re.findall(r"\b(?:subprocess\.\w+|os\.system|os\.startfile|os\.spawn\w*|os\.exec\w*|os\.popen|"
                         r"webbrowser\.\w+)\(", src)
     check("A71-9 the programs the window starts (the editor's state every few seconds, deleting history; 7.97: the "
-          "cleanup list, `uak tidy --json`; 7.99: deleting one task) go through that one place, and the window starts nothing else (it ran "
+          "cleanup list, `uak tidy --json`; 7.99: deleting one task; quick-opening Unreal, `uak editor --focus "
+          "--json`) go through that one place, and the window starts nothing else (it ran "
           "`uak` on pythonw.exe: every console program below it opened a console window)",
           [(c[:1], c[2:], k.get("the")) for c, k in ran] == [
               (["the console python"], ["overlay", "--state"], "options"),
               (["the console python"], ["overlay", "--clear-history", "30d", "--yes"], "options"),
               (["the console python"], ["tidy", "--json"], "options"),
               (["the console python"], ["overlay", "--delete-task", "s71", "--from", repr(t0 - 200.0), "--until",
-                                        repr(t0 - 149.0), "--yes"], "options")] and
+                                        repr(t0 - 149.0), "--yes"], "options"),
+              (["the console python"], ["editor", "--focus", "--json"], "options")] and
           win.status == {"crashes": 0, "editor": "closed", "link": "off"} and
-          starts == ["subprocess.run("] * 4 and "sys.executable, uak" not in src,
+          starts == ["subprocess.run("] * 5 and "sys.executable, uak" not in src,
           (ran, starts, win.status))
 
     class FakeProject(object):
@@ -11119,6 +11123,85 @@ def t_71_overlay_window():
           tip_err == "" and win3.tip_win is None and len(win3.oops) == 1 and min_err == "" and
           win4.minimized is False and "deiconify" in win4.root.names(),
           (rounds, drawn_anyway, win.oops, win2.oops, tip_err, win3.oops, min_err, win4.minimized))
+
+    # ---- quick-open Unreal project button in top bar + `uak editor --focus`
+    fb_ue = ov.Board([])
+    for e in ({"kind": "prompt", "what": "Earlier task", "ts": t0 - 300},
+              {"kind": "stop", "ts": t0 - 280},
+              {"kind": "prompt", "what": "Current task", "ts": t0 - 10},
+              {"kind": "read", "what": "Reading Hero.h", "ts": t0 - 5}):
+        fb_ue.add(e)
+    wue = overlay_window_71(ov, fb_ue, local=os.path.join(WORK, "uebtn71", "AgentKit", ".local"))
+    wue.clock = t0
+    wue.status = {"editor": "closed", "link": "off", "crashes": 0}
+    wue.draw()
+    ue_z, hist_z = getattr(wue, "ue_zone", None), getattr(wue, "hist_zone", None)
+    tips_closed = dict((t[4], t[5]) for t in getattr(wue, "tips", []) if not isinstance(t[4], tuple))
+    ue_mid = (ue_z[0] + ue_z[1]) / 2.0 if ue_z else -1
+    hit_ue = wue._zone(ue_mid, 13)
+    opened = []
+    wue.open_editor = lambda: opened.append("open")
+    wue._press(Ev(ue_mid, 13))
+    wue._release(Ev(ue_mid, 13))
+    wue.status = {"editor": "running", "link": "connected", "crashes": 0}
+    wue.draw()
+    tips_running = dict((t[4], t[5]) for t in getattr(wue, "tips", []) if not isinstance(t[4], tuple))
+    wue.view = "bar"
+    wue.draw()
+    ue_in_bar = getattr(wue, "ue_zone", None)
+    # Test failure reporting on the real open_editor method
+    werr = overlay_window_71(ov, ov.Board([]), local=os.path.join(WORK, "uebtn71", "AgentKit", ".local"))
+    real_run2, real_thread2, real_cmd2 = ov.subprocess.run, ov.threading.Thread, ov.uak_command
+    try:
+        class FailDone(object):
+            returncode = 2
+            stdout = b'{"ok": false, "error": "Engine not found"}\n'
+            stderr = b""
+        ov.subprocess.run = lambda cmd, **kw: FailDone()
+        ov.threading.Thread = Inline
+        ov.uak_command = lambda args, *a, **k: (["py", UAK] + list(args), {})
+        werr.open_editor()
+    finally:
+        ov.subprocess.run, ov.threading.Thread, ov.uak_command = real_run2, real_thread2, real_cmd2
+    # Test `uak._editor_launch(..., --focus)` focuses running Unreal Editor without spawning a second instance
+    focused_hwnds, spawned_ed = [], []
+    keep_ed = (uak.IS_WINDOWS, uak.editor_state, uak._inspect_project_windows, uak._win_focus_hwnd, uak.spawn_detached)
+    try:
+        class FakeSt(object):
+            running, certain, pids = True, True, [4242]
+        class FakeProjEd(object):
+            name = "MyGame"
+            dir = WORK
+            uproject = os.path.join(WORK, "MyGame.uproject")
+            editor_link = "native"
+            editor_port = 18080
+            editor_url = "http://127.0.0.1:18080"
+        class FakeCtxEd(object):
+            def engine(self):
+                return None
+        class FakeArgsEd(object):
+            json, map, no_mcp, focus = False, None, False, True
+        uak.IS_WINDOWS = True
+        uak.editor_state = lambda proj: FakeSt()
+        uak._inspect_project_windows = lambda procs, project_name="": {
+            "main_windows": {4242: {"hwnd": 987654, "title": "MyGame - Unreal Editor"}}, "popups": []
+        }
+        uak._win_focus_hwnd = lambda hwnd: focused_hwnds.append(hwnd) or True
+        uak.spawn_detached = lambda *a, **k: spawned_ed.append(a) or 1
+        rc_ed = uak._editor_launch(FakeCtxEd(), FakeArgsEd(), FakeProjEd(), action="open")
+    finally:
+        (uak.IS_WINDOWS, uak.editor_state, uak._inspect_project_windows, uak._win_focus_hwnd,
+         uak.spawn_detached) = keep_ed
+    check("A71-18 quick-open Unreal button sits immediately left of History, triggers open_editor on click, updates "
+          "tooltip for closed/running states, hides in bar view, reports launch errors, and `--focus` brings an "
+          "already-open editor window to the front without starting a second copy",
+          ue_z is not None and hist_z is not None and ue_z[1] <= hist_z[0] and hit_ue == "ue" and
+          opened == ["open"] and "Open this project in Unreal Editor" in tips_closed.get("ue", "") and
+          "bring it to the front" in tips_running.get("ue", "") and "ue" in ov.HELP and ue_in_bar is None and
+          "Engine not found" in (werr.editor_note or "") and werr.opening_editor is False and
+          rc_ed == 0 and focused_hwnds == [987654] and spawned_ed == [],
+          (ue_z, hist_z, hit_ue, opened, tips_closed.get("ue"), tips_running.get("ue"), ue_in_bar,
+           werr.editor_note, rc_ed, focused_hwnds, spawned_ed))
 
 
 # ------------------------------------------------------------------------------------------------ 7.1: setup

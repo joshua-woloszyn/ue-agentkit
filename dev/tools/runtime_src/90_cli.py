@@ -1186,6 +1186,8 @@ def build_parser(json_errors=False):
                         "popups (inspect dialogs), or popup (act on a popup)")
     p.add_argument("--map", default=None)
     p.add_argument("--no-mcp", action="store_true", help="do not start the native MCP server")
+    p.add_argument("--focus", action="store_true",
+                   help="open: bring an already-running Unreal Editor window to the front")
     p.add_argument("--save", action="store_true",
                    help="close/restart: back up and save unsaved editor assets/maps first (`uak save`)")
     p.add_argument("--timeout", type=int, default=None,

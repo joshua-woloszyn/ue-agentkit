@@ -1731,12 +1731,40 @@ def _editor_close(ctx, a, p, quiet_if_closed=False):
                    hint="Inspect with `uak editor popups` or run `uak editor cleanup` if the editor is hung/crashed.")
 
 
+def _editor_focus_running(p, pids):
+    """Best-effort focus of an already-running Unreal Editor main window for project `p` (Windows Win32)."""
+    if not IS_WINDOWS or not pids:
+        return False
+    procs = [{"pid": int(pid), "name": "UnrealEditor.exe", "role": "editor"} for pid in pids]
+    try:
+        wins = _inspect_project_windows(procs, project_name=p.name)
+    except Exception:  # noqa: BLE001
+        return False
+    main_windows = wins.get("main_windows") or {}
+    for pid in pids:
+        info = main_windows.get(int(pid))
+        hwnd = info.get("hwnd") if isinstance(info, dict) else 0
+        if hwnd:
+            try:
+                if _win_focus_hwnd(hwnd):
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+    return False
+
+
 def _editor_launch(ctx, a, p, map_override=None, action="open", close_info=None, extra_json=None):
     e = ctx.engine()
     if action == "open":
         st = editor_state(p)
         if st.running and st.certain and not OUT.dry_run:
-            OUT.info("The editor is already running for this project (pid %s)." % ", ".join(str(x) for x in st.pids))
+            want_focus = bool(getattr(a, "focus", False))
+            focused = _editor_focus_running(p, st.pids) if want_focus else False
+            if focused:
+                OUT.info("Brought the running Unreal Editor window to the front (pid %s)."
+                         % ", ".join(str(x) for x in st.pids))
+            else:
+                OUT.info("The editor is already running for this project (pid %s)." % ", ".join(str(x) for x in st.pids))
             if p.editor_link != "none":
                 OUT.info("Editor MCP: %s" % p.editor_url)
             if p.editor_link == "native":
@@ -1745,8 +1773,11 @@ def _editor_launch(ctx, a, p, map_override=None, action="open", close_info=None,
                          "Server on, Server Port Number %d) and restart the editor."
                          % (p.editor_port, mcp_settings_place(project_engine_version(p)), p.editor_port))
             if a.json:
-                OUT.result({"ok": True, "already_running": True, "pids": list(st.pids),
-                            "editor_link": p.editor_link, "editor_url": p.editor_url, "exit_code": EXIT_OK})
+                doc = {"ok": True, "already_running": True, "pids": list(st.pids),
+                       "editor_link": p.editor_link, "editor_url": p.editor_url, "exit_code": EXIT_OK}
+                if want_focus:
+                    doc["focused"] = focused
+                OUT.result(doc)
             return EXIT_OK
     editor = e.require(e.editor(), "Editor binary")
     cmd = [editor, p.uproject]

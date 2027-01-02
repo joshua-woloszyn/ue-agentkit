@@ -542,6 +542,8 @@ HELP = {
             "with the task, instead of in the chat.",
     "tasks": "Why it is there: every task is kept, so you can look back at what was done, or replay it step by "
              "step.",
+    "ue": "Why it is there: opens this project in Unreal Editor (or brings the open editor window to the front), "
+          "with the editor link ready for agents.",
     "view": "Why it is there: three sizes for three moments: everything, only the headline, or one line that "
             "stays out of the way. A click goes to the next one.",
     "min": "Why it is there: the window waits in the taskbar or dock and comes back when you click it there.",
@@ -5895,6 +5897,7 @@ class Overlay(object):
         self.sel, self.sel_feed, self.page, self.df, self.hist_mark = None, None, False, feed, 0.0
         self.live_requests = None
         self.scroll, self.bars, self.zones, self.hist_zone = {}, {}, [], None
+        self.ue_zone = None
         self.targets, self.click_zone, self.oops = {}, "", []
         self.archive = Archive(local_dir if not demo else "")
         self.clearing = ""          # what is being deleted from the history right now, in words
@@ -5902,6 +5905,8 @@ class Overlay(object):
         self.clear_note = None      # what to tell the human about the last deleting (shown by tick, on the screen's thread)
         self.tidy_note = None       # 7.97: the "Clean up" box's text, once `uak tidy` answered (shown by tick)
         self.tidying = False
+        self.editor_note = None     # error note if quick-opening Unreal Editor fails (shown by tick)
+        self.opening_editor = False
         self.started = time.time()
         self.through = PassThrough(enabled=not self.embedded)
         self.drag = None
@@ -6545,6 +6550,8 @@ class Overlay(object):
             return "rptop"          # 7.98: the replay's icon
         if y < hh and self.hist_zone and self.hist_zone[0] <= x <= self.hist_zone[1]:
             return "tasks"
+        if y < hh and getattr(self, "ue_zone", None) and self.ue_zone[0] <= x <= self.ue_zone[1]:
+            return "ue"
         if y >= hh:
             for x0, y0, x1, y1, what in self.zones:      # what the body drew as something to click or drag
                 if x0 <= x <= x1 and y0 <= y <= y1:
@@ -7211,6 +7218,42 @@ class Overlay(object):
 
         threading.Thread(target=work, daemon=True).start()
 
+    def open_editor(self):
+        """Quick-open this project in Unreal Editor (or bring an open editor window to the front) via
+        `uak editor --focus --json`, run beside the window so the UI never waits and no console flashes on Windows."""
+        if self.demo is not None or not self.local or getattr(self, "opening_editor", False):
+            return
+        cmd, kw = uak_command(["editor", "--focus", "--json"], here=getattr(self, "uak_here", None))
+        project = os.path.dirname(os.path.dirname(os.path.abspath(self.local)))
+        self.opening_editor = True
+
+        def work():
+            try:
+                done = subprocess.run(cmd, cwd=project, timeout=30, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, **kw)
+                text = done.stdout.decode("utf-8", "replace")
+                doc = None
+                try:
+                    doc = json.loads(text[text.index("{"):])
+                except (ValueError, TypeError):
+                    doc = None
+                if done.returncode != 0 or (isinstance(doc, dict) and doc.get("ok") is False):
+                    err = (doc.get("error") if isinstance(doc, dict) else "") or ""
+                    if not err:
+                        last = [x.strip() for x in (text + done.stderr.decode("utf-8", "replace")).splitlines()
+                                if x.strip()]
+                        err = last[-1] if last else "could not start Unreal Editor"
+                    self.editor_note = "Could not open Unreal Editor: %s" % err
+                else:
+                    self.status_at = 0.0        # refresh editor state promptly
+            except Exception as exc:  # noqa: BLE001
+                self.editor_note = "Could not open Unreal Editor: %s" % exc
+            finally:
+                self.opening_editor = False
+
+        threading.Thread(target=work, daemon=True).start()
+        self.redraw()
+
     def _tell(self, title, text):
         try:
             from tkinter import messagebox
@@ -7353,6 +7396,9 @@ class Overlay(object):
             return
         if not moved and zone == "tasks":
             self.toggle_page()
+            return
+        if not moved and zone == "ue":
+            self.open_editor()
             return
         if zone == "rp:seek":                              # 8.1: the end of a press or a scrub on the bar
             self._scrub(e.x_root - self.geo[0], final=True)
@@ -8342,7 +8388,8 @@ class Overlay(object):
                 # 6.9: an idle window draws once a second (its timers), not four times: drawing is most of what it
                 # costs, and that grew with a long history. A click, the wheel and news still draw at once (redraw).
                 blinking = bool(self.list_new and time.time() - self.list_new < 12) or bool(self.clearing) or \
-                    self.archive.reading or self.page or (asks_else and not wait_settled)
+                    bool(getattr(self, "opening_editor", False)) or self.archive.reading or self.page or \
+                    (asks_else and not wait_settled)
                 # 7.2: while an agent works the whole window is drawn twice a second (its timers and rows) and
                 # only the parts that move in between (animate), smoothly; the idle window as before
                 # an idle window whose last news is more than two minutes old shows nothing that changes by the
@@ -8380,6 +8427,9 @@ class Overlay(object):
             if getattr(self, "tidy_note", None):
                 note, self.tidy_note = self.tidy_note, None
                 self._tell("Clean up notes and memory", note)
+            if getattr(self, "editor_note", None):
+                note, self.editor_note = self.editor_note, None
+                self._tell("Unreal Editor", note)
         except Exception as exc:  # noqa: BLE001
             if isinstance(exc, self.tk.TclError) and not self._alive():
                 return              # the window is gone
@@ -9380,6 +9430,43 @@ class Overlay(object):
         q = 3.4 * s
         _poly(c, cx - q * 0.55, cy - q, cx - q * 0.55, cy + q, cx + q * 0.95, cy, fill=col, outline="")
 
+    def _ue_icon(self, c, x0, cy, s, running, opening, t=0.0):
+        """Quick-open Unreal Engine icon in the top bar: a stylized 'u' emblem inside a matching circular ring.
+        DIM when idle, editor teal on hover or while running, gently pulsing while launching."""
+        r = 7 * s
+        cx = x0 + 7.5 * s
+        ue_col = KIND_COLORS["editor"]
+        lit = self.lit("ue")
+        if opening:
+            pulse = 0.5 + 0.5 * math.sin(t * 6.0)
+            col = mix(ue_col, TEXT, 0.25 + 0.35 * pulse)
+            fill = mix(ue_col, PANEL, 0.58 + 0.18 * (1.0 - pulse))
+        elif running:
+            col = mix(ue_col, TEXT, 0.25) if lit else ue_col
+            fill = mix(ue_col, PANEL, 0.76)
+        elif lit:
+            col = ue_col
+            fill = ""
+        else:
+            col = DIM
+            fill = ""
+        w = max(1.2, 1.4 * s)
+        _oval(c, cx - r, cy - r, cx + r, cy + r, outline=col, width=w, fill=fill)
+        sw = max(1.3, 1.55 * s)
+        # Stylized calligraphic Unreal 'u': top-left flared hook -> left stem -> curved bowl -> taller right stem + foot
+        _line(c,
+              cx - 0.50 * r, cy - 0.12 * r,
+              cx - 0.27 * r, cy - 0.34 * r,
+              cx - 0.27 * r, cy + 0.25 * r,
+              cx - 0.08 * r, cy + 0.41 * r,
+              cx + 0.24 * r, cy + 0.18 * r,
+              fill=col, width=sw, capstyle="round", joinstyle="round")
+        _line(c,
+              cx + 0.25 * r, cy - 0.44 * r,
+              cx + 0.25 * r, cy + 0.35 * r,
+              cx + 0.48 * r, cy + 0.22 * r,
+              fill=col, width=sw, capstyle="round", joinstyle="round")
+
     # -- drawing ----------------------------------------------------------------------------------------------------
     def role_color(self, who):
         df = getattr(self, "df", None)
@@ -9822,7 +9909,7 @@ class Overlay(object):
                    anchor="e")
         room = bar_end - chip_w - (lead + 10 * s if tab else 24 * s) - 10 * s     # between the dot and the chip
         ix = bar_end - chip_w - 10 * s
-        self.list_zone = self.hist_zone = None
+        self.list_zone = self.hist_zone = self.ue_zone = None
         if self.list_shown(kind) and not self.page and room > 60 * s:
             # the touched-files list of the task on view: its icon, left of the chip
             ix -= 15 * s
@@ -9857,7 +9944,22 @@ class Overlay(object):
             self.hist_zone = (ix - 4 * s, ix + 13 * s + 4 * s)
             self.tips.append((self.hist_zone[0], 0, self.hist_zone[1], hh, "tasks",
                               "Close the list of tasks" if self.page else "Earlier tasks: opens the list of tasks"))
+            ix -= 11 * s
             room -= 13 * s + 11 * s
+        if (self.local or self.demo) and room > 60 * s:
+            # quick-open this project in Unreal Editor (or bring an already-open editor window to the front)
+            ix -= 15 * s
+            opening = bool(getattr(self, "opening_editor", False))
+            running = bool(isinstance(self.status, dict) and self.status.get("editor") == "running")
+            self._button_bg(c, ix + 7.5 * s, hh / 2, s, "ue")
+            self._ue_icon(c, ix, hh / 2, s, running, opening, t)
+            self.ue_zone = (ix - 4 * s, ix + 15 * s + 4 * s)
+            tip = ("Opening Unreal Editor..." if opening else
+                   "Unreal Editor is running: click to bring it to the front" if running else
+                   "Open this project in Unreal Editor")
+            self.tips.append((self.ue_zone[0], 0, self.ue_zone[1], hh, "ue", tip))
+            ix -= 11 * s
+            room -= 15 * s + 11 * s
         timer = ""
         if self.shown("timers") and df.task_started and (df.current or df.say) and not self.page:
             # how long the task has run; it stands still once the turn has ended, and when the agent went quiet
@@ -9877,6 +9979,8 @@ class Overlay(object):
             self._help(self.replay_zone[0], 0, self.replay_zone[1], hh, "rptop")
         if self.hist_zone:
             self._help(self.hist_zone[0], 0, self.hist_zone[1], hh, "tasks")
+        if self.ue_zone:
+            self._help(self.ue_zone[0], 0, self.ue_zone[1], hh, "ue")
         if timer:
             tx0 = lead + 6 * s if tab else 31 * s + f_name.measure(shown_name)
             if tab:
@@ -9907,7 +10011,7 @@ class Overlay(object):
         why (as a row of the Actions box), how long the task has run, and the three buttons (the first leads back to
         the view the bar came from)."""
         c = self.c
-        self.list_zone = self.hist_zone = self.replay_zone = None  # no icons in the bar view
+        self.list_zone = self.hist_zone = self.replay_zone = self.ue_zone = None  # no icons in the bar view
         bw, bh = int(W) - 3, int(hh) - 2
         bar = self.picture(("bar", bw, bh), lambda: gradient_image(
             self.tk, self.root, bw, bh, [mix(PANEL_TOP, PANEL_BOTTOM, y / float(max(1, bh - 1))) for y in range(bh)]))
