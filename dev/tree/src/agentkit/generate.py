@@ -225,9 +225,9 @@ def _fit(template_path, facts, extra, rules, budget, shorter=(), demotable=(), n
 
 
 # Root rules in the order their essentials are inlined: the always-on rules first (ue-core, agent-safety, reporting
-# and ue-blueprint-format are `always: true`), then the game-type rules (project-wide, Blueprints included), version
+# and ue-graph-layout are `always: true`), then the game-type rules (project-wide, Blueprints included), version
 # control, then the rest; whatever does not fit the budget is linked instead.
-ROOT_PRIORITY = ["ue-core", "agent-safety", "reporting", "ue-blueprint-format", "ue-networking", "ue-singleplayer",
+ROOT_PRIORITY = ["ue-core", "agent-safety", "reporting", "ue-graph-layout", "ue-networking", "ue-singleplayer",
                  "ue-local-coop", "ue-sp-online", "vcs-perforce", "vcs-git", "vcs-plastic", "ue-gas",
                  "ue-online-services", "ue-editor-link", "ue-build", "ue-plugin-dev", "ue-content", "ue-blueprint",
                  "ue-testing", "ue-version-notes"]
@@ -235,7 +235,7 @@ ROOT_PRIORITY = ["ue-core", "agent-safety", "reporting", "ue-blueprint-format", 
 # files list them all.
 DIRECTOR_NOTES_SHOWN = 3
 # Always-on rules whose essentials the root AGENTS.md inlines in every case. The other always-on rules (for example
-# ue-blueprint-format) are linked, lowest priority first, only as the last step that keeps the block within budget.
+# ue-graph-layout) are linked, lowest priority first, only as the last step that keeps the block within budget.
 NEVER_LINKED = ("ue-core", "agent-safety", "reporting")
 
 

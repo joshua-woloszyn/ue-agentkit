@@ -137,7 +137,7 @@ check "A uak-graph-explain skill routed to the reviewer, not build-tools" "test 
 check "A director: crash first, task timer, graph explain" "grep -q 'logs --crash' '$A/AgentKit/roles/director.md' && grep -q 'before planning' '$A/AgentKit/roles/director.md' && grep -q 'uak start' '$A/AgentKit/roles/director.md' && grep -q 'uak-graph-explain' '$A/AgentKit/roles/director.md'"
 check "A reporting rule: time and runs in the header" "grep -q 'report --facts' '$A/AgentKit/rules/reporting.md' && grep -q 'TIME | runs: ROLE N' '$A/.claude/skills/report/SKILL.md'"
 check "A bridge screenshot unit tests (fake unreal: queue, deferred capture, pruning, hints)" "python3 -I -B '$HERE/test_graph_screenshot.py' '$TREE' > '$A/shot_unit.log' 2>&1"
-check "A screenshot: bridge tool, plugin functions, rule and skill text" "grep -q 'ue_graph_screenshot' '$A/Plugins/AgentKitBridge/Content/Python/agentkit_bridge/tools.py' && grep -q 'ScreenshotGraph' '$A/Plugins/AgentKitGraph/Source/AgentKitGraph/Public/AgentKitGraphLibrary.h' && grep -q 'ue_graph_screenshot' '$A/AgentKit/rules/ue-blueprint-format.md' && grep -q 'ue_graph_screenshot' '$A/.claude/skills/uak-graph-text/SKILL.md' && grep -q 'ue_graph_screenshot' '$A/.claude/agents/uak-blueprint-engineer.md'"
+check "A screenshot: bridge tool, plugin functions, rule and skill text" "grep -q 'ue_graph_screenshot' '$A/Plugins/AgentKitBridge/Content/Python/agentkit_bridge/tools.py' && grep -q 'ScreenshotGraph' '$A/Plugins/AgentKitGraph/Source/AgentKitGraph/Public/AgentKitGraphLibrary.h' && grep -q 'ue_graph_screenshot' '$A/AgentKit/rules/ue-graph-layout.md' && grep -q 'ue_graph_screenshot' '$A/.claude/skills/uak-graph-text/SKILL.md' && grep -q 'ue_graph_screenshot' '$A/.claude/agents/uak-blueprint-engineer.md'"
 check "A bridge tools.py imports json (5.1 graph tools failed without it)" "grep -q '^import json' '$A/Plugins/AgentKitBridge/Content/Python/agentkit_bridge/tools.py'"
 check "A graph plugin descriptor $V" "grep -q '\"VersionName\": \"$V\"' '$A/Plugins/AgentKitGraph/AgentKitGraph.uplugin'"
 check "A graph plugin: build skill and editor reference name the self-test" "grep -q 'graph-selftest' '$A/.claude/skills/uak-build/SKILL.md' && grep -q 'graph-selftest' '$A/.claude/skills/uak-editor/references/toolsets-and-python.md'"
@@ -181,7 +181,7 @@ check "A graph plugin files written (CRLF)" "test -f '$A/Plugins/AgentKitGraph/A
 check "A graph plugin enabled editor-only in .uproject" "python3 -c 'import json;ps={p[\"Name\"]:p for p in json.load(open(\"$A/MyGame.uproject\"))[\"Plugins\"]};assert ps[\"AgentKitGraph\"][\"TargetAllowList\"]==[\"Editor\"]'"
 check "A graph plugin note printed" "grep -q 'AgentKitGraph (Plugins/AgentKitGraph/)' '$A/setup.log'"
 check "A uak-graph-text skill routed to blueprint engineer" "test -f '$A/.claude/skills/uak-graph-text/SKILL.md' && grep -q 'uak-graph-text' '$A/.claude/agents/uak-blueprint-engineer.md' && grep -q 'uak-graph-text' '$A/.claude/agents/uak-ui-engineer.md' && ! grep -q 'uak-graph-text' '$A/.claude/agents/uak-build-tools-engineer.md'"
-check "A skill says plugin installed branch" "grep -q 'With the plugin (do it yourself)' '$A/.claude/skills/uak-graph-text/SKILL.md' && grep -q 'ue_graph_import' '$A/AgentKit/rules/ue-blueprint-format.md'"
+check "A skill says plugin installed branch" "grep -q 'With the plugin (do it yourself)' '$A/.claude/skills/uak-graph-text/SKILL.md' && grep -q 'ue_graph_import' '$A/AgentKit/rules/ue-graph-layout.md'"
 # 6.0: Claude's read-only roles have a "tools" allowlist that names the bridge's read-only tools (they had them before
 # by inheriting every tool); the reviewer's text still names the graph tools in a Blueprint-only project only
 check "A reviewer read-only grants include graph read tools (bp-only only; hybrid has none outside Claude's tools line)" "! grep -v '^tools:' '$A/.claude/agents/uak-code-reviewer.md' | grep -q 'ue_graph_list' && grep -q '^tools:.*mcp__unreal-mcp__ue_graph_list' '$A/.claude/agents/uak-code-reviewer.md'"
@@ -190,12 +190,12 @@ check "A uak doctor: graph plugin not compiled warning" "cd '$A' && UAK_EDITOR_S
 check "A version $V in setup header" "sed -n '30p' '$A/ue_agentkit_setup.cmd' | grep -q 'UE AgentKit $V '"
 check "A uak --version $V" "python3 -I -X utf8 '$A/AgentKit/tools/uak.py' --version | grep -qx 'uak $V'"
 check "A bridge uplugin and BRIDGE_VERSION $V" "grep -q 'BRIDGE_VERSION = \"$V\"' '$A/Plugins/AgentKitBridge/Content/Python/agentkit_bridge/settings.py' && grep -q '\"VersionName\": \"$V\"' '$A/Plugins/AgentKitBridge/AgentKitBridge.uplugin'"
-check "A blueprint formatting rule always-on in AGENTS.md (hybrid project)" "grep -q 'Blueprint graph formatting' '$A/AGENTS.md' && grep -q 'comment box' '$A/AGENTS.md'"
-check "A formatting rule file generated" "test -f '$A/AgentKit/rules/ue-blueprint-format.md' && grep -q 'Writing the layout into steps for the human' '$A/AgentKit/rules/ue-blueprint-format.md'"
-check "A code reviewer checks formatting" "grep -q 'ue-blueprint-format' '$A/.claude/agents/uak-code-reviewer.md' && grep -q 'Braces on their own line' '$A/.claude/agents/uak-code-reviewer.md'"
+check "A graph layout rule always-on in AGENTS.md (hybrid project)" "grep -q 'Unreal node graph layout and hygiene' '$A/AGENTS.md' && grep -q 'Branch-Row' '$A/AGENTS.md' && grep -q 'UseConstant=True' '$A/AGENTS.md'"
+check "A graph layout rule file generated (old ue-blueprint-format absent)" "test -f '$A/AgentKit/rules/ue-graph-layout.md' && ! test -f '$A/AgentKit/rules/ue-blueprint-format.md' && grep -q 'Writing the layout into steps for the human' '$A/AgentKit/rules/ue-graph-layout.md' && grep -q 'Stage-Column Flow' '$A/AgentKit/rules/ue-graph-layout.md' && grep -q 'Control Rig' '$A/AgentKit/rules/ue-graph-layout.md' && grep -q 'MetaSounds' '$A/AgentKit/rules/ue-graph-layout.md'"
+check "A code reviewer checks graph layout" "grep -q 'ue-graph-layout' '$A/.claude/agents/uak-code-reviewer.md' && grep -q 'Braces on their own line' '$A/.claude/agents/uak-code-reviewer.md'"
 check "A blueprint engineer formats before compile" "grep -q 'Format before you compile' '$A/.claude/agents/uak-blueprint-engineer.md'"
 check "A ue-cpp readability essentials (Source/AGENTS.md)" "grep -q 'Readable first' '$A/Source/AGENTS.md' && grep -q 'never reformat files you did not touch' '$A/Source/AGENTS.md'"
-check "A ue-blueprint defers to the formatting rule" "grep -q 'ue-blueprint-format' '$A/AgentKit/rules/ue-blueprint.md' && ! grep -q 'Comment boxes on non-obvious logic' '$A/AgentKit/rules/ue-blueprint.md'"
+check "A ue-blueprint defers to the graph layout rule" "grep -q 'ue-graph-layout' '$A/AgentKit/rules/ue-blueprint.md' && ! grep -q 'Comment boxes on non-obvious logic' '$A/AgentKit/rules/ue-blueprint.md'"
 check "A MAINTAINING.md is not written into the project" "! test -f '$A/AgentKit/MAINTAINING.md' && ! find '$A' -name MAINTAINING.md | grep -q ."
 # idempotent re-run
 ( cd "$A" && python3 -I -X utf8 ue_agentkit_setup.cmd --engine "$FIX/UE_5.7" --yes > rerun.log 2>&1 ); rc=$?
@@ -542,7 +542,7 @@ C=$R/c58; mkdir -p "$C"; copy_project "$C"; cp "$BUNDLE" "$C/ue_agentkit_setup.c
 check "C setup exit 0" "[ $rc = 0 ]"
 check "C native plugins enabled" "python3 -c 'import json;ps=[p[\"Name\"] for p in json.load(open(\"$C/MyGame.uproject\"))[\"Plugins\"]];assert \"ModelContextProtocol\" in ps'"
 check "C director flexible text" "grep -q 'Delegation is flexible' '$C/AGENTS.md'"
-check "C formatting rule native branch (BlueprintTools)" "grep -q 'BlueprintTools' '$C/AgentKit/rules/ue-blueprint-format.md'"
+check "C graph layout rule native branch (BlueprintTools)" "grep -q 'BlueprintTools' '$C/AgentKit/rules/ue-graph-layout.md'"
 UC="python3 -I -X utf8 $C/AgentKit/tools/uak.py"
 check "C uak test (native, editor open, no MCP) exit 3 with hint" "cd '$C' && UAK_EDITOR_STATE=running closed_port '$C' $UC test MyGame. > t1.log 2>&1; [ \$? = 3 ] && grep -q 'does not answer' t1.log && grep -q 'headless' t1.log"
 check "C uak test --headless dry-run proceeds" "cd '$C' && UAK_EDITOR_STATE=running $UC test MyGame. --headless --dry-run > t2.log 2>&1; grep -q 'RunTests' t2.log"
@@ -573,7 +573,7 @@ check "E no-VCS: backup --list before anything" "cd '$E' && $UE backup --list | 
 check "E no-VCS: backup and restore" "cd '$E' && $UE backup Config/DefaultEngine.ini > /dev/null && echo x >> Config/DefaultEngine.ini && $UE backup --restore Config/DefaultEngine.ini > /dev/null && ! grep -q '^x$' Config/DefaultEngine.ini"
 check "E no-VCS: --keep prunes" "cd '$E' && for i in 1 2 3 4; do $UE backup Config/DefaultEngine.ini --keep 2 > /dev/null; sleep 1; done; [ \$(ls -d AgentKit/.local/backups/*/ | wc -l) -le 2 ]"
 check "E no-VCS: doctor warns about missing version control" "cd '$E' && UAK_EDITOR_STATE=stopped $UE doctor 2>&1 | grep -q 'none detected'"
-check "E no graph plugin: no screenshot in the formatting rule" "! grep -q 'ue_graph_screenshot' '$E/AgentKit/rules/ue-blueprint-format.md'"
+check "E no graph plugin: no screenshot in the graph layout rule" "! grep -q 'ue_graph_screenshot' '$E/AgentKit/rules/ue-graph-layout.md'"
 check "E graph plugin absent without the flag" "! test -d '$E/Plugins/AgentKitGraph' && grep -q 'Without the plugin (one paste by the human)' '$E/.claude/skills/uak-graph-text/SKILL.md'"
 check "E no-VCS: hook allows asset copy into backups folder" "cd '$E' && printf '%s' '{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"cp Content/A.uasset AgentKit/.local/backups/x/A.uasset\"}}' | $UE hook pre-tool --agent claude > he.out 2>&1; ! test -s he.out"
 

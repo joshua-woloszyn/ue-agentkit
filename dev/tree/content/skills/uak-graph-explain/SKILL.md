@@ -64,7 +64,7 @@ One paragraph: what the graph is for, in gameplay or UI terms. No node names.
 ### Risks
 - `Cast To BP_ArenaGameMode` hard-references BP_ArenaGameMode (ue-blueprint: interface or base class instead).
 - `Get Player Controller` result used without `Is Valid` (Accessed None when the controller is gone).
-- The 9 nodes right of `Event BeginPlay` have no comment box (ue-blueprint-format).
+- The 9 nodes right of `Event BeginPlay` have no comment box (`ue-graph-layout`).
 ### Unknowns
 - What the C++ parent does in BeginPlay; the `Respawn Tick` graph (not exported); whether `Health` is replicated.
 ```
@@ -74,9 +74,9 @@ What goes under each heading:
 - Flow: one block per entry point, numbered steps in plain language following the execution wires. Name the function called, in backticks, and say what it does. Branches read "if ..., otherwise ...", loops "for each X in Y", latent nodes "waits N seconds, then". Stop where the wire ends. Mention data wires only when they explain a decision.
 - Data: variables read and written, with their types, and their replication where you know it (the graph text does not carry variable replication: say unknown unless you read it elsewhere); other actors, components, subsystems and widgets touched, and how (called, set, spawned, destroyed, bound).
 - Timing and cost: Tick and what runs on it; timers (interval, looping, where cleared); delays; loops (over what, how large); casts (to which classes); `Get All Actors Of Class`; pure nodes with real cost wired to several pins; spawns; synchronous loads; widget bindings. "Nothing notable" is a valid entry.
-- Risks (checked against `ue-blueprint` and `ue-blueprint-format`; write `"none found"` when clear):
+- Risks (checked against `ue-blueprint` and `ue-graph-layout`; write `"none found"` when clear):
   - Logic & refs: objects used without `Is Valid` where destructible; hard references (Blueprint casts/vars); Tick polling; `Delay` as a timer; uncleared timers; bindings without unbind in `End Play`; leftover `Print String`; hard-coded tuning values.
-  - Layout & dead code: groups (> ~5 nodes) without comment boxes; likely wire crossings (right-to-left exec or crossing wires); unreachable/dead nodes.{% if multiplayer %}
+  - Layout & dead code: groups (`> ~5` nodes) without comment boxes; shared `Return` nodes; overlapping nodes, behind-node wires, or avoidable wire crossings; unreachable/dead nodes or empty default events.{% if multiplayer %}
   - Multiplayer: state changed without `Switch Has Authority`; unvalidated Run on Server inputs; Reliable on frequent events; Multicast carrying state.{% endif %}
 - Unknowns: what the text cannot show — C++ parent native behaviour not read, unexported called graphs, data assets/tables, other Blueprint graphs, variable defaults/replication, component settings, comment box membership, and which source you had (whole text, partial selection, screenshot).
 Short sentences. Node names only in backticks, and never in Purpose.

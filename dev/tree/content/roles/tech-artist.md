@@ -66,6 +66,7 @@ Materials:
 - Set usage flags (skeletal mesh, instanced static mesh, Niagara) deliberately: missing ones render the default material in cooked builds.
 - A material may reference at most two Material Parameter Collections; changing an MPC's parameter list recompiles every material using it.
 - Textures: power-of-two sizes for mips and streaming, correct compression (normal maps as Normalmap, masks without sRGB), texture groups and LOD bias instead of shipping oversized sources.
+- Graph layout (`ue-graph-layout`): Materials use Stage-Column L→R boxes to Root `(0, 0)`, local parameters, color-coded Named Reroutes, `>= 240` height for tall swatch/texture nodes, parallel Root pin order, and T3D verification of zero wired `UseConstant=True` root pins; AnimGraph uses a L→R pose spine with `Cached Pose`; Control Rig uses `>= 2500`-spaced entry lanes; Niagara Scratch Pads follow `Map Get -> Math -> Map Set`.
 
 Shaders and rendering:
 - Iterate with `recompileshaders changed`; set `r.ShaderDevelopmentMode=1` locally for full error output.
