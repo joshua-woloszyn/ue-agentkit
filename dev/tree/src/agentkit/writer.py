@@ -132,6 +132,11 @@ def _posix_basename(path):
 # the owner changed around it (a timeout, a matcher).
 _HOOK_RUN = re.compile(r"""([^\s"']*AgentKit[/\\]+tools[/\\]+uak(?:\.cmd|\.py)?)\\?["']?\)?\s+hook\s+([a-z][a-z-]*)"""
                        r"""(?:\s+--agent\s+([A-Za-z0-9_-]+))?""")
+# 10.55 (M35e): double-quoted sh launcher path with spaces or escaped quotes/$/backticks
+_HOOK_QUOTED_RUN = re.compile(
+    r'"((?:\\.|[^"\n])*?AgentKit[/\\]+tools[/\\]+uak(?:\.cmd|\.py)?)"\s+hook\s+([a-z][a-z-]*)'
+    r'(?:\s+--agent\s+([A-Za-z0-9_-]+))?'
+)
 # 9.9: Factory Droid, Goose and Qwen Code put the launcher path into a shell variable `f="..."` and run `exec sh "$f"`.
 _HOOK_VAR_RUN = re.compile(
     r"""f=\\?["']([^"'\n]*AgentKit[/\\]+tools[/\\]+uak(?:\.cmd|\.py)?)\\?["'];[^;\n]*;[^\n]*?"""
@@ -178,15 +183,15 @@ def hook_runs(item):
     found = set()
     for text in hook_command_texts(item):
         covered = []
-        for rx in (_HOOK_PS_JOIN_RUN, _HOOK_VAR_RUN, _HOOK_RUN):
+        for rx in (_HOOK_PS_JOIN_RUN, _HOOK_VAR_RUN, _HOOK_QUOTED_RUN, _HOOK_RUN):
             for m in rx.finditer(text):
                 s, e = m.span()
                 if rx is _HOOK_RUN and any(cs <= s and e <= ce for cs, ce in covered):
                     continue
                 if rx is not _HOOK_RUN:
                     covered.append((s, e))
-                launcher = m.group(1).replace("''", "'") if rx is _HOOK_PS_JOIN_RUN else m.group(1)
-                found.add((launcher.replace("\\", "/"), m.group(2), m.group(3) or ""))
+                launcher = _unescape_launcher(m.group(1), from_ps=(rx is _HOOK_PS_JOIN_RUN), from_json=False)
+                found.add((launcher, m.group(2), m.group(3) or ""))
     return frozenset(found)
 
 
@@ -195,16 +200,55 @@ def hook_calls(item):
     return frozenset((event, agent) for _launcher, event, agent in hook_runs(item))
 
 
-def text_hook_lines(text, prefix=""):
-    """How many places in `text` (a settings or hook file of any agent) run the hook of the AgentKit folder at
-    `prefix` ("" for one in the folder the file's agent is started in, "Game/" for one below it). A line of another
-    project that shares the workspace (its launcher sits in another folder) is not counted."""
-    count = 0
-    want = [part for part in prefix.replace("\\", "/").split("/") if part]
-    body = text or ""
+def _unescape_launcher(raw, from_ps=False, from_json=False):
+    """Unescape shell/JSON/PowerShell escapes in a matched launcher path without corrupting folder names."""
+    s = raw or ""
+    if from_ps:
+        return s.replace("''", "'").replace("\\", "/")
+    if from_json:
+        s = s.replace('\\"', '"').replace("\\\\", "\\")
+    # Unescape sh double-quote escapes (\$ \` \" \\) without turning escaped characters into path separators
+    out, i, n = [], 0, len(s)
+    while i < n:
+        if s[i] == "\\" and i + 1 < n and s[i + 1] in ('$', '`', '"', '\\'):
+            out.append(s[i + 1])
+            i += 2
+        else:
+            out.append(s[i])
+            i += 1
+    return "".join(out).replace("\\", "/")
+
+
+def _launcher_matches_prefix(launcher_posix, want):
+    parts = [part for part in launcher_posix.split("/") if part]
+    before = parts[:parts.index("AgentKit")] if "AgentKit" in parts else []
+    if want:
+        return before[-len(want):] == want or (bool(before) and before[-1] == want[-1].split(" ")[-1])
+    last = before[-1] if before else ""
+    return not last or last[0] in "$.(%" or "}" in last or ":" in last
+
+
+def _iter_hook_handlers(node):
+    """Yield individual leaf hook handler dicts from a parsed JSON hook config."""
+    if isinstance(node, list):
+        for x in node:
+            for h in _iter_hook_handlers(x):
+                yield h
+    elif isinstance(node, dict):
+        if any(isinstance(node.get(k), str) for k in ("command", "bash", "powershell", "commandWindows")):
+            yield node
+        for v in node.values():
+            if isinstance(v, (dict, list)):
+                for h in _iter_hook_handlers(v):
+                    yield h
+
+
+def _text_hook_matches(body, from_json=False):
     covered = []
     matches = []
-    for rx in (_HOOK_PS_JOIN_RUN, _HOOK_VAR_RUN, _HOOK_EXEC_JSON_RUN, _HOOK_RUN):
+    rxs = (_HOOK_PS_JOIN_RUN, _HOOK_VAR_RUN, _HOOK_EXEC_JSON_RUN, _HOOK_RUN) if from_json else (
+        _HOOK_PS_JOIN_RUN, _HOOK_VAR_RUN, _HOOK_QUOTED_RUN, _HOOK_EXEC_JSON_RUN, _HOOK_RUN)
+    for rx in rxs:
         for m in rx.finditer(body):
             s, e = m.span()
             if rx is _HOOK_RUN and any(cs <= s and e <= ce for cs, ce in covered):
@@ -213,19 +257,42 @@ def text_hook_lines(text, prefix=""):
                 covered.append((s, e))
             matches.append((s, e, rx, m))
     matches.sort(key=lambda t: t[0])
-    last_on_line = {}
+    out = []
     for s, e, rx, m in matches:
-        raw = m.group(1).replace("''", "'") if rx is _HOOK_PS_JOIN_RUN else m.group(1)
-        raw = raw.replace("\\\\", "/").replace("\\", "/")
-        parts = [part for part in raw.split("/") if part]
-        before = parts[:parts.index("AgentKit")] if "AgentKit" in parts else []
-        if want:
-            # a folder name with a space is cut at the space by the pattern: compare the last word of the last part
-            mine = before[-len(want):] == want or (bool(before) and before[-1] == want[-1].split(" ")[-1])
-        else:
-            last = before[-1] if before else ""
-            mine = not last or last[0] in "$.(%" or "}" in last or ":" in last
-        if not mine:
+        raw = _unescape_launcher(m.group(1), from_ps=(rx is _HOOK_PS_JOIN_RUN), from_json=from_json)
+        out.append((s, e, rx, m, raw))
+    return out
+
+
+def text_hook_lines(text, prefix=""):
+    """How many places in `text` (a settings or hook file of any agent) run the hook of the AgentKit folder at
+    `prefix` ("" for one in the folder the file's agent is started in, "Game/" for one below it). A line of another
+    project that shares the workspace (its launcher sits in another folder) is not counted."""
+    want = [part for part in prefix.replace("\\", "/").split("/") if part]
+    body = text or ""
+    stripped = body.lstrip()
+    if stripped.startswith(("{", "[")):
+        try:
+            parsed = json.loads(body)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            count = 0
+            for handler in _iter_hook_handlers(parsed):
+                seen_in_handler = set()
+                for cmd_text in hook_command_texts(handler):
+                    for _s, _e, _rx, m, raw in _text_hook_matches(cmd_text, from_json=False):
+                        if not _launcher_matches_prefix(raw, want):
+                            continue
+                        key = (m.group(2), m.group(3) or "")
+                        if key not in seen_in_handler:
+                            seen_in_handler.add(key)
+                            count += 1
+            return count
+    count = 0
+    last_on_line = {}
+    for s, e, rx, m, raw in _text_hook_matches(body, from_json=True):
+        if not _launcher_matches_prefix(raw, want):
             continue
         if rx is _HOOK_EXEC_JSON_RUN:
             count += 1
@@ -843,10 +910,8 @@ class Writer(object):
                     kept_edit = any(item is w for w, _theirs in kept_edits)
                     if item not in lst and not kept_edit:
                         lst.append(item)
-                        if item not in added:
-                            added.append(item)
-                    elif kept_edit and item not in added:
-                        added.append(item)      # still AgentKit's entry: an uninstall takes the edited copy out
+                    if item not in added:
+                        added.append(item)      # AgentKit's entry (or kept edited copy): tracked in manifest
                 for item in list(added):
                     if item not in o.items:
                         if item in lst:
@@ -883,38 +948,37 @@ class Writer(object):
             plan.notes.append(n)
 
     def _match_edited_hooks(self, lst, items, added, path, label, notes):
-        """7.1: finds, for each of AgentKit's hook entries in `items` that is not in the list `lst` as written, the
-        entry in `lst` that is the owner's edited copy of it: one that runs the same AgentKit hook calls (hook_runs)
-        and is not one of AgentKit's entries as written. Without --overwrite the edited entry is kept and AgentKit's
-        own is not added beside it (each call would be checked twice); with --overwrite AgentKit's entry takes its
-        place. An edited copy that already stands next to AgentKit's own entry (a setup before 7.1 added AgentKit's
-        again) keeps its place too, and AgentKit's second copy is taken out. Edits `lst` in place; returns
-        [(AgentKit's entry, the owner's)] for the entries kept."""
+        """7.1 / 10.55 (M29): finds, for each of AgentKit's hook entries in `items` that is not in `lst` as written,
+        the entry in `lst` that is the owner's edited copy of it (matched by exact (calls, matcher) first, then by
+        remaining unmatched calls). Without --overwrite, edits to timeout/matcher keep their place; an entry whose
+        command wrapper differs from what this setup writes is upgraded in place. Returns [(AgentKit's entry, theirs)]
+        for the entries kept."""
         wanted = [(item, hook_calls(item)) for item in items]
         if not any(calls for _item, calls in wanted):
             return []
         launchers = _hook_launchers(items) | _hook_launchers(added)
 
+        def _lscope(launcher):
+            parts = [part for part in str(launcher).replace("\\", "/").split("/") if part]
+            before = parts[:parts.index("AgentKit")] if "AgentKit" in parts else []
+            while before and (before[0][0] in "$.(%" or "}" in before[0] or ":" in before[0]):
+                before.pop(0)
+            return tuple(before)
+
+        lscopes = set(_lscope(l) for l in launchers)
+
         def scope(entry):
             return entry.get("matcher") if isinstance(entry, dict) else None
 
         strays = [x for x in lst if isinstance(x, dict) and x not in items and x not in added and
-                  any(run[0] in launchers for run in hook_runs(x))]
+                  any(run[0] in launchers or _lscope(run[0]) in lscopes for run in hook_runs(x))]
         kept = []
-        for item, calls in wanted:
-            if not calls:
-                continue
-            same = [x for x in strays if hook_calls(x) == calls]
-            if not same:
-                continue
-            # the copy for the same tools first (Claude Code has two pre-tool entries that differ in "matcher")
-            theirs = next((x for x in same if scope(x) == scope(item)), None)
-            if item in lst and theirs is None:
-                continue                # another entry of the owner's that runs the hook for other tools: theirs
-            theirs = theirs or same[0]
-            # an edited copy whose command is the form an earlier setup wrote (another launcher line) is replaced:
-            # the line this setup writes is the one that works with where AgentKit's files are now
-            replace = self.policy == "overwrite" or hook_runs(theirs) != hook_runs(item)
+        matched_items = set()
+
+        def _apply(item, theirs):
+            # an edited copy whose command wrapper is from an earlier setup is replaced so wrapper fixes land
+            replace = (self.policy == "overwrite" or hook_runs(theirs) != hook_runs(item) or
+                       hook_command_texts(theirs) != hook_command_texts(item))
             strays.remove(theirs)
             if item in lst:
                 # the second copy a setup before 7.1 added beside the edited one: one of the two goes
@@ -926,12 +990,28 @@ class Writer(object):
                     notes.append("replaced your edited AgentKit hook entry under %s in %s with AgentKit's own: its "
                                  "command was the line an earlier setup wrote, which this setup no longer uses "
                                  "(you had changed: %s)" % (label, path, _hook_difference(item, theirs)))
-                continue
+                return
             kept.append((item, theirs))
             notes.append("kept your edited AgentKit hook entry under %s in %s (you changed: %s); setup did not add "
                          "AgentKit's own entry beside it, so each call is checked once. To get AgentKit's entry "
                          "back, run setup with --overwrite (or delete yours and run setup again)"
                          % (label, path, _hook_difference(item, theirs)))
+
+        # Pass 1: exact (hook_calls, matcher) matches first so distinct matchers never steal each other's stray
+        for idx, (item, calls) in enumerate(wanted):
+            if not calls:
+                continue
+            theirs = next((x for x in strays if hook_calls(x) == calls and scope(x) == scope(item)), None)
+            if theirs is not None:
+                matched_items.add(idx)
+                _apply(item, theirs)
+        # Pass 2: fallback for entries whose matcher the owner edited (only when item itself is not already in lst)
+        for idx, (item, calls) in enumerate(wanted):
+            if idx in matched_items or not calls or item in lst:
+                continue
+            theirs = next((x for x in strays if hook_calls(x) == calls), None)
+            if theirs is not None:
+                _apply(item, theirs)
         return kept
 
     @staticmethod

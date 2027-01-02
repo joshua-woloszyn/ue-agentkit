@@ -372,13 +372,14 @@ def select(facts, answers, custom_dir=None, strict=False):
     if not any(r.meta.get("tier") == "director" for r in roles.values()):
         raise ContentError(no_director_why(every_role, disable, custom_dir))
     rules = _active(load_all("rule", custom_dir, warnings), facts)
-    skills = _active(load_all("skill", custom_dir, warnings), facts)
+    every_skill = load_all("skill", custom_dir, warnings)
+    skills = _active(every_skill, facts)
 
     # Skills route themselves to roles: `roles: [gameplay-engineer, director]` or `all_roles: true` in a skill's
     # frontmatter adds it to those roles' skill lists (agents with a per-subagent skills field then load it), so a
     # project skill in AgentKit/custom/skills reaches the specialists without editing every role.
-    known_roles = set(load_all("role", custom_dir))
-    known_skills = set(load_all("skill", custom_dir))
+    known_roles = set(every_role)
+    known_skills = set(every_skill)
     for role in roles.values():           # id lists as lists; a value that is not one (`skills: true`) is dropped
         for key in ("skills", "rules"):
             role.meta[key] = _id_list(role.meta.get(key), warnings, "`%s:` of role %s" % (key, role.id))

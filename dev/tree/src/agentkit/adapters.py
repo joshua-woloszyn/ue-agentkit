@@ -133,11 +133,13 @@ def _win_py_walk_up(env_var, missing_json=""):
     code = (
         "import os,sys,runpy;"
         "r=sys.argv[1];"
-        "e=os.environ.get('%s','');"
-        "q=r[len(e):].lstrip('/\\\\') if e and r.lower().startswith(e.lower()) "
-        "else (r.split('}/',1)[1] if r.startswith('${') and '}/' in r else r.lstrip('/\\\\'));"
+        "e0=os.environ.get('%s','');"
+        "en=e0.replace('\\\\','/').rstrip('/');"
+        "rn=r.replace('\\\\','/');"
+        "q=rn[len(en):].lstrip('/') if en and (rn.lower().startswith(en.lower()+'/') or rn.lower()==en.lower()) "
+        "else (rn.split('}/',1)[1] if rn.startswith('${') and '}/' in rn else rn.lstrip('/'));"
         "a=lambda d:[d]+(a(os.path.dirname(d)) if os.path.dirname(d)!=d else []);"
-        "f=next((p for p in [r]+[os.path.join(d,q) for s in dict.fromkeys((e,os.getcwd())) if s "
+        "f=next((p for p in [r]+[os.path.join(d,q) for s in dict.fromkeys((e0,os.getcwd())) if s "
         "for d in a(os.path.abspath(s))] if os.path.isfile(p)),None);"
         "%s if not f else None;"
         "sys.argv=[f]+sys.argv[2:];runpy.run_path(f,run_name='__main__')"
@@ -1094,6 +1096,8 @@ def _md_file(meta, body):
 def _toml_value(value):
     if isinstance(value, bool):
         return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
     if isinstance(value, list):
         return "[%s]" % ", ".join(_toml_value(x) for x in value)
     if isinstance(value, dict):

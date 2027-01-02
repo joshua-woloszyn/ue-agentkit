@@ -552,18 +552,9 @@ def build(det, answers, facts, enabled, custom_dir, setup_source=None, strict=Fa
     if facts.get("vcs_local"):
         outs.extend(_local_ignore_outputs(det, answers, facts, outs, skill_out_dirs, ctx.notes))
     personal = [a for a in enabled if (answers.get("agent_scope") or {}).get(a) == "personal"]
-    if personal and det.vcs == "git" and not facts.get("vcs_local"):
-        owned = sorted(set(o.path for o in outs if isinstance(o, FileOut) and o.owner in personal))
-        if owned:
-            git_exclude = _git_exclude_rel(det, answers)
-            patterns = _git_exclude_patterns(det, answers, owned) if git_exclude else None
-            if patterns:
-                outs.append(BlockOut(git_exclude, "agentkit-personal", "\n".join(patterns) + "\n", "core",
-                                     style="hash"))
-            elif patterns is None:
-                ctx.notes.append("Could not find this repository's git directory (for .git/info/exclude), so the "
-                                 "files of personal-scope agents are not ignored automatically. Add these paths to "
-                                 "your own ignore rules: %s" % ", ".join("/" + p for p in owned))
+    if personal and not facts.get("vcs_local"):
+        ctx.notes.append("Note: `agent_scope: personal` (%s) has been retired; use local files mode (`--vcs-files "
+                         "local`) to keep AgentKit's files out of version control." % ", ".join(personal))
     hook_hosts = [a.name for a in enabled.values() if a.get("hooks")]
     hook_files = []
     if facts.get("hooks_write") and hook_hosts:
@@ -1155,12 +1146,37 @@ def unready_hooks(writer, outputs, old, hook_files, prefix="", skip=()):
                 node = doc
                 for part in o.json_key:
                     node = node.get(part) if isinstance(node, dict) else None
-                # 7.1: an entry the owner edited that still runs the same hook calls counts (the writer keeps it
-                # and adds no second copy: writer.Writer._match_edited_hooks)
-                present = present and isinstance(node, list) and all(
-                    item in node or any(writer_mod.hook_calls(x) and
-                                        writer_mod.hook_calls(x) == writer_mod.hook_calls(item) for x in node)
-                    for item in o.items)
+                # 7.1 / 10.55 (M29): verify every required hook entry has its own matching slot (1-to-1, exact
+                # matcher first, then edited-matcher hook_calls match) so a missing PreToolUse matcher is caught.
+                if not isinstance(node, list):
+                    present = False
+                else:
+                    avail = list(range(len(node)))
+                    ok_all = True
+                    # Pass 1: exact item or exact (hook_calls, matcher) match
+                    rem = []
+                    for item in o.items:
+                        icalls = writer_mod.hook_calls(item)
+                        imatch = item.get("matcher") if isinstance(item, dict) else None
+                        hit = next((idx for idx in avail if node[idx] == item), None)
+                        if hit is None and icalls:
+                            hit = next((idx for idx in avail
+                                        if writer_mod.hook_calls(node[idx]) == icalls and
+                                        (node[idx].get("matcher") if isinstance(node[idx], dict) else None) == imatch),
+                                       None)
+                        if hit is not None:
+                            avail.remove(hit)
+                        else:
+                            rem.append((item, icalls))
+                    # Pass 2: owner-edited matcher still running the same hook calls
+                    for _item, icalls in rem:
+                        hit = next((idx for idx in avail if icalls and writer_mod.hook_calls(node[idx]) == icalls), None)
+                        if hit is not None:
+                            avail.remove(hit)
+                        else:
+                            ok_all = False
+                            break
+                    present = present and ok_all
         kind = why = ""
         switch = path
         user = False

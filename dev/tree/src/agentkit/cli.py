@@ -1387,23 +1387,32 @@ class Session(object):
     def local_leftovers(self, workspace_rel, facts):
         """Entries of the last local setup (AgentKit/.local/last-local/manifest.json) for what local mode adds on this
         computer only: its block in .git/info/exclude or the private ignore.conf, .agentkit.p4ignore, its entries in
-        .claude/settings.local.json, the Claude guide rule, AgentKit/AGENTS.local.md and AgentKit/folders/."""
+        .claude/settings.local.json (and subfolder copy), the Claude guide rule, GEMINI.md pointer, local
+        Plugins/AgentKitMCP, Config/UserEditorPerProjectUserSettings.ini, AgentKit/AGENTS.local.md and
+        AgentKit/folders/."""
         try:
             data = util.load_json(os.path.join(self.state.local_dir, "last-local", "manifest.json"), {})
         except ValueError:
             return []
         if not isinstance(data, dict) or (data.get("workspace") or ".") != workspace_rel:
             return []
+        proj_prefix = facts["paths"]["project"]
         guide = facts["paths"]["agentkit"] + generate.LOCAL_GUIDE
         folders = facts["paths"]["agentkit"] + generate.LOCAL_FOLDERS
+        mcp_plugin = proj_prefix + editorlink.MCP_PLUGIN_DIR
+        local_ini = proj_prefix + editorlink.NATIVE_LOCAL_INI
+        claude_sub = (proj_prefix + generate.CLAUDE_LOCAL_SETTINGS) if proj_prefix else ""
         out = []
         for e in data.get("entries") if isinstance(data.get("entries"), list) else []:
             if not valid_entry(e):
                 continue
             path = e["path"]
             if ((e["kind"] == "block" and e.get("id") == "agentkit-local") or
-                    (e["kind"] == "file" and (path in self.LEFTOVER_NAMES + (guide,) or path.startswith(folders))) or
-                    (path == generate.CLAUDE_LOCAL_SETTINGS and e["kind"] in ("json", "jsonlist"))):
+                    (e["kind"] == "block" and path == generate.GEMINI_POINTER and e.get("id") == "agentkit") or
+                    (e["kind"] == "file" and (path in self.LEFTOVER_NAMES + (guide,) or
+                                              path.startswith(folders) or path.startswith(mcp_plugin))) or
+                    (e["kind"] == "ini" and path == local_ini) or
+                    (path in (generate.CLAUDE_LOCAL_SETTINGS, claude_sub) and e["kind"] in ("json", "jsonlist"))):
                 out.append(OrderedDict(e))
         return out
 

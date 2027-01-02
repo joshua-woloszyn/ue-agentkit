@@ -795,8 +795,11 @@ def vcs(start_dir):
                                  env=vcs_mod._p4_env(start_dir), timeout=4,
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **kw).stdout
             out = vcs_mod.decode_output(out).strip()
-            if out and os.path.abspath(start_dir).lower().startswith(os.path.abspath(out).lower()):
-                return "perforce", os.path.abspath(out)
+            if out:
+                s_abs = os.path.abspath(start_dir).lower().rstrip(os.sep)
+                r_abs = os.path.abspath(out).lower().rstrip(os.sep)
+                if s_abs == r_abs or s_abs.startswith(r_abs + os.sep):
+                    return "perforce", os.path.abspath(out)
         except (OSError, subprocess.SubprocessError):
             pass
     return "none", ""

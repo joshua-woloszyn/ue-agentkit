@@ -1416,11 +1416,30 @@ def _port(answers):
         return None
 
 
+_MCP_SCAN_PATHS = (
+    ".mcp.json", ".gemini/settings.json", ".cursor/mcp.json", ".vscode/mcp.json",
+    ".kiro/settings/mcp.json", ".codex/config.toml", ".factory/mcp.json", ".qwen/settings.json",
+    ".agents/mcp.json", ".continue/mcpServers/unreal-mcp.yaml", "opencode.json", ".kilocode/mcp.json",
+)
+
+
+def _any_mcp_file(dirs):
+    """Fast check whether any project MCP config file exists so setup skips compiling 1.6 MB uak.py when none do."""
+    for d in dirs:
+        for rel in _MCP_SCAN_PATHS:
+            if os.path.isfile(os.path.join(d, *rel.split("/"))):
+                return True
+    return False
+
+
 def readonly_mcp_candidates(det, answers):
     """The MCP servers in the project's MCP files that the read-only roles could be given (the setup question lists
     them): every server whose name and entry are not the editor's, sorted."""
+    dirs = _mcp_dirs(det, answers)
+    if not _any_mcp_file(dirs):
+        return []
     uak = kit_uak()
-    servers = uak.readonly_mcp_servers(_mcp_dirs(det, answers))
+    servers = uak.readonly_mcp_servers(dirs)
     review = uak.readonly_mcp_review(sorted(servers), servers, _port(answers))
     return [r["name"] for r in review if not r["problem"]]
 
@@ -1632,16 +1651,19 @@ def claude_other_editor_denies(det, answers, keep_server):
     --readonly-editor-mcp replaces `mcp__*` on Claude Code's read-only roles with explicit statically read-only tools
     on `keep_server`)."""
     from agentkit import adapters
-    uak = kit_uak()
-    keep_spelled = uak.claude_server_spelling(keep_server or adapters.SERVER_KEY)
+    dirs = _mcp_dirs(det, answers)
+    keep_spelled = adapters.claude_server_spelling(keep_server or adapters.SERVER_KEY)
     deny = []
-    for base in (adapters.SERVER_KEY, uak.EDITOR_PROXY_SERVER):
-        sp = uak.claude_server_spelling(base)
+    for base in (adapters.SERVER_KEY, "unreal-mcp-proxy"):
+        sp = adapters.claude_server_spelling(base)
         if sp != keep_spelled:
             form = _claude_deny_form(sp)
             if form not in deny:
                 deny.append(form)
-    servers = uak.readonly_mcp_servers(_mcp_dirs(det, answers))
+    if not _any_mcp_file(dirs):
+        return deny
+    uak = kit_uak()
+    servers = uak.readonly_mcp_servers(dirs)
     ports = uak.readonly_mcp_editor_ports(servers, _port(answers))
     for name, entries in servers.items():
         sp = uak.claude_server_spelling(name)

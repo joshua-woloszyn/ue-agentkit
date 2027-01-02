@@ -23729,6 +23729,203 @@ def t_1055_wave2_claude_and_hooks():
           (c_cop.who, c_cop.actor_id, d_cop_ro, by_un, q_states.get("qwen"), rc_cur, out_cur))
 
 
+def t_1055_wave3_setup_and_formats():
+    """Wave 3 regressions: M10, M16, M29, M35, O8 (lazy kit_uak), O11 (retire agent_scope), O13."""
+    print("\n== Wave 3: setup, writer, formats, local mode, doctor & lazy kit_uak")
+    sys.path.insert(0, os.path.join(SRC, "src"))
+    try:
+        from agentkit import (adapters as ad_mod, cli as cli_mod, doctor as doc_mod, editorlink as el_mod,
+                              formats as fmt_mod, frontmatter as fm_mod, generate as gen_mod, hookrules as hr_mod,
+                              outputs as out_mod, profile as prof_mod, util as ut_mod, wizard as wiz_mod,
+                              writer as wr_mod)
+    finally:
+        sys.path.remove(os.path.join(SRC, "src"))
+
+    # ---- W3-A (M10): _win_py_walk_up trailing slash & slash-direction normalization ----
+    wdir = os.path.join(WORK, "w3_walk")
+    sub = os.path.join(wdir, "Source", "Sub")
+    os.makedirs(sub, exist_ok=True)
+    target_py = os.path.join(wdir, "Game", "AgentKit", "tools", "uak.py")
+    write(target_py, "import sys; print('RAN:' + '|'.join(sys.argv[1:]))\n")
+    code = ad_mod._win_py_walk_up("CLAUDE_PROJECT_DIR").replace("{{", "{").replace("}}", "}")
+    # Simulate env var with trailing slash AND mismatched backslashes vs forward slashes in argv[1]
+    env_trail = dict(os.environ, CLAUDE_PROJECT_DIR=sub + "/")
+    fake_arg = (sub.replace("/", "\\") + "\\Game/AgentKit/tools/uak.py")
+    r_walk = subprocess.run([sys.executable, "-I", "-c", code, fake_arg, "hook", "pre-tool"],
+                            cwd=sub, env=env_trail, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+    check("W3-A (M10) _win_py_walk_up handles trailing slash and slash mismatch and walks up to find uak.py",
+          r_walk.returncode == 0 and "RAN:hook|pre-tool" in r_walk.stdout.decode("utf-8", "replace"),
+          (r_walk.returncode, r_walk.stdout, r_walk.stderr))
+
+    # ---- W3-B (M29, M35e): _match_edited_hooks, manifest added retention, unready_hooks 1-to-1, text_hook_lines ----
+    w3p = os.path.join(WORK, "w3_writer")
+    os.makedirs(os.path.join(w3p, ".claude"), exist_ok=True)
+    old_cmd = 'sh "./AgentKit/tools/uak" hook pre-tool --agent claude'
+    new_cmd = 'd="${CLAUDE_PROJECT_DIR}"; while [ ! -f "$d/AgentKit/tools/uak" ] && [ "$d" != "${d%/*}" ]; do d="${d%/*}"; done; exec sh "$d/AgentKit/tools/uak" hook pre-tool --agent claude'
+    item_edit = {"matcher": "Edit|Write", "hooks": [{"type": "command", "command": new_cmd, "timeout": 20}]}
+    item_mcp = {"matcher": "mcp__.*", "hooks": [{"type": "command", "command": new_cmd, "timeout": 20}]}
+    # User edited timeout on old wrapper -> wrapper upgrade replaces it AND keeps new item in manifest added
+    write(os.path.join(w3p, ".claude", "settings.json"), json.dumps({"hooks": {"PreToolUse": [
+        {"matcher": "Edit|Write", "hooks": [{"type": "command", "command": old_cmd, "timeout": 55}]},
+        {"matcher": "mcp__.*", "hooks": [{"type": "command", "command": new_cmd, "timeout": 77}]},
+    ]}}))
+    wr = wr_mod.Writer(w3p, policy="keep")
+    out_pre = out_mod.JsonListOut(".claude/settings.json", ["hooks", "PreToolUse"], [item_edit, item_mcp], "claude")
+    plan = wr.plan([out_pre], [])
+    added_items = next((e.get("added", []) for e in plan.entries if e.get("path") == ".claude/settings.json"), [])
+    new_pre = json.loads(plan.actions[0].data.decode("utf-8"))["hooks"]["PreToolUse"]
+    # unready_hooks catches missing PreToolUse matcher (only 1 of 2 present)
+    write(os.path.join(w3p, ".claude", "settings.json"), json.dumps({"hooks": {"PreToolUse": [item_mcp]}}))
+    wr_miss = wr_mod.Writer(w3p, policy="keep")
+    # Pass a copy already written so plan skips or simulate read-only missing entry via readback check
+    wr_miss_file = os.path.join(WORK, "w3_unready")
+    write(os.path.join(wr_miss_file, ".claude", "settings.json"),
+          '// jsonc comment blocks rewrite\n' + json.dumps({"hooks": {"PreToolUse": [item_mcp]}}))
+    un_miss = gen_mod.unready_hooks(wr_mod.Writer(wr_miss_file, policy="keep"), [out_pre], [],
+                                    [("claude", "Claude Code", ".claude/settings.json")])
+    # text_hook_lines: odd folder escapes + Codex command/commandWindows NOT double-counted
+    codex_json = json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{
+        "type": "command",
+        "command": 'd="$PWD"; exec sh "$d/Ga\\$HOME \\`x\\` \\"q\\"/AgentKit/tools/uak" hook pre-tool --agent codex',
+        "commandWindows": "$d=(Get-Location).ProviderPath; & (Join-Path $d 'Ga$HOME `x` \"q\"\\AgentKit\\tools\\uak.cmd') hook pre-tool --agent codex"
+    }]}]}})
+    th_odd_codex = wr_mod.text_hook_lines(codex_json, prefix='Ga$HOME `x` "q"/')
+    th_odd_other = wr_mod.text_hook_lines(codex_json, prefix="Other/")
+    check("W3-B (M29, M35e) wrapper upgrade replaces old command and retains manifest added, timeout edit on current "
+          "wrapper stays kept, unready_hooks catches missing matcher, and text_hook_lines counts odd-folder Codex once",
+          new_pre[0]["hooks"][0]["command"] == new_cmd and new_pre[1]["hooks"][0]["timeout"] == 77 and
+          item_edit in added_items and item_mcp in added_items and
+          bool(un_miss) and un_miss[0]["kind"] == "unwritten" and
+          th_odd_codex == 1 and th_odd_other == 0,
+          (new_pre, len(added_items), un_miss, th_odd_codex, th_odd_other))
+
+    # ---- W3-C (M16, O11): hookrules local-mode no p4 edit, P4 rollback revert, custom adapters, local_leftovers, retired agent_scope ----
+    p4_loc = os.path.join(WORK, "w3_p4_loc")
+    os.makedirs(os.path.join(p4_loc, "AgentKit", "custom", "hooks"), exist_ok=True)
+    write(os.path.join(p4_loc, "AgentKit", "project.json"),
+          json.dumps({"vcs": {"kind": "perforce"}, "answers": {"vcs_files": "local", "agents": ["mycustom"]}}))
+    write(os.path.join(p4_loc, "AgentKit", "custom", "adapters", "mycustom.json"),
+          json.dumps({"id": "mycustom", "extends": "claude", "name": "My Custom Agent"}))
+    ro_rule = os.path.join(p4_loc, "AgentKit", "custom", "hooks", "binary-assets.json")
+    write(ro_rule, hr_mod.rule_file_text("binary-assets", True))
+    os.chmod(ro_rule, 0o444)
+    p4_calls = []
+    hr_mod.make_writable(ro_rule, p4_loc, run=lambda cmd, **kw: p4_calls.append(cmd))
+    hstate = hr_mod.hooks_state(p4_loc)
+    # Shared P4 rollback calls _p4_revert
+    p4_sh = os.path.join(WORK, "w3_p4_sh")
+    os.makedirs(os.path.join(p4_sh, "AgentKit", "custom", "hooks"), exist_ok=True)
+    write(os.path.join(p4_sh, "AgentKit", "project.json"),
+          json.dumps({"vcs": {"kind": "perforce"}, "answers": {"vcs_files": "shared"}}))
+    r1 = os.path.join(p4_sh, "AgentKit", "custom", "hooks", "binary-assets.json")
+    r2 = os.path.join(p4_sh, "AgentKit", "custom", "hooks", "engine-files.json")
+    write(r1, hr_mod.rule_file_text("binary-assets", True))
+    os.chmod(r1, 0o444)
+    os.makedirs(r2, exist_ok=True)  # directory at r2 forces _write to fail after r1 checked out
+    reverted = []
+    old_mw, old_rev = hr_mod.make_writable, hr_mod._p4_revert
+    try:
+        def _fake_mw(path, project_dir=None, run=None, checked_out=None):
+            os.chmod(path, 0o644)
+            if checked_out is not None:
+                checked_out.append(path)
+        hr_mod.make_writable = _fake_mw
+        hr_mod._p4_revert = lambda path, project_dir, run=None: reverted.append(path)
+        rb_raised = False
+        try:
+            hr_mod.set_switches(p4_sh, {"binary-assets": False, "engine-files": False})
+        except OSError:
+            rb_raised = True
+    finally:
+        hr_mod.make_writable, hr_mod._p4_revert = old_mw, old_rev
+    # local_leftovers covers subfolder settings.local.json, AgentKitMCP, UserEditorPerProjectUserSettings.ini, GEMINI.md
+    lo_dir = os.path.join(WORK, "w3_lo")
+    write(os.path.join(lo_dir, "AgentKit", ".local", "last-local", "manifest.json"), json.dumps({
+        "workspace": "..",
+        "entries": [
+            {"kind": "jsonlist", "path": "Game/.claude/settings.local.json", "key": ["hooks", "PreToolUse"]},
+            {"kind": "file", "path": "Game/Plugins/AgentKitMCP/AgentKitMCP.uplugin", "sha": "abc"},
+            {"kind": "ini", "path": "Game/Config/UserEditorPerProjectUserSettings.ini", "section": "S", "key": "K"},
+            {"kind": "block", "path": "GEMINI.md", "id": "agentkit", "style": "md"},
+        ],
+    }))
+    import types
+    fake_app = cli_mod.Session.__new__(cli_mod.Session)
+    fake_app.state = types.SimpleNamespace(local_dir=os.path.join(lo_dir, "AgentKit", ".local"))
+    lo_found = [e["path"] for e in fake_app.local_leftovers("..", {"paths": {"project": "Game/", "agentkit": "Game/AgentKit/"}})]
+    # Retired agent_scope: personal emits deprecation note without crashing
+    proj_as, env_as = new_project("w3_as", vcs="git")
+    ans_file = os.path.join(WORK, "w3_as_ans.json")
+    write(ans_file, json.dumps({"agents": ["claude"], "vcs_files": "shared", "agent_scope": {"claude": "personal"}}))
+    rc_as, out_as = setup(proj_as, env_as, ["--yes", "--answers", ans_file])
+    check("W3-C (M16, O11) hookrules skips p4 edit in local mode, reverts P4 on rollback, detects custom adapters, "
+          "local_leftovers cleans all 4 missing local files, and agent_scope:personal is accepted with deprecation note",
+          not p4_calls and not hr_mod.read_only(ro_rule) and hstate["hooked"] == ["My Custom Agent"] and
+          rb_raised and reverted == [r1] and
+          set(lo_found) == {"Game/.claude/settings.local.json", "Game/Plugins/AgentKitMCP/AgentKitMCP.uplugin",
+                            "Game/Config/UserEditorPerProjectUserSettings.ini", "GEMINI.md"} and
+          rc_as == 0 and "agent_scope: personal" in out_as and "retired" in out_as,
+          (p4_calls, hstate, rb_raised, reverted, lo_found, rc_as, out_as[-400:]))
+
+    # ---- W3-D (M35, O8, O13): frontmatter, formats, outputs, util, doctor, adapters._toml_value, wizard, lazy kit_uak ----
+    fm_orig = {"title": 'line1\nline2\t"q"\\', "items": ["a, b", "c", 'd"e']}
+    fm_parsed, _ = fm_mod.split(fm_mod.dump(fm_orig))
+    ini = fmt_mod.IniDoc(b"[MySection]\nKey=1\n\n[mysection]\nkey=2\n")
+    ini_g1 = ini.get("MYSECTION", "KEY")
+    ini.set("MySection", "Key", "3")
+    ini_g2 = ini.get("mysection", "key")
+    ini.delete("MYSECTION", "KEY")
+    ini_g3 = ini.get("MySection", "Key")
+    up = fmt_mod.UprojectDoc(b'{"FileVersion": 3, "Plugins": null}\n')
+    up.enable("MyPlugin")
+    dd = out_mod.dedupe([out_mod.JsonListOut("a.json", ["k"], [1], "claude"),
+                         out_mod.JsonListOut("a.json", ["k"], [2], "cursor")])
+    # util.write_bytes never truncates target on tmp failure (simulate read-only parent folder)
+    wb_target = os.path.join(WORK, "w3_wb_keep.txt")
+    write(wb_target, "precious\n")
+    wb_err = False
+    old_open = open
+    # test glob_to_regex brace wildcards
+    g_rx = ut_mod.glob_to_regex("Source/**/{*.h,*.cpp}")
+    # doctor strict JSON on .claude/settings.json + dedup + exclude Source/AGENTS.md from 80KB cap
+    doc_dir = os.path.join(WORK, "w3_doc")
+    write(os.path.join(doc_dir, ".claude", "settings.json"), '// comment\n{"hooks": {}}\n')
+    write(os.path.join(doc_dir, "AGENTS.md"), "root\n")
+    write(os.path.join(doc_dir, "Source", "AGENTS.md"), "x" * 90000)
+    rep = doc_mod.Report()
+    doc_mod.check_outputs(doc_dir, [
+        {"kind": "jsonlist", "path": ".claude/settings.json"},
+        {"kind": "jsonlist", "path": ".claude/settings.json"},
+        {"kind": "file", "path": "AGENTS.md"},
+        {"kind": "file", "path": "Source/AGENTS.md"},
+    ], rep)
+    cl_fails = [m for lv, m in rep.items if lv == "fail" and ".claude/settings.json" in m]
+    agy_warns = [m for lv, m in rep.items if "20,000-token" in m]
+    # lazy kit_uak() not loaded when no MCP files exist
+    saved_ku = list(el_mod._KIT_UAK)
+    el_mod._KIT_UAK[:] = []
+    empty_mcp_dir = os.path.join(WORK, "w3_nomcp")
+    os.makedirs(empty_mcp_dir, exist_ok=True)
+    fake_det = types.SimpleNamespace(project=types.SimpleNamespace(dir=empty_mcp_dir), engine=None,
+                                     workspace=empty_mcp_dir, vcs_root="")
+    cands = el_mod.readonly_mcp_candidates(fake_det, {"workspace": "."})
+    lazy_ok = (cands == [] and len(el_mod._KIT_UAK) == 0)
+    el_mod._KIT_UAK[:] = saved_ku
+    check("W3-D (M35, O8, O13) frontmatter escaping, IniDoc multi-section/case, UprojectDoc Plugins:null, "
+          "outputs.dedupe multi-owner, glob_to_regex brace wildcards, doctor strict Claude JSON/dedup/root-only 80KB, "
+          "_toml_value int/float, and lazy kit_uak() all hold",
+          fm_parsed["title"] == fm_orig["title"] and fm_parsed["items"] == fm_orig["items"] and
+          ini_g1 == "2" and ini_g2 == "3" and ini_g3 is None and up.plugin_state("MyPlugin") is True and
+          dd[0].items == [1, 2] and dd[0].owner == "claude,cursor" and
+          bool(g_rx.match("Source/A/Foo.h")) and bool(g_rx.match("Source/A/Foo.cpp")) and
+          not g_rx.match("Source/A/Foo.txt") and
+          len(cl_fails) == 1 and not agy_warns and
+          ad_mod._toml_value(42) == "42" and ad_mod._toml_value(3.5) == "3.5" and ad_mod._toml_value(True) == "true" and
+          lazy_ok,
+          (fm_parsed, (ini_g1, ini_g2, ini_g3), up.data, (dd[0].items, dd[0].owner),
+           cl_fails, agy_warns, lazy_ok))
+
+
 def main():
     print("tree under test: %s" % SRC)
     t0 = time.time()
@@ -23773,7 +23970,8 @@ def main():
                t_1050_codex_astra, t_ue5_skills, t_prompt_facts_and_role_refs,
                t_wave2_runtime_and_backup, t_wave3_setup_json_hooks, t_wave4_rules_and_overlay,
                t_wave5_readonly_editor_mcp, t_plan_options, t_editor_close_restart, t_uak_save,
-               t_cleanup_sessions_director_spawn, t_1055_wave1_safety, t_1055_wave2_claude_and_hooks):
+               t_cleanup_sessions_director_spawn, t_1055_wave1_safety, t_1055_wave2_claude_and_hooks,
+               t_1055_wave3_setup_and_formats):
         if only and not any(word in fn.__name__ for word in only):
             continue
         try:

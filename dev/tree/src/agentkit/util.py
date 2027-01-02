@@ -111,6 +111,13 @@ def write_bytes(path, data):
             os.chmod(tmp, stat.S_IMODE(os.stat(target).st_mode))
         except OSError:
             pass                    # a new file: the usual permissions
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    try:
         os.replace(tmp, target)
         return
     except OSError:
@@ -118,6 +125,8 @@ def write_bytes(path, data):
             os.remove(tmp)
         except OSError:
             pass
+        if not IS_WINDOWS and os.path.exists(target):
+            raise
     with open(target, "wb") as f:
         f.write(data)
 
@@ -345,8 +354,7 @@ def home():
     return os.path.expanduser("~")
 
 
-def glob_to_regex(pattern):
-    """Gitignore-ish glob -> regex for posix relative paths. Supports **, *, ?, {a,b}."""
+def _glob_body(pattern):
     i, out = 0, []
     while i < len(pattern):
         c = pattern[i]
@@ -363,18 +371,43 @@ def glob_to_regex(pattern):
         elif c == "?":
             out.append("[^/]")
         elif c == "{":
-            end = pattern.find("}", i)
-            if end == -1:
+            depth, end = 1, i + 1
+            while end < len(pattern) and depth:
+                if pattern[end] == "{":
+                    depth += 1
+                elif pattern[end] == "}":
+                    depth -= 1
+                end += 1
+            if depth:
                 out.append(re.escape(c))
             else:
-                alts = pattern[i + 1:end].split(",")
-                out.append("(?:" + "|".join(re.escape(a) for a in alts) + ")")
-                i = end + 1
+                inner = pattern[i + 1:end - 1]
+                alts, buf, bd = [], [], 0
+                for ch in inner:
+                    if ch == "{":
+                        bd += 1
+                        buf.append(ch)
+                    elif ch == "}":
+                        bd -= 1
+                        buf.append(ch)
+                    elif ch == "," and bd == 0:
+                        alts.append("".join(buf))
+                        buf = []
+                    else:
+                        buf.append(ch)
+                alts.append("".join(buf))
+                out.append("(?:" + "|".join(_glob_body(a) for a in alts) + ")")
+                i = end
                 continue
         else:
             out.append(re.escape(c))
         i += 1
-    return re.compile("^" + "".join(out) + "$")
+    return "".join(out)
+
+
+def glob_to_regex(pattern):
+    """Gitignore-ish glob -> regex for posix relative paths. Supports **, *, ?, {a,b} (including wildcards in braces)."""
+    return re.compile("^" + _glob_body(pattern) + "$")
 
 
 class Console(object):

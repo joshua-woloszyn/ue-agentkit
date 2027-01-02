@@ -390,62 +390,84 @@ class IniDoc(object):
         if self.lines and self.lines[-1] == "":
             self.lines.pop()
 
-    def _section_range(self, section):
-        header = "[%s]" % section
+    def _section_ranges(self, section):
+        header = ("[%s]" % section).lower()
+        ranges = []
         start = None
         for i, line in enumerate(self.lines):
             s = line.strip()
-            if start is None:
-                if s == header:
+            if s.startswith("[") and s.endswith("]"):
+                if start is not None:
+                    ranges.append((start, i))
+                    start = None
+                if s.lower() == header:
                     start = i
-            elif s.startswith("[") and s.endswith("]"):
-                return start, i
-        if start is None:
-            return None, None
-        return start, len(self.lines)
+        if start is not None:
+            ranges.append((start, len(self.lines)))
+        return ranges
+
+    def _section_range(self, section):
+        ranges = self._section_ranges(section)
+        return ranges[-1] if ranges else (None, None)
 
     def get(self, section, key):
-        start, end = self._section_range(section)
-        if start is None:
-            return None
-        for line in self.lines[start + 1:end]:
-            k, sep, v = line.partition("=")
-            if sep and k.strip() == key:
-                return v.strip()
-        return None
+        want = key.lower()
+        val = None
+        for start, end in self._section_ranges(section):
+            for line in self.lines[start + 1:end]:
+                s = line.lstrip()
+                if not s or s.startswith(";"):
+                    continue
+                k, sep, v = line.partition("=")
+                if sep and k.strip().lower() == want:
+                    val = v.strip()
+        return val
 
     def set(self, section, key, value):
-        start, end = self._section_range(section)
-        if start is None:
+        ranges = self._section_ranges(section)
+        if not ranges:
             if self.lines and self.lines[-1].strip():
                 self.lines.append("")
             self.lines.append("[%s]" % section)
             self.lines.append("%s=%s" % (key, value))
             return
-        for i in range(start + 1, end):
-            k, sep, _v = self.lines[i].partition("=")
-            if sep and k.strip() == key:
-                self.lines[i] = "%s=%s" % (key, value)
-                return
+        want = key.lower()
+        last_hit = None
+        for start, end in ranges:
+            for i in range(start + 1, end):
+                s = self.lines[i].lstrip()
+                if not s or s.startswith(";"):
+                    continue
+                k, sep, _v = self.lines[i].partition("=")
+                if sep and k.strip().lower() == want:
+                    last_hit = i
+        if last_hit is not None:
+            self.lines[last_hit] = "%s=%s" % (key, value)
+            return
+        start, end = ranges[-1]
         insert_at = end
         while insert_at > start + 1 and not self.lines[insert_at - 1].strip():
             insert_at -= 1
         self.lines.insert(insert_at, "%s=%s" % (key, value))
 
     def delete(self, section, key):
-        start, end = self._section_range(section)
-        if start is None:
+        want = key.lower()
+        ranges = self._section_ranges(section)
+        if not ranges:
             return
-        for i in range(start + 1, end):
-            k, sep, _v = self.lines[i].partition("=")
-            if sep and k.strip() == key:
-                del self.lines[i]
-                break
-        start, end = self._section_range(section)
-        if start is not None and not any(l.strip() for l in self.lines[start + 1:end]):
-            del self.lines[start:end]
-            while self.lines and not self.lines[-1].strip():
-                self.lines.pop()
+        for start, end in reversed(ranges):
+            for i in range(end - 1, start, -1):
+                s = self.lines[i].lstrip()
+                if not s or s.startswith(";"):
+                    continue
+                k, sep, _v = self.lines[i].partition("=")
+                if sep and k.strip().lower() == want:
+                    del self.lines[i]
+        for start, end in reversed(self._section_ranges(section)):
+            if not any(l.strip() for l in self.lines[start + 1:end]):
+                del self.lines[start:end]
+        while self.lines and not self.lines[-1].strip():
+            self.lines.pop()
 
     def dumps_bytes(self):
         text = self.newline.join(self.lines) + (self.newline if self.lines else "")
@@ -471,15 +493,18 @@ class UprojectDoc(object):
     def get_entry(self, name):
         """Copy of the plugin reference, or None."""
         for p in self.data.get("Plugins", []) or []:
-            if p.get("Name") == name:
+            if isinstance(p, dict) and p.get("Name") == name:
                 return json.loads(json.dumps(p), object_pairs_hook=OrderedDict)
         return None
 
     def enable(self, name, extra=None):
         """Enable a plugin. A new entry gets `extra` fields (e.g. TargetAllowList); an existing one only flips Enabled."""
-        plugins = self.data.setdefault("Plugins", [])
+        plugins = self.data.get("Plugins")
+        if not isinstance(plugins, list):
+            plugins = []
+            self.data["Plugins"] = plugins
         for p in plugins:
-            if p.get("Name") == name:
+            if isinstance(p, dict) and p.get("Name") == name:
                 p["Enabled"] = True
                 return
         entry = OrderedDict([("Name", name), ("Enabled", True)])

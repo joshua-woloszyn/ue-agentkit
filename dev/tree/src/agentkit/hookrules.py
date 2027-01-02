@@ -180,6 +180,29 @@ def vcs_kind(project_dir):
     return str(vcs.get("kind") or "").lower() if isinstance(vcs, dict) else ""
 
 
+def _is_local_mode(project_dir):
+    """True when AgentKit/project.json says AgentKit's files are kept local (never touch VCS)."""
+    doc, _why = _read(os.path.join(project_dir, "AgentKit", "project.json"))
+    if not isinstance(doc, dict):
+        return False
+    answers = doc.get("answers") if isinstance(doc.get("answers"), dict) else {}
+    return str(answers.get("vcs_files") or "").strip().lower() == "local"
+
+
+def _p4_revert(path, project_dir, run=None):
+    """Best-effort `p4 revert` used when rolling back a failed multi-switch write after `p4 edit`."""
+    try:
+        env = dict(os.environ)
+        env["PWD"] = os.path.abspath(project_dir)
+        kw = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "stdin": subprocess.DEVNULL,
+              "cwd": project_dir, "env": env, "timeout": 30}
+        if os.name == "nt":
+            kw["creationflags"] = NO_WINDOW
+        (run or subprocess.run)(["p4", "revert", path], **kw)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def read_only(path):
     """True for an existing file that is marked read-only: Windows' attribute, or no write bit for its owner (what
     Perforce gives the files it syncs; `os.access` alone says "writable" to an administrator)."""
@@ -189,14 +212,13 @@ def read_only(path):
         return False
 
 
-def make_writable(path, project_dir=None, run=None):
-    """10.3: an existing read-only rule file before it is written. In a Perforce project (the files are read-only
-    until they are checked out): `p4 edit`, so the change is in a changelist and reaches the team; when that does
-    not check it out, an OSError that says what to do (the read-only bit is NOT cleared by hand there: Perforce
-    would not know of the change). Anywhere else the read-only bit is cleared."""
+def make_writable(path, project_dir=None, run=None, checked_out=None):
+    """10.3 / 10.55 (M16): an existing read-only rule file before it is written. In a shared Perforce project (the
+    files are read-only until checked out): `p4 edit`, so the change reaches the team; never run `p4 edit` when the
+    project is in local files mode. Anywhere else (including local mode) the read-only bit is cleared directly."""
     if not os.path.exists(path) or not read_only(path):
         return
-    if project_dir and vcs_kind(project_dir) == "perforce":
+    if project_dir and vcs_kind(project_dir) == "perforce" and not _is_local_mode(project_dir):
         said = ""
         try:
             env = dict(os.environ)
@@ -211,13 +233,15 @@ def make_writable(path, project_dir=None, run=None):
         except (OSError, subprocess.SubprocessError) as exc:
             said = "p4 could not be run: %s" % str(exc)[:120]
         if not read_only(path):
+            if checked_out is not None:
+                checked_out.append(path)
             return
         raise OSError("%s is read-only because it is in Perforce, and `p4 edit` did not check it out (%s). Check "
                       "it out in Perforce (p4 edit), then click again" % (_shown(path), said or "no answer"))
     os.chmod(path, os.stat(path).st_mode | stat.S_IWRITE)
 
 
-def _write(path, doc, project_dir=None):
+def _write(path, doc, project_dir=None, checked_out=None):
     """Write a rule file: beside it first, then in its place. 10.3: a read-only file is checked out or made
     writable (make_writable); Windows saying "in use" (a hook reading it, a virus scanner) is tried again a few
     times; whatever fails, the half-written file beside it is taken away and the error names the rule file."""
@@ -229,7 +253,7 @@ def _write(path, doc, project_dir=None):
         os.makedirs(folder)
     if os.path.isdir(path):
         raise OSError("%s is a folder, not a file" % _shown(path))
-    make_writable(path, project_dir)
+    make_writable(path, project_dir, checked_out=checked_out)
     tmp = "%s.tmp%d" % (path, os.getpid())
     try:
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
@@ -358,7 +382,7 @@ def _resolve_switch_path(folder, rule_id):
     return os.path.join(folder, matches[0] if len(matches) == 1 else (rule_id + ".json"))
 
 
-def set_switch(project_dir, rule_id, on):
+def set_switch(project_dir, rule_id, on, _checked_out=None):
     """Write "on" into the rule's file, keeping what else it holds (a new file gets the rule's own words)."""
     path = _resolve_switch_path(rules_dir(project_dir), rule_id)
     doc, _why = _read(path) if os.path.isfile(path) else (None, "")
@@ -366,7 +390,7 @@ def set_switch(project_dir, rule_id, on):
         doc = json.loads(rule_file_text(rule_id, on), object_pairs_hook=OrderedDict) if rule_id in RULE_IDS \
             else OrderedDict()
     doc["on"] = bool(on)
-    _write(path, doc, project_dir)
+    _write(path, doc, project_dir, checked_out=_checked_out)
 
 
 def set_switches(project_dir, changes):
@@ -376,13 +400,14 @@ def set_switches(project_dir, changes):
     # Resolve all paths first so an ambiguity aborts before any file is touched
     targets = [(rule_id, _resolve_switch_path(folder, rule_id)) for rule_id in sorted(changes)]
     done = []
+    checked_out = []
     try:
         for rule_id, path in targets:
             old = None
             if os.path.isfile(path):
                 with open(path, "rb") as f:
                     old = f.read()
-            set_switch(project_dir, rule_id, changes[rule_id])
+            set_switch(project_dir, rule_id, changes[rule_id], _checked_out=checked_out)
             done.append((path, old))
     except (OSError, ValueError) as exc:
         for path, old in reversed(done):
@@ -394,6 +419,8 @@ def set_switches(project_dir, changes):
                         f.write(old)
             except OSError:
                 pass
+        for path in reversed(checked_out):
+            _p4_revert(path, project_dir)
         raise OSError("%s. Nothing was changed" % str(exc).rstrip("."))
 
 
@@ -588,9 +615,10 @@ def hooks_state(project_dir):
     doc, _why = _read(os.path.join(project_dir, "AgentKit", "project.json"))
     answers = doc.get("answers") if isinstance(doc, dict) and isinstance(doc.get("answers"), dict) else {}
     ids = [str(a) for a in answers.get("agents") or [] if isinstance(a, str)]
-    specs = dict((a["id"], a) for a in adapters.BUILTIN)
-    hooked = [specs[i]["name"] for i in ids if i in specs and specs[i].get("hooks")]
-    unhooked = [specs[i]["name"] if i in specs else i for i in ids if i not in specs or not specs[i].get("hooks")]
+    custom_dir = os.path.join(project_dir, "AgentKit", "custom")
+    reg = adapters.load_registry(custom_dir if os.path.isdir(custom_dir) else None)
+    hooked = [reg[i].name for i in ids if i in reg and reg[i].get("hooks")]
+    unhooked = [reg[i].name if i in reg else i for i in ids if i not in reg or not reg[i].get("hooks")]
     return {"wanted": answers.get("hooks") is not False, "hooked": hooked, "unhooked": unhooked,
             "known": isinstance(doc, dict)}
 
