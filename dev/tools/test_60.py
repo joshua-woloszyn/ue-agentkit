@@ -2222,15 +2222,18 @@ def t_antigravity_hooks():
     c4 = uak.HookCall("antigravity", "pre-tool", agy("call_mcp_tool", proj, ServerName="tickets",
                                                      ToolName="create_issue", Arguments={"title": "t"}))
     c5 = uak.HookCall("antigravity", "pre-tool", agy("mcp_tickets_create_issue", proj, title="t"))
+    c6 = uak.HookCall("antigravity", "pre-tool", agy("call_mcp_tool", proj, ServerName="files",
+                                                     ToolName="write_file", Arguments={"path": "Source/A.cpp"}))
     check("G-1 an MCP call is read from call_mcp_tool (ServerName, ToolName, Arguments) and from the eager name "
           "mcp_<server>_<tool>: the server, the tool and the tool's own arguments; the kind of the call comes from "
-          "the MCP tool's own name in both spellings (F-39)",
+          "the MCP tool's own name in both spellings (F-39 / M13)",
           (c1.mcp_server, c1.mcp_tool, c1.kind, c1.input) == ("unreal-mcp-proxy", "call_tool", "editor",
                                                               {"tool_name": "SetActorLabel"}) and
           (c2.mcp_server, c2.mcp_tool, c2.kind) == ("unreal-mcp", "ue_run_python", "editor") and
           (c3.mcp_server, c3.mcp_tool, c3.kind, c3.input) == ("tickets", "status", "mcp", {"title": "t"}) and
-          (c4.mcp_server, c4.mcp_tool, c4.kind) == ("tickets", "create_issue", "edit") and c4.kind == c5.kind,
-          [(c.mcp_server, c.mcp_tool, c.kind, c.input) for c in (c1, c2, c3, c4, c5)])
+          (c4.mcp_server, c4.mcp_tool, c4.kind) == ("tickets", "create_issue", "mcp") and c4.kind == c5.kind and
+          (c6.mcp_server, c6.mcp_tool, c6.kind) == ("files", "write_file", "edit"),
+          [(c.mcp_server, c.mcp_tool, c.kind, c.input) for c in (c1, c2, c3, c4, c5, c6)])
     # PostToolUse: the touched-files log
     log = os.path.join(proj, "AgentKit", ".local", "touched.jsonl")
     if os.path.isfile(log):
@@ -2247,7 +2250,8 @@ def t_antigravity_hooks():
           (code, got, code2, got2, code3, got3) == (0, {}, 0, {}, 0, {}) and len(entries) == 2 and
           entries[0].get("agent") == "antigravity" and entries[0].get("kind") == "edit" and
           entries[0].get("paths") == ["Source/MyGame/MyGame.cpp"] and entries[0].get("who") == "unknown" and
-          entries[0].get("session") == "ec33ebf9-0cba-41" and entries[1].get("kind") == "vcs", (raw[:200], entries))
+          entries[0].get("session") == "ec33ebf9-0cba-4100-8142-c61503f6c587" and entries[1].get("kind") == "vcs",
+          (raw[:200], entries))
     run_line(pre, A, cases[0][1])
     blocked = [e for e in touched(proj) if e.get("event") == "pre-tool"]
     check("G-1 a denied call is in the log too", len(blocked) == 1 and blocked[0].get("decision") == "deny" and
@@ -20606,6 +20610,11 @@ def t_1049_kit_problems():
         det_dir = os.path.join(WORK, "p1049_det_only")
         os.makedirs(det_dir, exist_ok=True)
         detect_mod.vcs(det_dir)
+        pj_path = os.path.join(p4_proj, "AgentKit", "project.json")
+        pj_saved = read(pj_path)
+        pj_doc = json.loads(pj_saved)
+        pj_doc.setdefault("vcs", {})["files"] = "shared"
+        write(pj_path, json.dumps(pj_doc))
         ro_file = os.path.join(p4_proj, "AgentKit", "rules", "temp_1049.txt")
         write(ro_file, "x")
         os.chmod(ro_file, 0o444)
@@ -20617,6 +20626,7 @@ def t_1049_kit_problems():
             os.chmod(ro_file, 0o644)
             return _HrDone()
         hr_mod.make_writable(ro_file, p4_proj, run=_hr_run)
+        write(pj_path, pj_saved)
         os.remove(ro_file)
     finally:
         os.environ["PATH"] = orig_path
@@ -24394,8 +24404,8 @@ class MYGAME_API UE_DEPRECATED(5.3, "Use NewHero") AOldHero : public ACharacter
 """
     decls = uak.impact_declarations("Source/MyGame/OldHero.h", hdr)
     by_name = dict((d["cpp"], d) for d in decls)
-    save_src = inspect.getsource(uak.impact_cache_save)
-    check("W5-7 (M42/O13) impact_declarations parses UE_DEPRECATED/[[deprecated]] & scopes inline UENUM/USTRUCT; impact_cache_save uses _LocalLock",
+    save_src = inspect.getsource(uak.ImpactRun.write_cache)
+    check("W5-7 (M42/O13) impact_declarations parses UE_DEPRECATED/[[deprecated]] & scopes inline UENUM/USTRUCT; ImpactRun.write_cache uses _LocalLock",
           "_LocalLock(" in save_src and
           by_name.get("AOldHero", {}).get("base") == "ACharacter" and
           by_name.get("FHeroSlot", {}).get("kind") == "struct" and

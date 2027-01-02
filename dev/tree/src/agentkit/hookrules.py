@@ -185,6 +185,10 @@ def _is_local_mode(project_dir):
     doc, _why = _read(os.path.join(project_dir, "AgentKit", "project.json"))
     if not isinstance(doc, dict):
         return False
+    vcs = doc.get("vcs") if isinstance(doc.get("vcs"), dict) else {}
+    mode = str(vcs.get("files") or "").strip().lower()
+    if mode:
+        return mode == "local"
     answers = doc.get("answers") if isinstance(doc.get("answers"), dict) else {}
     return str(answers.get("vcs_files") or "").strip().lower() == "local"
 

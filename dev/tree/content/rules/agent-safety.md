@@ -8,7 +8,7 @@ applies_to: ["**"]
 ---
 ## Essentials
 - Autonomy: `{{ autonomy }}`. A "yes" covers one action, not a category.
-- Always ask first: VCS submit/push/shelve or reverting others' work; deleting assets, maps, or source; editing engine source; writing outside workspace (scratch: `{{ paths.agentkit }}.local/scratch/`); exposing secrets/keys.
+- Always ask first: VCS submit/push/shelve or reverting others' work; deleting assets, maps, or source; editing engine source; writing outside workspace (your scratch files go in `{{ paths.agentkit }}.local/scratch/`); exposing secrets/keys.
 {% if autonomy_ask %}
 - Also ask before: edits outside task files; packaging/cooking; renames/moves; mass refactors (>3 files or public API); editing `.uproject`/`.uplugin`/plugins/`Config/*.ini`; launching/closing editor/servers; destructive Unreal popups (Don't Save/Discard/Delete). Propose a plan for multi-file work.
 {% elif autonomy_autonomous %}

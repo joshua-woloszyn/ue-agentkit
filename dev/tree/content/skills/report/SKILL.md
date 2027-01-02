@@ -11,10 +11,9 @@ exactly; change only the parts in CAPITALS and the repeated entries.
 Commands below use the POSIX launcher; cmd/PowerShell users run `{{ paths.uak_cmd }}` with the same arguments.
 
 ## 1. Basics
-- **Overlay window (chat fallback only when headless):** attach the report with `{{ paths.uak }} report`. Never write
-  the report or its file list into the chat (at most one short line: "The report is in the overlay window.") —
-  **unless** `{{ paths.uak }} report` explicitly tells you no overlay window can open here, in which case show the
-  report in the chat so the human can see it.
+- **Overlay window (chat fallback only when headless):** attach the report with `{{ paths.uak }} report`.
+  Never write the report, or its list of files, into the chat (at most one short line: "The report is in the overlay window.") —
+  **unless** `{{ paths.uak }} report` explicitly tells you no overlay window can open here, in which case show the report in the chat so the human can see it.
 - **Who:** only the Director makes the report. Specialists end their hand-back with every file they touched instead.
 - **Cumulative:** the report covers the whole task: every step and file at its current state, plus any mistakes made
   during the task (also ones from messages that had no report).
