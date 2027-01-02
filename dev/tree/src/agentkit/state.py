@@ -265,6 +265,7 @@ class State(object):
         self.project_json = os.path.join(self.dir, "project.json")
         self.manifest_json = os.path.join(self.dir, "manifest.json")
         self.local_dir = os.path.join(self.dir, ".local")
+        self.snapshot_dir = os.path.join(self.local_dir, "backups")     # `uak backup` (uak.py BACKUPS_DIR_NAME)
         self.custom_dir = os.path.join(self.dir, "custom")
         self.backup_dir = os.path.join(self.dir, ".backup")
         self.project_dir = project_dir
@@ -480,13 +481,50 @@ class State(object):
         ])
         self._write(self.manifest_json, util.dump_json(data))
 
+    def snapshots(self):
+        """(files, bytes) of the `uak backup` snapshots in AgentKit/.local/backups/, its index not counted."""
+        count = size = 0
+        for folder, _dirs, names in os.walk(self.snapshot_dir):
+            for name in names:
+                path = os.path.join(folder, name)
+                if folder == self.snapshot_dir and name == "index.jsonl":
+                    continue
+                count += 1
+                try:
+                    size += os.path.getsize(path)
+                except OSError:
+                    pass
+        return count, size
+
+    def remove_local(self):
+        """Uninstall: delete AgentKit/.local/, except the `uak backup` snapshots: one can be the only copy of work
+        that was never submitted. They stay where `uak backup --restore` finds them after a new setup."""
+        # a .local that is a link or a Windows junction (os.path.islink is False for one) leads to another folder:
+        # rmtree refuses it, and the loop below would delete what is there
+        linked = os.path.normcase(util.resolve_path(self.local_dir)) != os.path.normcase(
+            os.path.join(util.resolve_path(self.dir), ".local"))
+        if linked or not self.snapshots()[0]:
+            util.rmtree_force(self.local_dir)
+            return
+        for name in os.listdir(self.local_dir):
+            path = os.path.join(self.local_dir, name)
+            if os.path.normcase(path) == os.path.normcase(self.snapshot_dir):
+                continue
+            if os.path.isdir(path) and not os.path.islink(path):
+                util.rmtree_force(path)
+                continue
+            try:
+                util.vcs_remove(path)
+            except OSError:
+                pass            # in use: left, as rmtree_force leaves it
+
     def remove_state_files(self, keep=()):
-        """Uninstall: delete project.json and manifest.json (p4 delete when versioned) and the machine-local folder.
-        keep: those of the two to leave as they are (local mode: they are in version control)."""
+        """Uninstall: delete project.json and manifest.json (p4 delete when versioned) and the machine-local folder
+        (remove_local). keep: those of the two to leave as they are (local mode: they are in version control)."""
         for path in (self.project_json, self.manifest_json):
             if os.path.lexists(path) and path not in keep:
                 util.vcs_remove(path, self.vcs)
-        util.rmtree_force(self.local_dir)
+        self.remove_local()
 
     def machine_value(self, key):
         """A string from AgentKit/.local/machine.json, or "" (no such file, key or string; an unreadable file only

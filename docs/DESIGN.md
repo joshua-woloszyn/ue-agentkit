@@ -110,7 +110,9 @@ the same setup for you.
 
 **Limits.**
 - Each project is updated by hand, with one click or one run. Updating the app does not update the projects.
-- Uninstall also removes the task history and the `uak backup` snapshots, because both are in `AgentKit/.local/`.
+- Uninstall also removes the overlay's task history. It is a record of past tasks, not your work.
+- Uninstall leaves the `uak backup` snapshots in `AgentKit/.local/backups/`, because one can be the only copy of work
+  that was never submitted. The folder can be large, and you delete it yourself.
 - Subversion is not supported.
 
 ## 2. The agent team
